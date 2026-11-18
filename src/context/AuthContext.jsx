@@ -15,7 +15,15 @@ export const AuthProvider = ({ children }) => {
       const { data, error } = await supabase
         .from('users')
         .select(`
-          *,
+          user_id,
+          auth_user_id,
+          dwcc_id_number,
+          first_name,
+          last_name,
+          email,
+          account_status,
+          department_id,
+          role_id,
           roles ( role_id, role_name ),
           departments ( department_id, department_code, department_name )
         `)
@@ -24,7 +32,6 @@ export const AuthProvider = ({ children }) => {
 
       if (error) throw error;
 
-      // Normalize joined relations in case Supabase returns an array
       const roleObj = Array.isArray(data.roles) ? data.roles[0] : data.roles;
       const deptObj = Array.isArray(data.departments) ? data.departments[0] : data.departments;
 
@@ -34,7 +41,6 @@ export const AuthProvider = ({ children }) => {
         departments: deptObj || null,
       });
     } catch (err) {
-      console.error('Error loading DWCC user profile:', err.message);
       setProfile(null);
       setProfileError(err.message);
     } finally {
@@ -48,11 +54,8 @@ export const AuthProvider = ({ children }) => {
     supabase.auth.getSession().then(({ data: { session } }) => {
       if (!mounted) return;
       setSession(session);
-      if (session?.user) {
-        fetchUserProfile(session.user.id);
-      } else {
-        setLoading(false);
-      }
+      if (session?.user) fetchUserProfile(session.user.id);
+      else setLoading(false);
     });
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
@@ -77,24 +80,28 @@ export const AuthProvider = ({ children }) => {
   }, []);
 
   const signOut = async () => {
-    await supabase.auth.signOut();
+    await supabase.auth.signOut({ scope: 'local' });
     setSession(null);
     setProfile(null);
     setProfileError(null);
   };
 
-  const value = {
-    session,
-    user: session?.user ?? null,
-    profile,
-    profileError,
-    role: profile?.roles?.role_name ?? null,
-    loading,
-    signOut,
-    refreshProfile: () => session?.user && fetchUserProfile(session.user.id),
-  };
-
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+  return (
+    <AuthContext.Provider
+      value={{
+        session,
+        user: session?.user ?? null,
+        profile,
+        profileError,
+        role: profile?.roles?.role_name ?? null,
+        loading,
+        signOut,
+        refreshProfile: () => session?.user && fetchUserProfile(session.user.id),
+      }}
+    >
+      {children}
+    </AuthContext.Provider>
+  );
 };
 
 export const useAuth = () => useContext(AuthContext);
