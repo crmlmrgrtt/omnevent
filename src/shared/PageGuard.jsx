@@ -14,7 +14,7 @@ export function getDefaultRouteForRole(role) {
     normalized.includes('office') ||
     normalized.includes('personnel')
   ) {
-    return '/admin-office/events';
+    return '/admin-office/overview';
   }
 
   return null;

@@ -19,6 +19,12 @@ import Facility from './pages/officers/Facilities';
 import PublishEvent from './pages/officers/Publish';
 import Attendance from './pages/officers/Attendance';
 
+// Admin Office Portal Pages
+import AdminOverview from './pages/admin-office/Overview';
+import AdminEvents from './pages/admin-office/EventProposals';
+import AdminFacilities from './pages/admin-office/FacilityRequests';
+import AdminSchedule from './pages/admin-office/FacilitySchedule';
+
 function HomeRedirect() {
   const { session, role, loading } = useAuth();
 
@@ -129,6 +135,40 @@ export default function App() {
             element={
               <PageGuard allowedRoles={['Department Officer']}>
                 <Attendance />
+              </PageGuard>
+            }
+          />
+
+          {/* Admin Office Portal Routes */}
+          <Route
+            path="/admin-office/overview"
+            element={
+              <PageGuard allowedRoles={['Admin Personnel']}>
+                <AdminOverview />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/admin-office/events"
+            element={
+              <PageGuard allowedRoles={['Admin Personnel']}>
+                <AdminEvents />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/admin-office/facilities"
+            element={
+              <PageGuard allowedRoles={['Admin Personnel']}>
+                <AdminFacilities />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/admin-office/schedule"
+            element={
+              <PageGuard allowedRoles={['Admin Personnel']}>
+                <AdminSchedule />
               </PageGuard>
             }
           />
