@@ -1,0 +1,161 @@
+/* src/pages/landing/landing.css */
+@reference "../../index.css";
+
+.landing-canvas {
+  min-height: 100vh;
+  background: radial-gradient(circle at 12% 18%, #e2f2e7 0%, #f4f9f6 42%, #e9f5ed 100%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem;
+}
+
+.landing-card {
+  width: 100%;
+  max-width: 64rem;
+  background-color: #ffffff;
+  border-radius: 1.75rem;
+  box-shadow: 0 24px 55px -15px rgba(15, 45, 25, 0.14), 0 0 0 1px rgba(22, 56, 34, 0.06);
+  overflow: hidden;
+}
+
+@media (min-width: 1024px) {
+  .landing-card {
+    height: 620px;
+  }
+}
+
+.landing-left-panel {
+  background: linear-gradient(165deg, #214e31 0%, #193d26 58%, #13311e 100%);
+  position: relative;
+  overflow: hidden;
+  height: 100%;
+}
+
+/* Subtle decorative ring in top-right of left panel */
+.landing-left-panel::before {
+  content: "";
+  position: absolute;
+  top: -4.5rem;
+  right: -4.5rem;
+  width: 15rem;
+  height: 15rem;
+  border-radius: 9999px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  pointer-events: none;
+}
+
+.landing-right-panel {
+  background-color: #ffffff;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+/* Scrollable body inside the right panel so Sign Up never stretches the card */
+.landing-scroll-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding-right: 0.35rem;
+  scrollbar-width: thin;
+  scrollbar-color: #cbd5e1 transparent;
+}
+
+.landing-scroll-body::-webkit-scrollbar {
+  width: 5px;
+}
+
+.landing-scroll-body::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.landing-scroll-body::-webkit-scrollbar-thumb {
+  background-color: #cbd5e1;
+  border-radius: 9999px;
+}
+
+.landing-scroll-body::-webkit-scrollbar-thumb:hover {
+  background-color: #94a3b8;
+}
+
+.landing-feature-box {
+  background-color: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  border-radius: 0.875rem;
+  padding: 0.85rem 1rem;
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+  transition: background-color 0.2s ease;
+}
+
+.landing-feature-box:hover {
+  background-color: rgba(255, 255, 255, 0.085);
+}
+
+.landing-feature-icon {
+  width: 2.1rem;
+  height: 2.1rem;
+  border-radius: 0.55rem;
+  background-color: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #a7f3d0;
+  flex-shrink: 0;
+}
+
+.landing-disclaimer-box {
+  background-color: rgba(0, 0, 0, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 0.875rem;
+  padding: 0.85rem 1rem;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.landing-pill-tabs {
+  background-color: #f4f7f5;
+  border: 1px solid #e4ebe6;
+  border-radius: 9999px;
+  padding: 0.25rem;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.25rem;
+  flex-shrink: 0;
+}
+
+.landing-pill-btn {
+  padding: 0.45rem 0.75rem;
+  border-radius: 9999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: #5c6f62;
+  transition: all 0.18s ease;
+  cursor: pointer;
+}
+
+.landing-pill-btn:hover {
+  color: #193d26;
+}
+
+.landing-pill-btn.active {
+  background-color: #ffffff;
+  color: #163822;
+  box-shadow: 0 2px 6px rgba(16, 42, 25, 0.08);
+}
+
+.landing-field {
+  @apply w-full px-3.5 py-2.5 rounded-xl border border-gray-200 bg-white text-xs text-gray-800 placeholder:text-gray-400 transition-all;
+}
+
+.landing-field:focus {
+  @apply outline-none border-[#1D4B2C] ring-2 ring-[#1D4B2C]/15;
+}
+
+.landing-submit-btn {
+  @apply w-full py-2.5 px-4 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold transition-all shadow-sm disabled:opacity-50 cursor-pointer;
+}

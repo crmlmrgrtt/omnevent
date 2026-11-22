@@ -1,24 +1,41 @@
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
-import PageGuard, { getHomeRouteForRole } from './shared/PageGuard';
+import PageGuard, { getDefaultRouteForRole } from './shared/PageGuard';
 
-// 1. Welcome & Public Verification Pages
-import WelcomePortal from './pages/welcome/WelcomePortal';
-import PublicVerify from './pages/welcome/PublicVerify';
+// Public Pages
+import LandingPortal from './pages/landing/LandingPortal';
+
+// Student Portal Pages
+import BrowseEvents from './pages/students/BrowseEvents';
+import MyEvaluations from './pages/students/MyEvaluations';
+import MyCertificates from './pages/students/MyCertificates';
+
+// Officer Portal Pages
+import Overview from './pages/officers/Overview';
+import Masterlist from './pages/officers/StudentMasterlist';
+import Events from './pages/officers/Events';
+import CreateEvent from './pages/officers/CreateEvent';
+import Facility from './pages/officers/Facilities';
+import PublishEvent from './pages/officers/Publish';
+import Attendance from './pages/officers/Attendance';
 
 function HomeRedirect() {
   const { session, role, loading } = useAuth();
 
   if (loading) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-[#041604] text-emerald-200 text-sm">
+      <div className="min-h-screen flex items-center justify-center bg-[#F2F7F4] text-[#1D4B2C] text-sm font-medium">
         Loading OmnEvent DWCC...
       </div>
     );
   }
 
-  if (!session) return <Navigate to="/welcome" replace />;
-  return <Navigate to={getHomeRouteForRole(role) || '/welcome'} replace />;
+  if (!session) {
+    return <Navigate to="/login" replace />;
+  }
+
+  const target = getDefaultRouteForRole(role);
+  return <Navigate to={target || '/login'} replace />;
 }
 
 export default function App() {
@@ -27,13 +44,94 @@ export default function App() {
       <BrowserRouter>
         <Routes>
           {/* Front Door & Public Verification */}
-          <Route path="/welcome" element={<WelcomePortal />} />
-          <Route path="/verify" element={<PublicVerify />} />
-          <Route path="/verify/:code" element={<PublicVerify />} />
+          <Route path="/login" element={<LandingPortal initialTab="signin" />} />
+          <Route path="/signup" element={<LandingPortal initialTab="signup" />} />
+          <Route path="/verify" element={<LandingPortal initialTab="verify" />} />
+          <Route path="/verify/:code" element={<LandingPortal initialTab="verify" />} />
 
-          {/* Role routes will be added here one by one as we build each user */}
-          <Route path="/" element={<HomeRedirect />} />
-          <Route path="*" element={<HomeRedirect />} />
+          {/* Student Portal Routes */}
+          <Route
+            path="/students/events"
+            element={
+              <PageGuard allowedRoles={['Student']}>
+                <BrowseEvents />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/students/evaluations"
+            element={
+              <PageGuard allowedRoles={['Student']}>
+                <MyEvaluations />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/students/certificates"
+            element={
+              <PageGuard allowedRoles={['Student']}>
+                <MyCertificates />
+              </PageGuard>
+            }
+          />
+
+          {/* Officer Portal Routes */}
+          <Route
+            path="/officers/overview"
+            element={
+              <PageGuard allowedRoles={['Department Officer']}>
+                <Overview />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/officers/masterlist"
+            element={
+              <PageGuard allowedRoles={['Department Officer']}>
+                <Masterlist />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/officers/events"
+            element={
+              <PageGuard allowedRoles={['Department Officer']}>
+                <Events />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/officers/events/create"
+            element={
+              <PageGuard allowedRoles={['Department Officer']}>
+                <CreateEvent />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/officers/facilities"
+            element={
+              <PageGuard allowedRoles={['Department Officer']}>
+                <Facility />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/officers/publish-event"
+            element={
+              <PageGuard allowedRoles={['Department Officer']}>
+                <PublishEvent />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/officers/attendance"
+            element={
+              <PageGuard allowedRoles={['Department Officer']}>
+                <Attendance />
+              </PageGuard>
+            }
+          />
         </Routes>
       </BrowserRouter>
     </AuthProvider>

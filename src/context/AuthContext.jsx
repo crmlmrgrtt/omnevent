@@ -9,21 +9,31 @@ export const AuthProvider = ({ children }) => {
   const [profileError, setProfileError] = useState(null);
   const [loading, setLoading] = useState(true);
 
-  const fetchUserProfile = async (authUserId) => {
+  const fetchUserProfile = async (currentSession) => {
+    const authUserId = currentSession?.user?.id;
+    const accessToken = currentSession?.access_token;
+
+    if (!authUserId || !accessToken) {
+      setProfile(null);
+      setLoading(false);
+      return;
+    }
+
     try {
       setProfileError(null);
+
+      // Ensure the Supabase client session is synced with the fresh JWT
+      const { data: { session: liveSession } } = await supabase.auth.getSession();
+      if (!liveSession?.access_token) {
+        setProfile(null);
+        setLoading(false);
+        return;
+      }
+
       const { data, error } = await supabase
         .from('users')
         .select(`
-          user_id,
-          auth_user_id,
-          dwcc_id_number,
-          first_name,
-          last_name,
-          email,
-          account_status,
-          department_id,
-          role_id,
+          *,
           roles ( role_id, role_name ),
           departments ( department_id, department_code, department_name )
         `)
@@ -41,6 +51,7 @@ export const AuthProvider = ({ children }) => {
         departments: deptObj || null,
       });
     } catch (err) {
+      console.error('Error loading DWCC user profile:', err.message);
       setProfile(null);
       setProfileError(err.message);
     } finally {
@@ -54,23 +65,29 @@ export const AuthProvider = ({ children }) => {
     supabase.auth.getSession().then(({ data: { session } }) => {
       if (!mounted) return;
       setSession(session);
-      if (session?.user) fetchUserProfile(session.user.id);
-      else setLoading(false);
+      if (session?.user) {
+        fetchUserProfile(session);
+      } else {
+        setLoading(false);
+      }
     });
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
       if (!mounted) return;
       setSession(session);
-      if (session?.user) {
-        setLoading(true);
-        setTimeout(() => {
-          if (mounted) fetchUserProfile(session.user.id);
-        }, 0);
-      } else {
+
+      if (event === 'SIGNED_OUT' || !session?.user) {
         setProfile(null);
         setProfileError(null);
         setLoading(false);
+        return;
       }
+
+      // Defer slightly so Supabase finishes persisting the new session token
+      setLoading(true);
+      setTimeout(() => {
+        if (mounted) fetchUserProfile(session);
+      }, 100);
     });
 
     return () => {
@@ -86,22 +103,18 @@ export const AuthProvider = ({ children }) => {
     setProfileError(null);
   };
 
-  return (
-    <AuthContext.Provider
-      value={{
-        session,
-        user: session?.user ?? null,
-        profile,
-        profileError,
-        role: profile?.roles?.role_name ?? null,
-        loading,
-        signOut,
-        refreshProfile: () => session?.user && fetchUserProfile(session.user.id),
-      }}
-    >
-      {children}
-    </AuthContext.Provider>
-  );
+  const value = {
+    session,
+    user: session?.user ?? null,
+    profile,
+    profileError,
+    role: profile?.roles?.role_name ?? null,
+    loading,
+    signOut,
+    refreshProfile: () => session && fetchUserProfile(session),
+  };
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 };
 
 export const useAuth = () => useContext(AuthContext);
