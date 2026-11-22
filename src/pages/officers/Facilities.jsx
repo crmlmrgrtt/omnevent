@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Bell,
-  ArrowRight,
   CheckCircle2,
   Eye,
   ChevronLeft,
@@ -56,6 +55,11 @@ function toIsoDateLocal(dateObj) {
   const d = String(dateObj.getDate()).padStart(2, '0');
   return `${y}-${m}-${d}`;
 }
+
+const ALLOWED_FACILITY_EVENT_STATUSES = new Set([
+  'Approved',
+  'Project Proposal Approved',
+]);
 
 export default function Facilities() {
   const { profile } = useAuth();
@@ -121,6 +125,22 @@ export default function Facilities() {
     }
     return `${monMonth} ${mon.getDate()} – ${sunMonth} ${sun.getDate()}, ${sun.getFullYear()}`;
   }, [weekDays]);
+
+  // Find the currently selected event in the dropdown/form
+  const selectedEvent = useMemo(
+    () =>
+      deptEvents.find((ev) => String(ev.event_id) === String(selectedEventId)) ||
+      null,
+    [deptEvents, selectedEventId]
+  );
+
+  // Disable submit facility request button if the event is not yet approved
+  const isEventEligibleForFacility = Boolean(
+    selectedEvent &&
+      ALLOWED_FACILITY_EVENT_STATUSES.has(
+        String(selectedEvent.approval_status || '').trim()
+      )
+  );
 
   // 1. Fetch Venues, Department Events, Department Clearances & Campus-Wide Schedule
   const fetchFacilityData = useCallback(async () => {
@@ -198,6 +218,22 @@ export default function Facilities() {
     e.preventDefault();
     if (!profile?.department_id || !profile?.user_id) return;
 
+    if (!selectedEventId || !selectedEvent) {
+      setBanner({
+        type: 'error',
+        text: 'Please select an event first before requesting a campus venue.',
+      });
+      return;
+    }
+
+    if (!isEventEligibleForFacility) {
+      setBanner({
+        type: 'error',
+        text: `Facility requests can only be submitted once the event status is "Project Proposal Approved" or "Approved" (current status: ${selectedEvent.approval_status}).`,
+      });
+      return;
+    }
+
     if (!selectedVenueId || !eventDate || !startTime || !endTime) {
       setBanner({
         type: 'error',
@@ -210,14 +246,6 @@ export default function Facilities() {
       setBanner({
         type: 'error',
         text: 'End time must be later than start time.',
-      });
-      return;
-    }
-
-    if (!selectedEventId) {
-      setBanner({
-        type: 'error',
-        text: 'No active event request found for your department. Create an event request first before booking a campus venue.',
       });
       return;
     }
@@ -505,13 +533,26 @@ export default function Facilities() {
                 >
                   {deptEvents.map((ev) => (
                     <option key={ev.event_id} value={ev.event_id}>
-                      {ev.event_id} · {ev.title}
+                      {ev.event_id} · {ev.title} ({ev.approval_status})
                     </option>
                   ))}
                 </select>
               </div>
             )}
           </div>
+
+          {/* Event Selector Status Lock Notice */}
+          {selectedEvent && !isEventEligibleForFacility && (
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200/80 text-xs text-amber-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <span>
+                Facility requests are locked until the Admin Office sets this event to{' '}
+                <strong>Project Proposal Approved</strong> or <strong>Approved</strong>.
+              </span>
+              <span className="px-2.5 py-0.5 rounded bg-amber-100 font-semibold shrink-0 w-fit">
+                Current: {selectedEvent.approval_status}
+              </span>
+            </div>
+          )}
 
           <form onSubmit={handleSubmitFacilityRequest} className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3.5">
@@ -585,15 +626,20 @@ export default function Facilities() {
                 All fields are required. Venue use is subject to Admin Office clearance.
               </p>
 
+              {/* Submit Facility Request Button */}
               <button
                 type="submit"
-                disabled={submitting}
-                className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold transition-colors disabled:opacity-50 shrink-0"
+                disabled={!isEventEligibleForFacility || submitting}
+                title={
+                  !selectedEvent
+                    ? 'Select an event first'
+                    : !isEventEligibleForFacility
+                      ? 'Event must be Approved or Project Proposal Approved before requesting a facility'
+                      : 'Submit facility request'
+                }
+                className="px-5 py-2.5 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-[#1D4B2C] shrink-0"
               >
-                <span>
-                  {submitting ? 'Submitting...' : 'Submit Facility Request'}
-                </span>
-                <ArrowRight className="w-3.5 h-3.5" />
+                {submitting ? 'Submitting...' : 'Submit Facility Request'}
               </button>
             </div>
           </form>
@@ -683,8 +729,8 @@ export default function Facilities() {
                             (req.clearance_status === 'Pending Queue'
                               ? 'Awaiting venue coordinator review.'
                               : req.clearance_status === 'Approved'
-                              ? 'Cleared by Admin Office.'
-                              : 'No remarks provided.')}
+                                ? 'Cleared by Admin Office.'
+                                : 'No remarks provided.')}
                         </td>
 
                         <td className="py-3.5 pl-3 text-right whitespace-nowrap">

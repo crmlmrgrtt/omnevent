@@ -177,3 +177,16 @@ export default function App() {
     </AuthProvider>
   );
 }
+
+import { useEffect } from "react";
+
+useEffect(() => {
+  const handleContextMenu = (event) => {
+    event.preventDefault();
+  };
+
+  document.addEventListener("contextmenu", handleContextMenu);
+  return () => {
+    document.removeEventListener("contextmenu", handleContextMenu);
+  };
+}, []);

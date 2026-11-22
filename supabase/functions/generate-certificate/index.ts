@@ -1,147 +1,215 @@
 import { serve } from "https://deno.land/std@0.177.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.3";
-import { PDFDocument, rgb, StandardFonts } from "https://esm.sh/pdf-lib@1.17.1";
+import nodemailer from "npm:nodemailer@6.9.10";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
 };
 
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
 serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
   }
 
+  let certificateId: number | string | undefined;
+
   try {
-    const { event_id, student_id } = await req.json();
+    const body = await req.json();
+    certificateId = body?.certificate_id ?? body?.certificateId;
 
-    // Initialize Admin client using Supabase service_role key
-    const supabaseAdmin = createClient(
-      Deno.env.get("SUPABASE_URL") ?? "",
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? ""
+    const {
+      event_id,
+      student_id,
+      recipient_email,
+      recipientEmail,
+      student_name,
+      studentName,
+      event_title,
+      eventTitle,
+      certificate_code,
+      certificateCode,
+      certificate_url,
+      certificateUrl,
+      pdf_base64,
+      pdfBase64,
+    } = body;
+
+    const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
+    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+    const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
+
+    let certRow: Record<string, unknown> | null = null;
+    if (certificateId) {
+      const { data } = await supabaseAdmin
+        .from("issued_certificates")
+        .select("certificate_id, certificate_code, issued_student_fullname, pdf_file_path, email_dispatch_status")
+        .eq("certificate_id", certificateId)
+        .maybeSingle();
+      certRow = data;
+    } else if (event_id && student_id) {
+      const { data } = await supabaseAdmin
+        .from("issued_certificates")
+        .select("certificate_id, certificate_code, issued_student_fullname, pdf_file_path, email_dispatch_status")
+        .eq("event_id", event_id)
+        .eq("student_id", student_id)
+        .order("certificate_id", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      certRow = data;
+      if (certRow?.certificate_id) {
+        certificateId = certRow.certificate_id as number;
+      }
+    }
+
+    let toEmail = String(recipient_email || recipientEmail || "").trim();
+    let resolvedStudentName = String(
+      student_name || studentName || certRow?.issued_student_fullname || ""
+    ).trim();
+
+    if ((!toEmail || !resolvedStudentName) && student_id) {
+      const { data: userRow } = await supabaseAdmin
+        .from("users")
+        .select("email, first_name, last_name")
+        .eq("user_id", student_id)
+        .maybeSingle();
+
+      if (!toEmail && userRow?.email) {
+        toEmail = String(userRow.email).trim();
+      }
+      if (!resolvedStudentName && userRow) {
+        resolvedStudentName = `${userRow.first_name || ""} ${userRow.last_name || ""}`.trim();
+      }
+    }
+
+    if (!toEmail) {
+      throw new Error("Recipient email is missing.");
+    }
+
+    let resolvedEventTitle = String(event_title || eventTitle || "").trim();
+    if (!resolvedEventTitle && event_id) {
+      const { data: eventRow } = await supabaseAdmin
+        .from("events")
+        .select("title")
+        .eq("event_id", event_id)
+        .maybeSingle();
+      resolvedEventTitle = String(eventRow?.title || event_id);
+    }
+
+    const finalCode = String(
+      certificate_code || certificateCode || certRow?.certificate_code || "VERIFIED"
     );
+    const finalUrl = String(
+      certificate_url || certificateUrl || ""
+    ).trim();
+    const safeName = resolvedStudentName || "DWCC Student";
+    const safeEvent = resolvedEventTitle || "DWCC Event";
 
-    // 1. Fetch Student, Event, and Certificate Template metadata
-    const [{ data: student }, { data: event }, { data: certTemplate }] = await Promise.all([
-      supabaseAdmin.from("users").select("*").eq("user_id", student_id).single(),
-      supabaseAdmin.from("events").select("*").eq("event_id", event_id).single(),
-      supabaseAdmin.from("certificate_templates").select("*").eq("event_id", event_id).single(),
-    ]);
-
-    if (!student || !event || !certTemplate) {
-      throw new Error("Missing student, event, or certificate template configuration.");
+    let attachmentBase64 = String(pdf_base64 || pdfBase64 || "").trim();
+    if (!attachmentBase64 && /^https?:\/\//i.test(finalUrl)) {
+      try {
+        const fileRes = await fetch(finalUrl);
+        if (fileRes.ok) {
+          const buf = new Uint8Array(await fileRes.arrayBuffer());
+          attachmentBase64 = uint8ToBase64(buf);
+        }
+      } catch (fetchErr) {
+        console.error("Could not fetch certificate file for attachment:", fetchErr);
+      }
     }
 
-    const fullName = `${student.first_name} ${student.last_name}`.toUpperCase();
-    const certCode = `CERT-${event_id}-${student.dwcc_id_number}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
+    const attachments = attachmentBase64
+      ? [
+          {
+            filename: `${finalCode}.pdf`,
+            content: attachmentBase64,
+            encoding: "base64",
+            contentType: "application/pdf",
+          },
+        ]
+      : [];
 
-    // 2. Download base PDF template from private 'certificate-templates' bucket
-    const { data: templateBlob, error: downloadError } = await supabaseAdmin.storage
-      .from("certificate-templates")
-      .download(certTemplate.template_file_path);
-
-    if (downloadError) throw downloadError;
-
-    // 3. Render dynamic student name and verification code onto PDF
-    const pdfBytes = await templateBlob.arrayBuffer();
-    const pdfDoc = await PDFDocument.load(pdfBytes);
-    const pages = pdfDoc.getPages();
-    const firstPage = pages[0];
-    const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
-    const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
-
-    const coords = JSON.parse(certTemplate.placeholder_positions_json || '{"nameX":250,"nameY":300,"codeX":50,"codeY":40}');
-
-    firstPage.drawText(fullName, {
-      x: coords.nameX ?? 250,
-      y: coords.nameY ?? 300,
-      size: coords.fontSize ?? 26,
-      font: fontBold,
-      color: rgb(0.1, 0.1, 0.1),
-    });
-
-    firstPage.drawText(`Verification Code: ${certCode}`, {
-      x: coords.codeX ?? 50,
-      y: coords.codeY ?? 40,
-      size: 10,
-      font: fontRegular,
-      color: rgb(0.35, 0.35, 0.35),
-    });
-
-    const finalPdfBytes = await pdfDoc.save();
-    const outputFilePath = `${event_id}/${certCode}.pdf`;
-
-    // 4. Insert record into 'issued_certificates' FIRST (triggers trg_gate_issued_certificates check)
-    const { data: issuedRecord, error: insertError } = await supabaseAdmin
-      .from("issued_certificates")
-      .insert({
-        certificate_code: certCode,
-        event_id,
-        student_id,
-        issued_student_fullname: fullName,
-        pdf_file_path: outputFilePath,
-        email_dispatch_status: "Pending",
-      })
-      .select()
-      .single();
-
-    if (insertError) throw insertError;
-
-    // 5. Upload finalized PDF to private 'issued-certificates' bucket
-    const { error: uploadError } = await supabaseAdmin.storage
-      .from("issued-certificates")
-      .upload(outputFilePath, finalPdfBytes, {
-        contentType: "application/pdf",
-        upsert: true,
-      });
-
-    if (uploadError) throw uploadError;
-
-    // 6. Generate 7-day Signed URL & Dispatch Email via Resend API
-    const { data: signedUrlData } = await supabaseAdmin.storage
-      .from("issued-certificates")
-      .createSignedUrl(outputFilePath, 60 * 60 * 24 * 7);
-
-    const resendApiKey = Deno.env.get("RESEND_API_KEY");
-    let dispatchStatus = "Failed";
-
-    if (resendApiKey && signedUrlData?.signedUrl) {
-      const emailRes = await fetch("https://api.resend.com/emails", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${resendApiKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          from: "OmnEvent DWCC <onboarding@resend.dev>",
-          to: [student.email],
-          subject: `Certificate of Participation: ${event.title}`,
-          html: `
-            <h2>Congratulations, ${student.first_name}!</h2>
-            <p>Thank you for attending <strong>${event.title}</strong> and completing the post-event evaluation.</p>
-            <p><strong>Verification Code:</strong> ${certCode}</p>
-            <p><a href="${signedUrlData.signedUrl}">Download Your Official Certificate (PDF)</a></p>
-            <p>You can also access all your certificates anytime in your OmnEvent Student Certificate Portfolio.</p>
-          `,
-        }),
-      });
-
-      if (emailRes.ok) dispatchStatus = "Sent";
+    const gmailUser = Deno.env.get("GMAIL_USER");
+    const gmailPass = Deno.env.get("GMAIL_APP_PASSWORD");
+    if (!gmailUser || !gmailPass) {
+      throw new Error("Missing GMAIL_USER or GMAIL_APP_PASSWORD secret.");
     }
 
-    // 7. Update email_dispatch_status
-    await supabaseAdmin
-      .from("issued_certificates")
-      .update({ email_dispatch_status: dispatchStatus })
-      .eq("certificate_id", issuedRecord.certificate_id);
+    const transporter = nodemailer.createTransport({
+      host: "smtp.gmail.com",
+      port: 465,
+      secure: true,
+      auth: {
+        user: gmailUser,
+        pass: gmailPass,
+      },
+    });
+
+    await transporter.sendMail({
+      from: `"OmnEvent DWCC" <${gmailUser}>`,
+      to: toEmail,
+      subject: `Certificate of Participation: ${safeEvent}`,
+      html: `
+        <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #111827;">
+          <h2>Congratulations, ${safeName}!</h2>
+          <p>Thank you for attending and completing the evaluation for <strong>${safeEvent}</strong>.</p>
+          <p><strong>Verification Code:</strong> <code>${finalCode}</code></p>
+          ${
+            /^https?:\/\//i.test(finalUrl)
+              ? `<p><a href="${finalUrl}" target="_blank" rel="noopener noreferrer">View / Download Your Certificate</a></p>`
+              : "<p>Your certificate is attached as a PDF and can also be viewed in your OmnEvent Student Certificate Portfolio.</p>"
+          }
+        </div>
+      `,
+      attachments,
+    });
+
+    if (certificateId) {
+      await supabaseAdmin
+        .from("issued_certificates")
+        .update({ email_dispatch_status: "Sent" })
+        .eq("certificate_id", certificateId);
+    }
 
     return new Response(
-      JSON.stringify({ success: true, certificate_code: certCode, email_dispatch_status: dispatchStatus }),
+      JSON.stringify({
+        success: true,
+        certificate_code: finalCode,
+        email_dispatch_status: "Sent",
+      }),
       { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 200 }
     );
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error("generate-certificate error:", message);
+
+    if (certificateId) {
+      try {
+        const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
+        const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+        if (supabaseUrl && serviceRoleKey) {
+          const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
+          await supabaseAdmin
+            .from("issued_certificates")
+            .update({ email_dispatch_status: "Failed" })
+            .eq("certificate_id", certificateId);
+        }
+      } catch {
+        // Ignore secondary update error
+      }
+    }
+
     return new Response(
-      JSON.stringify({ success: false, error: error.message }),
+      JSON.stringify({ success: false, email_dispatch_status: "Failed", error: message }),
       { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 400 }
     );
   }

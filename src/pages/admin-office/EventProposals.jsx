@@ -370,11 +370,7 @@ export default function EventProposals() {
     setFeedbackBanner(null);
 
     try {
-      const dbApprovalStatus =
-        nextStatusValue === 'Project Proposal Approved'
-          ? 'Pending Queue'
-          : nextStatusValue;
-
+      const dbApprovalStatus = nextStatusValue;
       const { error: updErr } = await supabase
         .from('events')
         .update({ approval_status: dbApprovalStatus })
@@ -400,7 +396,7 @@ export default function EventProposals() {
       setFeedbackBanner({
         type: 'success',
         text: `Updated "${editingEvent.title}" (${editingEvent.event_id}) to ${
-          nextStatusValue === 'Pending Queue' ? 'Pending' : nextStatusValue
+          nextStatusValue === 'Pending' ? 'Pending' : nextStatusValue
         }.`,
       });
       setEditingEvent(null);
@@ -903,14 +899,14 @@ export default function EventProposals() {
                   onChange={(e) => setNextStatusValue(e.target.value)}
                   className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 text-xs font-semibold text-gray-900 bg-white focus:outline-none focus:border-[#1D4B2C]"
                 >
-                  <option value="Pending Queue">Pending</option>
+                  <option value="Pending">Pending</option>
                   <option value="Project Proposal Approved">
                     Project Proposal Approved (Proceed to Facility Clearance)
                   </option>
                   <option value="Approved">
                     Approved (Unlock Event Setup & Publishing)
                   </option>
-                  <option value="Declined">Declined</option>
+                  <option value="Rejected">Rejected</option>
                 </select>
               </div>
 

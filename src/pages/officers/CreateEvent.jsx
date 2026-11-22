@@ -33,7 +33,7 @@ export default function CreateEvent() {
     // Form State
     const [title, setTitle] = useState('');
     const [description, setDescription] = useState('');
-    const [audienceScope, setAudienceScope] = useState('Department Exclusive'); // 'Department Exclusive' | 'Open to All DWCC'
+    const [audienceScope, setAudienceScope] = useState('Department-Only'); // 'Department-Only' | 'Campus-Wide'
     const [participantLimit, setParticipantLimit] = useState('');
     const [registrationDeadline, setRegistrationDeadline] = useState('');
     const [modality, setModality] = useState('Online'); // 'Online' | 'Campus Facility'
@@ -145,7 +145,7 @@ export default function CreateEvent() {
                 audience_scope: audienceScope,
                 max_registration_limit: limitNum,
                 registration_deadline: new Date(registrationDeadline).toISOString(),
-                approval_status: 'Pending Admin Clearance',
+                approval_status: 'Pending',
                 evaluation_unlocked: false,
             });
 
@@ -176,7 +176,7 @@ export default function CreateEvent() {
             // Reset form and advance to next Event ID
             setTitle('');
             setDescription('');
-            setAudienceScope('Department Exclusive');
+            setAudienceScope('Department-Only');
             setParticipantLimit('');
             setRegistrationDeadline('');
             setModality('Online');
@@ -349,19 +349,19 @@ export default function CreateEvent() {
                                 {/* Department-Only */}
                                 <button
                                     type="button"
-                                    onClick={() => setAudienceScope('Department Exclusive')}
-                                    className={`flex items-start gap-3 p-4 rounded-xl border text-left transition-all ${audienceScope === 'Department Exclusive'
+                                    onClick={() => setAudienceScope('Department-Only')}
+                                    className={`flex items-start gap-3 p-4 rounded-xl border text-left transition-all ${audienceScope === 'Department-Only'
                                             ? 'border-[#1D4B2C] bg-[#F2F7F4]/80 ring-1 ring-[#1D4B2C]/20'
                                             : 'border-gray-200 bg-white hover:border-gray-300'
                                         }`}
                                 >
                                     <span
-                                        className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${audienceScope === 'Department Exclusive'
+                                        className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${audienceScope === 'Department-Only'
                                                 ? 'border-[#1D4B2C]'
                                                 : 'border-gray-300'
                                             }`}
                                     >
-                                        {audienceScope === 'Department Exclusive' && (
+                                        {audienceScope === 'Department-Only' && (
                                             <span className="w-2 h-2 rounded-full bg-[#1D4B2C]" />
                                         )}
                                     </span>
@@ -378,19 +378,19 @@ export default function CreateEvent() {
                                 {/* Campus-Wide */}
                                 <button
                                     type="button"
-                                    onClick={() => setAudienceScope('Open to All DWCC')}
-                                    className={`flex items-start gap-3 p-4 rounded-xl border text-left transition-all ${audienceScope === 'Open to All DWCC'
+                                    onClick={() => setAudienceScope('Campus-Wide')}
+                                    className={`flex items-start gap-3 p-4 rounded-xl border text-left transition-all ${audienceScope === 'Campus-Wide'
                                             ? 'border-[#1D4B2C] bg-[#F2F7F4]/80 ring-1 ring-[#1D4B2C]/20'
                                             : 'border-gray-200 bg-white hover:border-gray-300'
                                         }`}
                                 >
                                     <span
-                                        className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${audienceScope === 'Open to All DWCC'
+                                        className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${audienceScope === 'Campus-Wide'
                                                 ? 'border-[#1D4B2C]'
                                                 : 'border-gray-300'
                                             }`}
                                     >
-                                        {audienceScope === 'Open to All DWCC' && (
+                                        {audienceScope === 'Campus-Wide' && (
                                             <span className="w-2 h-2 rounded-full bg-[#1D4B2C]" />
                                         )}
                                     </span>

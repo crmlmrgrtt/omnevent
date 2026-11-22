@@ -6,6 +6,7 @@ import {
   ClipboardCheck,
   X,
   Download,
+  FileText,
 } from 'lucide-react';
 import { supabase } from '../../lib/supabaseClient';
 import { useAuth } from '../../context/AuthContext';
@@ -17,11 +18,39 @@ export const STUDENT_NAV_ITEMS = [
   { label: 'Certificates', to: '/students/certificates', icon: Award },
 ];
 
+async function resolveCertificateUrl(cert) {
+  if (!cert?.pdf_file_path) return '';
+  const raw = String(cert.pdf_file_path).trim();
+  if (/^https?:\/\//i.test(raw)) return raw;
+
+  for (const bucket of ['issued-certificates', 'event-banners']) {
+    const { data, error } = await supabase.storage
+      .from(bucket)
+      .createSignedUrl(raw, 60 * 60);
+    if (!error && data?.signedUrl) {
+      return data.signedUrl;
+    }
+  }
+
+  return '';
+}
+
+function isPdfAsset(cert, url) {
+  const pathLower = String(cert?.pdf_file_path || '').toLowerCase();
+  const urlLower = String(url || '').toLowerCase();
+  return (
+    pathLower.endsWith('.pdf') ||
+    urlLower.includes('.pdf') ||
+    urlLower.includes('application/pdf')
+  );
+}
+
 export default function MyCertificates() {
   const { profile } = useAuth();
   const navigate = useNavigate();
 
   const [certificates, setCertificates] = useState([]);
+  const [resolvedUrls, setResolvedUrls] = useState({});
   const [loading, setLoading] = useState(true);
   const [selectedCert, setSelectedCert] = useState(null);
   const [downloading, setDownloading] = useState(false);
@@ -43,7 +72,7 @@ export default function MyCertificates() {
           events (
             event_id,
             title,
-            departments ( department_code, department_name ),
+            departments:organizing_department_id ( department_code, department_name ),
             facility_clearances ( event_date )
           )
         `)
@@ -52,6 +81,14 @@ export default function MyCertificates() {
 
       if (!error && data) {
         setCertificates(data);
+
+        const urlEntries = await Promise.all(
+          data.map(async (cert) => {
+            const url = await resolveCertificateUrl(cert);
+            return [cert.certificate_id, url];
+          })
+        );
+        setResolvedUrls(Object.fromEntries(urlEntries));
       }
       setLoading(false);
     };
@@ -82,26 +119,32 @@ export default function MyCertificates() {
     setDownloading(true);
 
     try {
-      // 1. If a generated PDF path exists in Supabase Storage, download/open signed URL
-      if (cert.pdf_file_path) {
-        if (cert.pdf_file_path.startsWith('http')) {
-          window.open(cert.pdf_file_path, '_blank', 'noopener,noreferrer');
-          setDownloading(false);
-          return;
-        }
+      const fileUrl =
+        resolvedUrls[cert.certificate_id] || (await resolveCertificateUrl(cert));
+      const extension = isPdfAsset(cert, fileUrl) ? 'pdf' : 'png';
 
-        const { data, error } = await supabase.storage
-          .from('issued-certificates')
-          .createSignedUrl(cert.pdf_file_path, 120);
-
-        if (!error && data?.signedUrl) {
-          window.open(data.signedUrl, '_blank', 'noopener,noreferrer');
-          setDownloading(false);
-          return;
+      if (fileUrl) {
+        try {
+          const res = await fetch(fileUrl);
+          if (res.ok) {
+            const blob = await res.blob();
+            const blobUrl = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = blobUrl;
+            link.download = `${cert.certificate_code || 'certificate'}.${extension}`;
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            URL.revokeObjectURL(blobUrl);
+            return;
+          }
+        } catch {
+          // Fall back to opening signed/public URL in a new tab
         }
+        window.open(fileUrl, '_blank', 'noopener,noreferrer');
+        return;
       }
 
-      // 2. Fallback: Trigger print/save-as-PDF on the formatted credential preview
       window.print();
     } finally {
       setDownloading(false);
@@ -116,7 +159,60 @@ export default function MyCertificates() {
     const eventDate = clearance?.event_date || cert.issued_at;
     const recipientName =
       cert.issued_student_fullname ||
-      (profile ? `${profile.first_name} ${profile.last_name}` : 'DWCC Student');
+      (profile
+        ? `${profile.first_name || ''} ${profile.last_name || ''}`.trim()
+        : '') ||
+      'DWCC Student';
+
+    const assetUrl = resolvedUrls[cert.certificate_id] || '';
+    const isPdf = isPdfAsset(cert, assetUrl);
+
+    if (assetUrl && !isPdf) {
+      return (
+        <div
+          className={`bg-white border border-gray-200/90 shadow-2xs overflow-hidden flex items-center justify-center aspect-[1.42/1] ${
+            compact ? 'rounded-md' : 'rounded-xl'
+          }`}
+        >
+          <img
+            src={assetUrl}
+            alt={`Certificate for ${recipientName} - ${ev?.title || cert.certificate_code}`}
+            className="w-full h-full object-contain"
+          />
+        </div>
+      );
+    }
+
+    if (assetUrl && isPdf) {
+      if (compact) {
+        return (
+          <div className="bg-white border border-gray-200/90 shadow-2xs overflow-hidden rounded-md aspect-[1.42/1] flex flex-col items-center justify-center p-3 text-center gap-1.5">
+            <div className="w-8 h-8 rounded-full bg-[#F2F7F4] border border-[#D4E4DA] flex items-center justify-center">
+              <FileText className="w-4 h-4 text-[#1D4B2C]" />
+            </div>
+            <p className="text-[10px] font-bold text-gray-900 line-clamp-1">
+              {recipientName}
+            </p>
+            <p className="text-[9px] font-mono text-[#1D4B2C] truncate max-w-full">
+              {cert.certificate_code}
+            </p>
+            <span className="text-[8px] font-semibold uppercase tracking-wider text-gray-400">
+              PDF Certificate Ready
+            </span>
+          </div>
+        );
+      }
+
+      return (
+        <div className="bg-white border border-gray-200/90 shadow-2xs overflow-hidden rounded-xl aspect-[1.42/1]">
+          <iframe
+            src={`${assetUrl}#toolbar=0&navpanes=0&scrollbar=0&view=FitH`}
+            title={`Certificate PDF for ${recipientName}`}
+            className="w-full h-full border-0"
+          />
+        </div>
+      );
+    }
 
     return (
       <div
@@ -197,7 +293,6 @@ export default function MyCertificates() {
   return (
     <SidebarLayout portalLabel="DWCC STUDENT PORTAL" navItems={STUDENT_NAV_ITEMS}>
       <div className="space-y-6">
-        {/* Hero Header */}
         <div>
           <p className="text-[11px] font-bold tracking-wider uppercase text-[#1D4B2C]">
             CERTIFICATES
@@ -210,7 +305,6 @@ export default function MyCertificates() {
           </p>
         </div>
 
-        {/* Loading Skeleton */}
         {loading ? (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-2">
             {[1, 2].map((n) => (
@@ -221,7 +315,6 @@ export default function MyCertificates() {
             ))}
           </div>
         ) : certificates.length === 0 ? (
-          /* EMPTY STATE (Matches Mockup 2) */
           <div className="pt-4 flex justify-center">
             <div className="w-full max-w-2xl rounded-2xl bg-[#F2F7F4] border border-[#E2ECE6] px-8 py-16 text-center flex flex-col items-center">
               <div className="w-11 h-11 rounded-full bg-white border border-[#D4E4DA] flex items-center justify-center mb-4">
@@ -237,7 +330,7 @@ export default function MyCertificates() {
 
               <button
                 type="button"
-                onClick={() => navigate('/student/events')}
+                onClick={() => navigate('/students/events')}
                 className="mt-6 px-6 py-2.5 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold transition-colors"
               >
                 Explore Available Events
@@ -245,14 +338,11 @@ export default function MyCertificates() {
             </div>
           </div>
         ) : (
-          /* POPULATED STATE (Matches Mockup 1) */
           <>
-            {/* Gmail Delivery Callout Strip */}
             <div className="rounded-2xl bg-[#F2F7F4] border border-[#E2ECE6] px-5 py-3.5 text-xs text-gray-600">
               Your certificates are also delivered to your Gmail.
             </div>
 
-            {/* Section Subheader */}
             <div className="flex items-center justify-between pt-1">
               <h2 className="text-sm font-bold text-gray-900">
                 Earned certificates
@@ -263,7 +353,6 @@ export default function MyCertificates() {
               </span>
             </div>
 
-            {/* 2-Column Certificate Cards Grid */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               {certificates.map((cert) => {
                 const ev = Array.isArray(cert.events)
@@ -275,21 +364,20 @@ export default function MyCertificates() {
                     key={cert.certificate_id}
                     className="rounded-2xl border border-gray-200 bg-white p-4 flex flex-col justify-between shadow-2xs hover:shadow-md transition-shadow"
                   >
-                    {/* Mini Certificate Thumbnail Container */}
-                    <div className="rounded-xl bg-[#F2F7F4] p-5 flex items-center justify-center">
-                      <div className="w-full max-w-[260px]">
+                    <div className="rounded-xl bg-[#F2F7F4] p-4 flex items-center justify-center">
+                      <div className="w-full max-w-[300px]">
                         {renderCertificateSheet(cert, true)}
                       </div>
                     </div>
 
-                    {/* Card Details & Action */}
                     <div className="pt-4 space-y-3">
                       <div className="space-y-1">
                         <h3 className="text-sm font-bold text-gray-900">
                           {ev?.title || 'DWCC Event Certificate'}
                         </h3>
                         <p className="text-[11px] text-gray-400">
-                          Issued {formatShortDate(cert.issued_at)}
+                          Issued {formatShortDate(cert.issued_at)} · Email:{' '}
+                          {cert.email_dispatch_status || 'Pending'}
                         </p>
                         <p className="text-[11px] font-mono font-semibold text-[#1D4B2C]">
                           {cert.certificate_code}
@@ -312,11 +400,10 @@ export default function MyCertificates() {
         )}
       </div>
 
-      {/* VIEW & DOWNLOAD CERTIFICATE MODAL (Matches Mockup 3) */}
+      {/* VIEW & DOWNLOAD CERTIFICATE MODAL */}
       {selectedCert && (
         <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
           <div className="bg-white rounded-2xl max-w-2xl w-full p-6 shadow-2xl border border-gray-100 space-y-5">
-            {/* Modal Header */}
             <div className="flex items-start justify-between">
               <div>
                 <h3 className="text-base font-bold text-gray-900">
@@ -338,25 +425,23 @@ export default function MyCertificates() {
               </button>
             </div>
 
-            {/* Framed Certificate Preview Area */}
-            <div className="rounded-2xl bg-[#F2F7F4] border border-[#E2ECE6] p-6 sm:p-8">
+            <div className="rounded-2xl bg-[#F2F7F4] border border-[#E2ECE6] p-5 sm:p-6">
               <div className="max-w-lg mx-auto">
                 {renderCertificateSheet(selectedCert, false)}
               </div>
             </div>
 
-            {/* Verification Code & PDF Status */}
             <div className="space-y-1">
               <p className="text-[11px] text-gray-400">Verification code</p>
               <p className="text-xs font-mono font-bold text-gray-900">
                 {selectedCert.certificate_code}
               </p>
               <p className="text-[11px] text-gray-400 pt-1">
-                PDF · Ready to download
+                Certificate PDF · Email status:{' '}
+                {selectedCert.email_dispatch_status || 'Pending'}
               </p>
             </div>
 
-            {/* Primary Download CTA */}
             <button
               type="button"
               disabled={downloading}
@@ -365,7 +450,7 @@ export default function MyCertificates() {
             >
               <Download className="w-4 h-4" />
               <span>
-                {downloading ? 'Preparing PDF...' : 'Download Certificate'}
+                {downloading ? 'Preparing Download...' : 'Download Certificate'}
               </span>
             </button>
           </div>

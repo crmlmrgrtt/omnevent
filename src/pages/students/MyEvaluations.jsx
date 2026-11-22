@@ -9,6 +9,7 @@ import {
 import { supabase } from '../../lib/supabaseClient';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
+import { generateCertificateForStudent } from '../../utils/CertificateGenerator';
 
 export const STUDENT_NAV_ITEMS = [
   { label: 'Events', to: '/students/events', icon: Calendar },
@@ -34,7 +35,6 @@ export default function MyEvaluations() {
     if (!profile?.user_id) return;
     setLoading(true);
 
-    // 1. Fetch events the student physically/virtually attended (attendance_logs)
     const { data: logs, error } = await supabase
       .from('attendance_logs')
       .select(`
@@ -46,7 +46,7 @@ export default function MyEvaluations() {
           title,
           evaluation_unlocked,
           template_id,
-          departments ( department_code, department_name ),
+          departments:organizing_department_id ( department_code, department_name ),
           facility_clearances (
             event_date,
             venues ( venue_name )
@@ -56,16 +56,23 @@ export default function MyEvaluations() {
       .eq('student_id', profile.user_id)
       .order('check_in_timestamp', { ascending: false });
 
-    // 2. Check which events the student has already evaluated
-    const { data: submittedRows } = await supabase
-      .from('evaluation_responses')
-      .select('event_id')
-      .eq('student_id', profile.user_id);
+    const [{ data: submittedRows }, { data: issuedRows }] = await Promise.all([
+      supabase
+        .from('evaluation_responses')
+        .select('event_id')
+        .eq('student_id', profile.user_id),
+      supabase
+        .from('issued_certificates')
+        .select('event_id, certificate_code')
+        .eq('student_id', profile.user_id),
+    ]);
 
     const completedSet = new Set((submittedRows || []).map((r) => r.event_id));
+    const certMap = new Map(
+      (issuedRows || []).map((c) => [c.event_id, c.certificate_code])
+    );
 
     if (!error && logs) {
-      // Deduplicate by event_id in case multiple scans exist
       const seen = new Set();
       const normalized = [];
 
@@ -86,6 +93,7 @@ export default function MyEvaluations() {
           eventDate: clearance?.event_date || row.check_in_timestamp,
           venueName: venue?.venue_name || 'Online / Campus Venue',
           isCompleted: completedSet.has(ev.event_id),
+          certificateCode: certMap.get(ev.event_id) || null,
         });
       }
 
@@ -143,16 +151,67 @@ export default function MyEvaluations() {
         if (insertErr) throw insertErr;
       }
 
-      // Invoke Edge Function to generate personalized PDF certificate & dispatch via Gmail
-      await supabase.functions.invoke('generate-and-send-certificate', {
-        body: {
-          event_id: activeEvent.event_id,
-          student_id: profile.user_id,
-        },
+      const fullName =
+        profile?.full_name ||
+        [profile?.first_name, profile?.last_name].filter(Boolean).join(' ') ||
+        profile?.email ||
+        'DWCC Student';
+
+      // 1. Generate PDF certificate and insert short storage path into `issued_certificates`
+      const generatedCert = await generateCertificateForStudent({
+        eventId: activeEvent.event_id,
+        eventTitle: activeEvent.title,
+        eventDate: activeEvent.eventDate,
+        studentId: profile.user_id,
+        studentFullName: fullName,
+      });
+
+      // 2. Invoke `generatecertificate` Edge Function to email PDF attachment & update status
+      let emailStatusNote = '';
+      if (profile?.email && generatedCert?.certificate_id) {
+        const { data: fnData, error: fnError } = await supabase.functions.invoke(
+          'generate-certificate',
+          {
+            body: {
+              certificate_id: generatedCert.certificate_id,
+              event_id: activeEvent.event_id,
+              student_id: profile.user_id,
+              recipient_email: profile.email,
+              student_name: fullName,
+              event_title: activeEvent.title,
+              certificate_code: generatedCert.certificate_code,
+              certificate_url: generatedCert.downloadUrl || '',
+              pdf_base64: generatedCert.pdfBase64 || '',
+            },
+          }
+        );
+
+        console.log('generate-certificate invoke result:', { fnData, fnError });
+
+        if (fnError) {
+          emailStatusNote = ` (email dispatch error: ${fnError.message || 'invoke failed'})`;
+        } else if (fnData?.email_dispatch_status === 'Sent') {
+          emailStatusNote = ` and emailed to ${profile.email}`;
+        } else {
+          emailStatusNote = ` (email status: ${fnData?.email_dispatch_status || 'Failed'})`;
+        }
+      } else {
+        emailStatusNote = ' (missing recipient email or certificate ID)';
+      }
+
+      const auditAction =
+        `EVALUATION_SUBMITTED_AND_CERT_GENERATED|${activeEvent.event_id}|${generatedCert.certificate_code}`.slice(
+          0,
+          255
+        );
+
+      await supabase.from('audit_logs').insert({
+        user_id: profile.user_id,
+        action_performed: auditAction,
       });
 
       setFeedback(
-        `Evaluation submitted for "${activeEvent.title}"! Your certificate has been unlocked and sent to your DWCC Gmail.`
+        `Evaluation submitted for "${activeEvent.title}"! Certificate (${generatedCert.certificate_code}) has been generated${emailStatusNote}.`
       );
       setActiveEvent(null);
       setAnswers({});
@@ -189,7 +248,7 @@ export default function MyEvaluations() {
           </p>
         </div>
 
-        {/* Info Callout Banner (Matches Mockup Sage Strip) */}
+        {/* Info Callout Banner */}
         <div className="rounded-2xl bg-[#F2F7F4] border border-[#E2ECE6] px-5 py-4 flex items-center gap-3.5">
           <div className="w-7 h-7 rounded-full bg-white border border-[#D4E4DA] flex items-center justify-center shrink-0">
             <CheckCircle2 className="w-4 h-4 text-[#1D4B2C]" />
@@ -199,7 +258,7 @@ export default function MyEvaluations() {
               Attend. Reflect. Get recognized.
             </p>
             <p className="text-xs text-gray-500 mt-0.5">
-              Complete an evaluation to receive your certificate by Gmail.
+              Complete an evaluation to generate and view your certificate.
             </p>
           </div>
         </div>
@@ -244,7 +303,7 @@ export default function MyEvaluations() {
           <div className="space-y-4">
             {attendedEvents.map((ev) => {
               const isUnlocked = Boolean(ev.evaluation_unlocked);
-              const isCompleted = ev.isCompleted;
+              const isCompleted = ev.isCompleted || Boolean(ev.certificateCode);
 
               return (
                 <article
@@ -255,7 +314,6 @@ export default function MyEvaluations() {
                       : 'bg-[#F7FAF8] border-gray-200/75'
                   }`}
                 >
-                  {/* Left Event Metadata */}
                   <div className="space-y-1.5">
                     <p
                       className={`text-[11px] font-semibold ${
@@ -282,7 +340,6 @@ export default function MyEvaluations() {
                     </p>
                   </div>
 
-                  {/* Right Status Pill + Action Button */}
                   <div className="flex sm:flex-col items-center sm:items-end justify-between gap-3 shrink-0">
                     {isCompleted ? (
                       <>
@@ -290,7 +347,7 @@ export default function MyEvaluations() {
                           Completed
                         </span>
                         <span className="px-4 py-2 rounded-xl bg-[#F2F7F4] text-[#1D4B2C] text-xs font-semibold border border-[#D4E4DA]">
-                          Certificate Sent
+                          Certificate Ready
                         </span>
                       </>
                     ) : isUnlocked ? (
@@ -327,7 +384,6 @@ export default function MyEvaluations() {
           </div>
         )}
 
-        {/* Bottom Footnote */}
         <p className="text-[11px] text-gray-400 pt-2">
           Evaluations open when the organizer releases them.
         </p>
@@ -337,7 +393,6 @@ export default function MyEvaluations() {
       {activeEvent && (
         <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
           <div className="bg-white rounded-2xl max-w-xl w-full p-6 shadow-2xl border border-gray-100 max-h-[90vh] flex flex-col">
-            {/* Modal Header */}
             <div className="flex items-start justify-between border-b border-gray-100 pb-4 shrink-0">
               <div>
                 <p className="text-[10px] font-bold tracking-wider uppercase text-[#1D4B2C]">
@@ -357,7 +412,6 @@ export default function MyEvaluations() {
               </button>
             </div>
 
-            {/* Modal Form Body */}
             <form
               onSubmit={handleSubmitEvaluation}
               className="overflow-y-auto py-4 space-y-5 flex-1 pr-1"
@@ -434,7 +488,6 @@ export default function MyEvaluations() {
                 ))
               )}
 
-              {/* Modal Actions */}
               <div className="flex justify-end gap-2 pt-4 border-t border-gray-100">
                 <button
                   type="button"
@@ -449,7 +502,7 @@ export default function MyEvaluations() {
                   className="px-5 py-2 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold disabled:opacity-50 transition-colors"
                 >
                   {submitting
-                    ? 'Submitting & Unlocking Certificate...'
+                    ? 'Submitting & Generating Certificate...'
                     : 'Submit Evaluation'}
                 </button>
               </div>

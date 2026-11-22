@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Calendar, Award, ClipboardCheck, CheckCircle2 } from 'lucide-react';
 import { supabase } from '../../lib/supabaseClient';
 import { useAuth } from '../../context/AuthContext';
@@ -10,6 +10,49 @@ export const STUDENT_NAV_ITEMS = [
   { label: 'Certificates', to: '/students/certificates', icon: Award },
 ];
 
+function formatTime12h(timeStr) {
+  if (!timeStr) return '';
+  const [hStr, mStr] = String(timeStr).split(':');
+  const h = parseInt(hStr, 10);
+  const m = mStr || '00';
+  if (Number.isNaN(h)) return timeStr;
+  const suffix = h >= 12 ? 'PM' : 'AM';
+  const hour12 = h % 12 === 0 ? 12 : h % 12;
+  return `${hour12}:${m} ${suffix}`;
+}
+
+function formatDateDisplay(value) {
+  if (!value) return 'TBA';
+  const str = String(value);
+  // Handle YYYY-MM-DD date strings in local time
+  const dateOnlyMatch = str.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (dateOnlyMatch) {
+    const [, y, m, d] = dateOnlyMatch.map(Number);
+    return new Date(y, m - 1, d).toLocaleDateString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+    });
+  }
+  const dt = new Date(str);
+  if (Number.isNaN(dt.getTime())) return str;
+  return dt.toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
+}
+
+function formatShortDate(value) {
+  if (!value) return '';
+  const dt = new Date(value);
+  if (Number.isNaN(dt.getTime())) return '';
+  return dt.toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+  });
+}
+
 export default function BrowseEvents() {
   const { profile } = useAuth();
   const [activeTab, setActiveTab] = useState('available'); // 'available' | 'registrations'
@@ -17,101 +60,116 @@ export default function BrowseEvents() {
   const [registeredIds, setRegisteredIds] = useState(new Set());
   const [loadingEvents, setLoadingEvents] = useState(true);
   const [registeringId, setRegisteringId] = useState(null);
-  const [feedback, setFeedback] = useState('');
+  const [feedback, setFeedback] = useState(null);
 
-  const fetchEventsAndRegistrations = async () => {
+  const fetchEventsAndRegistrations = useCallback(async () => {
     if (!profile?.user_id) return;
     setLoadingEvents(true);
 
-    const { data: eventsData, error } = await supabase
-      .from('events')
-      .select(`
-        event_id,
-        title,
-        description,
-        banner_url,
-        start_datetime,
-        end_datetime,
-        registration_deadline,
-        max_capacity,
-        audience_scope,
-        department_id,
-        departments ( department_code, department_name ),
-        event_venues ( venue_name, is_virtual, virtual_link ),
-        event_registrations ( registration_id, status )
-      `)
-      .eq('approval_status', 'Approved')
-      .order('start_datetime', { ascending: true });
+    const [{ data: eventsData, error: eventsErr }, { data: myRegs, error: regsErr }] =
+      await Promise.all([
+        supabase
+          .from('events')
+          .select(`
+            event_id,
+            title,
+            description,
+            banner_url,
+            organizing_department_id,
+            audience_scope,
+            max_registration_limit,
+            registration_deadline,
+            approval_status,
+            created_at,
+            departments:organizing_department_id (
+              department_id,
+              department_code,
+              department_name
+            ),
+            facility_clearances (
+              clearance_id,
+              event_date,
+              start_time,
+              end_time,
+              clearance_status,
+              venues (
+                venue_id,
+                venue_name,
+                is_active
+              )
+            ),
+            event_registrations (
+              registration_id,
+              student_id,
+              registration_status
+            )
+          `)
+          .in('approval_status', ['Published', 'Approved'])
+          .order('created_at', { ascending: false }),
+        supabase
+          .from('event_registrations')
+          .select('event_id, registration_status')
+          .eq('student_id', profile.user_id)
+          .neq('registration_status', 'Cancelled'),
+      ]);
 
-    if (!error && eventsData) {
+    if (eventsErr) {
+      setFeedback({
+        type: 'error',
+        text: `Failed to load events: ${eventsErr.message}`,
+      });
+    } else if (eventsData) {
       const eligible = eventsData.filter(
         (ev) =>
-          ev.audience_scope === 'Institutional' ||
-          ev.department_id === profile.department_id
+          ev.audience_scope === 'Open to All DWCC' ||
+          Number(ev.organizing_department_id) === Number(profile.department_id)
       );
       setEvents(eligible);
     }
 
-    const { data: myRegs } = await supabase
-      .from('event_registrations')
-      .select('event_id')
-      .eq('user_id', profile.user_id)
-      .neq('status', 'Cancelled');
-
-    if (myRegs) {
+    if (!regsErr && myRegs) {
       setRegisteredIds(new Set(myRegs.map((r) => r.event_id)));
     }
 
     setLoadingEvents(false);
-  };
+  }, [profile?.user_id, profile?.department_id]);
 
   useEffect(() => {
     fetchEventsAndRegistrations();
-  }, [profile?.user_id]);
+  }, [fetchEventsAndRegistrations]);
 
   const handleRegister = async (eventId) => {
     if (!profile?.user_id) return;
     setRegisteringId(eventId);
-    setFeedback('');
+    setFeedback(null);
 
-    const { error } = await supabase.from('event_registrations').insert({
-      event_id: eventId,
-      user_id: profile.user_id,
-      status: 'Registered',
-    });
+    try {
+      const { error } = await supabase.from('event_registrations').insert({
+        event_id: eventId,
+        student_id: profile.user_id,
+        registration_status: 'Registered',
+      });
 
-    if (error) {
-      setFeedback(`Registration failed: ${error.message}`);
-    } else {
-      setFeedback('Successfully registered! Present your DWCC ID at the RFID station on event day.');
+      if (error) throw error;
+
+      await supabase.from('audit_logs').insert({
+        user_id: profile.user_id,
+        action_performed: `EVENT_REGISTERED|${eventId}|STUDENT_${profile.user_id}`,
+      });
+
+      setFeedback({
+        type: 'success',
+        text: 'Successfully registered! Present your DWCC ID at the RFID station on event day.',
+      });
       await fetchEventsAndRegistrations();
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: `Registration failed: ${err.message}`,
+      });
+    } finally {
+      setRegisteringId(null);
     }
-    setRegisteringId(null);
-  };
-
-  const formatDateTime = (isoString) => {
-    if (!isoString) return 'TBA';
-    const dt = new Date(isoString);
-    return (
-      dt.toLocaleDateString('en-US', {
-        month: 'short',
-        day: 'numeric',
-        year: 'numeric',
-      }) +
-      ' · ' +
-      dt.toLocaleTimeString('en-US', {
-        hour: 'numeric',
-        minute: '2-digit',
-      })
-    );
-  };
-
-  const formatShortDate = (isoString) => {
-    if (!isoString) return '';
-    return new Date(isoString).toLocaleDateString('en-US', {
-      month: 'short',
-      day: 'numeric',
-    });
   };
 
   const displayedEvents =
@@ -163,9 +221,15 @@ export default function BrowseEvents() {
 
         {/* Feedback Alert */}
         {feedback && (
-          <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-medium flex items-center gap-2">
+          <div
+            className={`p-3 rounded-xl border text-xs font-medium flex items-center gap-2 ${
+              feedback.type === 'error'
+                ? 'bg-red-50 border-red-200 text-red-700'
+                : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+            }`}
+          >
             <CheckCircle2 className="w-4 h-4 text-[#1D4B2C] shrink-0" />
-            <span>{feedback}</span>
+            <span>{feedback.text}</span>
           </div>
         )}
 
@@ -204,11 +268,11 @@ export default function BrowseEvents() {
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
             {displayedEvents.map((ev) => {
               const activeRegs = (ev.event_registrations || []).filter(
-                (r) => r.status !== 'Cancelled'
+                (r) => r.registration_status !== 'Cancelled'
               ).length;
               const slotsLeft =
-                typeof ev.max_capacity === 'number'
-                  ? Math.max(0, ev.max_capacity - activeRegs)
+                typeof ev.max_registration_limit === 'number'
+                  ? Math.max(0, ev.max_registration_limit - activeRegs)
                   : null;
 
               const now = new Date();
@@ -218,10 +282,37 @@ export default function BrowseEvents() {
               const isClosed = Boolean(deadlinePassed || isFull);
               const isRegistered = registeredIds.has(ev.event_id);
 
-              const venueObj = Array.isArray(ev.event_venues)
-                ? ev.event_venues[0]
-                : ev.event_venues;
-              const isOnline = Boolean(venueObj?.is_virtual);
+              const clearances = ev.facility_clearances || [];
+              const approvedClearance =
+                clearances.find((c) => c.clearance_status === 'Approved') ||
+                clearances[0] ||
+                null;
+
+              const venueObj = approvedClearance?.venues
+                ? Array.isArray(approvedClearance.venues)
+                  ? approvedClearance.venues[0]
+                  : approvedClearance.venues
+                : null;
+
+              const scheduleLabel = approvedClearance?.event_date
+                ? `${formatDateDisplay(approvedClearance.event_date)}${
+                    approvedClearance.start_time
+                      ? ` · ${formatTime12h(approvedClearance.start_time)}${
+                          approvedClearance.end_time
+                            ? ` – ${formatTime12h(approvedClearance.end_time)}`
+                            : ''
+                        }`
+                      : ''
+                  }`
+                : ev.registration_deadline
+                  ? `Closes ${formatDateDisplay(ev.registration_deadline)}`
+                  : 'Schedule TBA';
+
+              const venueLabel =
+                venueObj?.venue_name ||
+                (/\[Modality:\s*Online\]/i.test(ev.description || '')
+                  ? 'Online Session'
+                  : 'DWCC Campus Venue');
 
               return (
                 <article
@@ -252,7 +343,7 @@ export default function BrowseEvents() {
                     {/* Card Body */}
                     <div className="p-4 space-y-2.5">
                       <p className="text-[11px] font-semibold text-[#1D4B2C]">
-                        {ev.departments?.department_name || 'Institutional Event'}
+                        {ev.departments?.department_name || 'Department Event'}
                       </p>
 
                       <h3 className="text-sm font-bold text-gray-900 leading-snug line-clamp-2 min-h-[2.5rem]">
@@ -261,15 +352,8 @@ export default function BrowseEvents() {
 
                       {/* Date & Venue */}
                       <div className="space-y-1.5 pt-1 text-xs text-gray-500">
-                        <p>{formatDateTime(ev.start_datetime)}</p>
-
-                        {isOnline ? (
-                          <span className="inline-block px-2.5 py-0.5 rounded-full bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-semibold">
-                            {venueObj?.venue_name || 'Online · Google Meet'}
-                          </span>
-                        ) : (
-                          <p>{venueObj?.venue_name || 'DWCC Campus Venue'}</p>
-                        )}
+                        <p>{scheduleLabel}</p>
+                        <p>{venueLabel}</p>
                       </div>
                     </div>
                   </div>

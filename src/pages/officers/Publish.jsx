@@ -16,6 +16,8 @@ import {
   Plus,
   Trash2,
   X,
+  Image as ImageIcon,
+  FileCheck2,
 } from 'lucide-react';
 import { supabase } from '../../lib/supabaseClient';
 import { useAuth } from '../../context/AuthContext';
@@ -60,6 +62,7 @@ export default function Publish() {
   const { profile } = useAuth();
   const descTextareaRef = useRef(null);
   const posterInputRef = useRef(null);
+  const certFileInputRef = useRef(null);
 
   // Header Academic Term State
   const [schoolYear, setSchoolYear] = useState('2026-2027');
@@ -70,9 +73,10 @@ export default function Publish() {
   const [selectedEventId, setSelectedEventId] = useState('');
   const [loadingEvents, setLoadingEvents] = useState(true);
 
-  // Card 01: Event Details & Materials
+  // Card 01: Event Details & Materials (Event Banner)
   const [finalDescription, setFinalDescription] = useState('');
   const [posterFiles, setPosterFiles] = useState([]);
+  const [existingBannerUrl, setExistingBannerUrl] = useState('');
   const [isDraggingPoster, setIsDraggingPoster] = useState(false);
 
   // Card 02: Registration Setup
@@ -100,13 +104,15 @@ export default function Publish() {
   // Card 04: Certificate Template
   const [templatePath, setTemplatePath] = useState('');
   const [loadedTemplateUrl, setLoadedTemplateUrl] = useState('');
+  const [certTemplateFile, setCertTemplateFile] = useState(null);
+  const [certPreviewBlobUrl, setCertPreviewBlobUrl] = useState('');
   const [dynamicFields, setDynamicFields] = useState([
     {
       id: 'df-1',
       fieldKey: 'Student name',
       tag: '{{student_name}}',
       xPercent: 50,
-      yPercent: 56,
+      yPercent: 54,
       fontSize: 32,
       alignment: 'Center',
     },
@@ -129,9 +135,20 @@ export default function Publish() {
     [deptEvents, selectedEventId]
   );
 
-  const isApprovedByAdmin = activeEvent?.approval_status === 'Approved';
+  const isApprovedByAdmin =
+    activeEvent?.approval_status === 'Approved' ||
+    activeEvent?.approval_status === 'Published';
 
-  // Fetch Department Events + Linked Clearances, Evaluation Template & Certificate Template
+  // Active certificate background image (local preview blob OR saved/loaded HTTPS URL)
+  const activeCertificateBgUrl = useMemo(() => {
+    if (certPreviewBlobUrl) return certPreviewBlobUrl;
+    if (loadedTemplateUrl && /^https?:\/\//i.test(loadedTemplateUrl)) {
+      return loadedTemplateUrl;
+    }
+    return '';
+  }, [certPreviewBlobUrl, loadedTemplateUrl]);
+
+  // Fetch Department Events + Linked Clearances
   const fetchDepartmentEvents = useCallback(async () => {
     if (!profile?.department_id) return;
     setLoadingEvents(true);
@@ -142,6 +159,7 @@ export default function Publish() {
         event_id,
         title,
         description,
+        banner_url,
         organizing_department_id,
         template_id,
         audience_scope,
@@ -167,7 +185,11 @@ export default function Publish() {
     if (list.length > 0) {
       setSelectedEventId((prev) => {
         if (prev && list.some((item) => item.event_id === prev)) return prev;
-        const approvedFirst = list.find((item) => item.approval_status === 'Approved');
+        const approvedFirst = list.find(
+          (item) =>
+            item.approval_status === 'Approved' ||
+            item.approval_status === 'Published'
+        );
         return (approvedFirst || list[0]).event_id;
       });
     }
@@ -188,6 +210,10 @@ export default function Publish() {
       .trim();
 
     setFinalDescription(cleanDesc);
+    setExistingBannerUrl(activeEvent.banner_url || '');
+    setPosterFiles([]);
+    setCertTemplateFile(null);
+    setCertPreviewBlobUrl('');
     setParticipantCap(
       activeEvent.max_registration_limit
         ? String(activeEvent.max_registration_limit)
@@ -199,8 +225,8 @@ export default function Publish() {
     setAudienceScope(activeEvent.audience_scope || 'Department Exclusive');
     setDraftSavedNotice(false);
 
-    // Load Evaluation Questions if template_id exists
     const loadRelatedSetup = async () => {
+      // Load Evaluation Questions if template_id exists
       if (activeEvent.template_id) {
         const { data: qData } = await supabase
           .from('evaluation_questions')
@@ -244,14 +270,18 @@ export default function Publish() {
         setLoadedTemplateUrl('');
       }
 
-      // Check audit_logs if event was already published
-      const { data: pubLog } = await supabase
-        .from('audit_logs')
-        .select('log_id')
-        .ilike('action_performed', `EVENT_PUBLISHED|${activeEvent.event_id}|%`)
-        .limit(1);
+      // Check published status
+      if (activeEvent.approval_status === 'Published') {
+        setIsPublishedLive(true);
+      } else {
+        const { data: pubLog } = await supabase
+          .from('audit_logs')
+          .select('log_id')
+          .ilike('action_performed', `EVENT_PUBLISHED|${activeEvent.event_id}|%`)
+          .limit(1);
 
-      setIsPublishedLive(Boolean(pubLog && pubLog.length > 0));
+        setIsPublishedLive(Boolean(pubLog && pubLog.length > 0));
+      }
     };
 
     loadRelatedSetup();
@@ -277,14 +307,24 @@ export default function Publish() {
     setFinalDescription(nextValue);
   };
 
-  // Handle Poster Upload Selection
+  // Handle Event Banner / Poster Selection
   const handlePosterFiles = (fileList) => {
-    const incoming = Array.from(fileList || []).filter((f) =>
-      /\.(png|jpe?g|pdf)$/i.test(f.name)
-    );
-    if (incoming.length === 0) return;
+    const incoming = Array.from(fileList || []).filter((f) => {
+      const validType = /\.(png|jpe?g|webp|pdf)$/i.test(f.name);
+      const validSize = f.size <= 10 * 1024 * 1024;
+      return validType && validSize;
+    });
+
+    if (incoming.length === 0) {
+      setBanner({
+        type: 'error',
+        text: 'Please upload a PNG, JPG, WEBP, or PDF file up to 10 MB.',
+      });
+      return;
+    }
 
     const mapped = incoming.map((file) => ({
+      file,
       name: file.name,
       sizeLabel: `${(file.size / (1024 * 1024)).toFixed(2)} MB`,
       previewUrl: file.type.startsWith('image/')
@@ -292,7 +332,55 @@ export default function Publish() {
         : null,
     }));
 
-    setPosterFiles((prev) => [...prev, ...mapped]);
+    setPosterFiles(mapped.slice(0, 1));
+  };
+
+  // Handle Direct Certificate Background Image Selection (PNG/JPG exported from Canva)
+  const handleCertificateFileSelect = (fileList) => {
+    const file = fileList?.[0];
+    if (!file) return;
+
+    if (!/\.(png|jpe?g|webp)$/i.test(file.name)) {
+      setBanner({
+        type: 'error',
+        text: 'Certificate template image must be a PNG, JPG, or WEBP file.',
+      });
+      return;
+    }
+
+    if (file.size > 10 * 1024 * 1024) {
+      setBanner({
+        type: 'error',
+        text: 'Certificate template image must be 10 MB or smaller.',
+      });
+      return;
+    }
+
+    setCertTemplateFile(file);
+    const previewUrl = URL.createObjectURL(file);
+    setCertPreviewBlobUrl(previewUrl);
+    setTemplatePath(file.name);
+  };
+
+  // Upload File to Supabase Storage `event-banners` Bucket
+  const uploadFileToStorage = async (fileObj, folderPrefix, eventId) => {
+    const fileExt = fileObj.name.split('.').pop();
+    const filePath = `${folderPrefix}/${profile.department_id}/${eventId}-${Date.now()}.${fileExt}`;
+
+    const { error: uploadError } = await supabase.storage
+      .from('event-banners')
+      .upload(filePath, fileObj, {
+        cacheControl: '3600',
+        upsert: true,
+      });
+
+    if (uploadError) throw uploadError;
+
+    const { data } = supabase.storage
+      .from('event-banners')
+      .getPublicUrl(filePath);
+
+    return data.publicUrl;
   };
 
   // Evaluation Question Handlers
@@ -344,8 +432,7 @@ export default function Publish() {
       { fieldKey: 'Event date', tag: '{{event_date}}', y: 74 },
       { fieldKey: 'Certificate code', tag: '{{certificate_code}}', y: 84 },
     ];
-    const nextOpt =
-      options[dynamicFields.length % options.length];
+    const nextOpt = options[dynamicFields.length % options.length];
 
     const newField = {
       id: `df-${Date.now()}`,
@@ -364,7 +451,16 @@ export default function Publish() {
     });
   };
 
-  // Persist All 4 Setup Sections to Supabase (Used by both "Save draft" and "Publish Event")
+  const handleRemoveDynamicText = (idxToRemove) => {
+    if (dynamicFields.length <= 1) return;
+    setDynamicFields((prev) => {
+      const filtered = prev.filter((_, idx) => idx !== idxToRemove);
+      setActiveFieldIdx(Math.max(0, Math.min(activeFieldIdx, filtered.length - 1)));
+      return filtered;
+    });
+  };
+
+  // Persist All 4 Setup Sections + Uploads to Supabase
   const persistEventSetup = async (publishNow = false) => {
     if (!activeEvent || !profile?.user_id) return;
 
@@ -376,6 +472,30 @@ export default function Publish() {
     setBanner(null);
 
     try {
+      // 0A. Upload newly selected event banner/poster to `event-banners` bucket
+      let finalBannerUrl = existingBannerUrl || null;
+      if (posterFiles.length > 0 && posterFiles[0]?.file) {
+        finalBannerUrl = await uploadFileToStorage(
+          posterFiles[0].file,
+          'banners',
+          activeEvent.event_id
+        );
+      }
+
+      // 0B. Upload newly selected certificate background image if provided
+      let finalCertTemplatePath =
+        loadedTemplateUrl.trim() ||
+        templatePath.trim() ||
+        'templates/dwcc_default_certificate.png';
+
+      if (certTemplateFile) {
+        finalCertTemplatePath = await uploadFileToStorage(
+          certTemplateFile,
+          'certificates',
+          activeEvent.event_id
+        );
+      }
+
       // 1. Save or update Evaluation Template + Questions
       let templateIdToLink = activeEvent.template_id || null;
       const validQuestions = questions.filter((q) => q.text.trim().length > 0);
@@ -415,37 +535,43 @@ export default function Publish() {
         if (qErr) throw qErr;
       }
 
-      // 2. Update Events row (Description, Cap, Cutoff, Scope, Template ID)
+      // 2. Update Events row
       const capNum = parseInt(participantCap, 10);
+      const eventUpdatePayload = {
+        description: finalDescription.trim(),
+        banner_url: finalBannerUrl,
+        audience_scope: audienceScope,
+        max_registration_limit: Number.isNaN(capNum) ? null : capNum,
+        registration_deadline: registrationCutoff
+          ? new Date(registrationCutoff).toISOString()
+          : null,
+        template_id: templateIdToLink,
+      };
+
+      if (publishNow) {
+        eventUpdatePayload.approval_status = 'Published';
+      }
+
       const { error: evtErr } = await supabase
         .from('events')
-        .update({
-          description: finalDescription.trim(),
-          audience_scope: audienceScope,
-          max_registration_limit: Number.isNaN(capNum) ? null : capNum,
-          registration_deadline: registrationCutoff
-            ? new Date(registrationCutoff).toISOString()
-            : null,
-          template_id: templateIdToLink,
-        })
+        .update(eventUpdatePayload)
         .eq('event_id', activeEvent.event_id);
 
       if (evtErr) throw evtErr;
 
       // 3. Upsert Certificate Template row
-      const cleanPath =
-        templatePath.trim() ||
-        loadedTemplateUrl.trim() ||
-        'templates/dwcc_default_certificate.png';
+      const { error: certErr } = await supabase
+        .from('certificate_templates')
+        .upsert(
+          {
+            event_id: activeEvent.event_id,
+            template_file_path: finalCertTemplatePath,
+            placeholder_positions_json: JSON.stringify(dynamicFields),
+          },
+          { onConflict: 'event_id' }
+        );
 
-      await supabase.from('certificate_templates').upsert(
-        {
-          event_id: activeEvent.event_id,
-          template_file_path: cleanPath,
-          placeholder_positions_json: JSON.stringify(dynamicFields),
-        },
-        { onConflict: 'event_id' }
-      );
+      if (certErr) throw certErr;
 
       // 4. Record audit log
       await supabase.from('audit_logs').insert({
@@ -455,7 +581,14 @@ export default function Publish() {
           : `EVENT_SETUP_DRAFT_SAVED|${activeEvent.event_id}|${activeEvent.title}`,
       });
 
+      setExistingBannerUrl(finalBannerUrl || '');
+      setPosterFiles([]);
+      setCertTemplateFile(null);
+      setCertPreviewBlobUrl('');
+      setTemplatePath(finalCertTemplatePath);
+      setLoadedTemplateUrl(finalCertTemplatePath);
       setDraftSavedNotice(true);
+
       if (publishNow) {
         setIsPublishedLive(true);
         setBanner({
@@ -465,7 +598,7 @@ export default function Publish() {
       } else {
         setBanner({
           type: 'success',
-          text: 'Draft changes saved successfully.',
+          text: 'Draft changes, banner, and certificate layout saved successfully.',
         });
       }
 
@@ -771,11 +904,50 @@ export default function Publish() {
               </div>
             </div>
 
-            {/* Promotional Graphics / Posters Dropzone */}
+            {/* Promotional Graphics / Event Banner Dropzone */}
             <div className="space-y-2.5">
               <label className="block text-xs font-semibold text-gray-800">
-                Promotional graphics / posters
+                Promotional graphics / event banner
               </label>
+
+              {existingBannerUrl && posterFiles.length === 0 && (
+                <div className="rounded-xl border border-[#C6DFCF] bg-[#F7FAF8] p-2.5 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    {/\.(png|jpe?g|webp)$/i.test(existingBannerUrl) ? (
+                      <img
+                        src={existingBannerUrl}
+                        alt="Current event banner"
+                        className="w-14 h-10 rounded-lg object-cover border border-gray-200 shrink-0"
+                      />
+                    ) : (
+                      <div className="w-12 h-10 rounded-lg bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center shrink-0">
+                        <ImageIcon className="w-4 h-4" />
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-[#1D4B2C] truncate">
+                        Saved event banner
+                      </p>
+                      <a
+                        href={existingBannerUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-[11px] text-gray-500 hover:underline truncate block"
+                      >
+                        View uploaded banner
+                      </a>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setExistingBannerUrl('')}
+                    className="text-gray-400 hover:text-red-600 p-1 shrink-0"
+                    title="Remove saved banner"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
 
               <div
                 onDragOver={(e) => {
@@ -798,8 +970,7 @@ export default function Publish() {
                 <input
                   ref={posterInputRef}
                   type="file"
-                  accept=".png,.jpg,.jpeg,.pdf"
-                  multiple
+                  accept=".png,.jpg,.jpeg,.webp,.pdf"
                   onChange={(e) => {
                     handlePosterFiles(e.target.files);
                     e.target.value = '';
@@ -814,7 +985,7 @@ export default function Publish() {
                     Click to upload or drag and drop
                   </p>
                   <p className="text-[11px] text-gray-400 mt-0.5">
-                    PNG, JPG or PDF · Up to 10 MB per file
+                    PNG, JPG, WEBP or PDF · Up to 10 MB
                   </p>
                 </div>
               </div>
@@ -826,9 +997,18 @@ export default function Publish() {
                       key={`${file.name}-${idx}`}
                       className="flex items-center justify-between px-3 py-2 rounded-xl bg-[#FAFDFB] border border-gray-200/80 text-xs"
                     >
-                      <span className="font-medium text-gray-800 truncate">
-                        {file.name} ({file.sizeLabel})
-                      </span>
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        {file.previewUrl && (
+                          <img
+                            src={file.previewUrl}
+                            alt={file.name}
+                            className="w-10 h-8 rounded object-cover border border-gray-200 shrink-0"
+                          />
+                        )}
+                        <span className="font-medium text-gray-800 truncate">
+                          {file.name} ({file.sizeLabel})
+                        </span>
+                      </div>
                       <button
                         type="button"
                         onClick={() =>
@@ -1153,90 +1333,151 @@ export default function Publish() {
                   Certificate Template
                 </h3>
                 <p className="text-xs text-gray-500 mt-0.5">
-                  Connect a template and position personalized student details.
+                  Upload a certificate background (PNG/JPG) or paste an image URL, then position dynamic student details.
                 </p>
               </div>
             </div>
 
-            {/* Canva Template Link / File Path */}
-            <div>
-              <label className="block text-xs font-semibold text-gray-800 mb-1.5">
-                Canva template link / file path
+            {/* Template Image URL or Direct File Upload */}
+            <div className="space-y-2">
+              <label className="block text-xs font-semibold text-gray-800">
+                Certificate background image (URL or upload PNG/JPG)
               </label>
               <div className="flex items-center gap-2">
                 <input
                   type="text"
                   value={templatePath}
-                  onChange={(e) => setTemplatePath(e.target.value)}
-                  placeholder="Paste Canva link or template file path"
+                  onChange={(e) => {
+                    setTemplatePath(e.target.value);
+                    setCertTemplateFile(null);
+                    setCertPreviewBlobUrl('');
+                  }}
+                  placeholder="Paste direct image URL or upload PNG/JPG"
                   className="flex-1 px-3.5 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C]"
                 />
                 <button
                   type="button"
                   onClick={() => setLoadedTemplateUrl(templatePath.trim())}
-                  className="px-4 py-2 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-xs font-semibold text-gray-700 shrink-0"
+                  className="px-3.5 py-2 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-xs font-semibold text-gray-700 shrink-0"
                 >
                   Load
                 </button>
+                <input
+                  ref={certFileInputRef}
+                  type="file"
+                  accept=".png,.jpg,.jpeg,.webp"
+                  onChange={(e) => {
+                    handleCertificateFileSelect(e.target.files);
+                    e.target.value = '';
+                  }}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => certFileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#E1EFE6] hover:bg-[#d2e7d9] text-[#1D4B2C] text-xs font-semibold shrink-0"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>Upload</span>
+                </button>
               </div>
+
+              {certTemplateFile && (
+                <p className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#1D4B2C]">
+                  <FileCheck2 className="w-3.5 h-3.5" />
+                  <span>Ready to upload: {certTemplateFile.name}</span>
+                </p>
+              )}
             </div>
 
-            {/* Live Preview Canvas */}
+            {/* Live Preview Canvas with Exact X/Y Coordinate Positioning */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-[11px]">
                 <span className="font-semibold text-gray-600">Live Preview</span>
                 <span className="text-gray-400">
-                  {loadedTemplateUrl ? 'Custom template loaded' : 'Sample template'} · Preview outline
+                  {activeCertificateBgUrl
+                    ? 'Custom background loaded'
+                    : 'Sample template'}{' '}
+                  · Click a tag to adjust X/Y
                 </span>
               </div>
 
               <div className="rounded-2xl border border-gray-200/90 bg-[#F7FAF8] p-4">
-                <div className="relative aspect-16/10 w-full rounded-xl bg-white border-4 border-[#DFD2B5] shadow-2xs flex flex-col items-center justify-between py-5 px-6 text-center overflow-hidden">
-                  <div>
-                    <p className="text-[9px] font-bold tracking-[0.2em] uppercase text-[#1D4B2C]">
-                      DIVINE WORD COLLEGE OF CALAPAN
-                    </p>
-                    <h4 className="text-sm sm:text-base font-extrabold tracking-wide text-gray-900 mt-1">
-                      CERTIFICATE OF PARTICIPATION
-                    </h4>
-                    <p className="text-[10px] text-gray-400 mt-1">
-                      This certificate is proudly presented to
-                    </p>
-                  </div>
+                <div
+                  style={
+                    activeCertificateBgUrl
+                      ? {
+                          backgroundImage: `url("${activeCertificateBgUrl}")`,
+                          backgroundSize: 'cover',
+                          backgroundPosition: 'center',
+                        }
+                      : undefined
+                  }
+                  className="relative aspect-16/10 w-full rounded-xl bg-white border-4 border-[#DFD2B5] shadow-2xs overflow-hidden"
+                >
+                  {/* Default Template Chrome when no custom background image is loaded */}
+                  {!activeCertificateBgUrl && (
+                    <div className="absolute inset-0 flex flex-col items-center justify-between py-5 px-6 text-center pointer-events-none">
+                      <div>
+                        <p className="text-[9px] font-bold tracking-[0.2em] uppercase text-[#1D4B2C]">
+                          DIVINE WORD COLLEGE OF CALAPAN
+                        </p>
+                        <h4 className="text-sm sm:text-base font-extrabold tracking-wide text-gray-900 mt-1">
+                          CERTIFICATE OF PARTICIPATION
+                        </h4>
+                        <p className="text-[10px] text-gray-400 mt-1">
+                          This certificate is proudly presented to
+                        </p>
+                      </div>
 
-                  {/* Dynamic Placeholder Tags */}
-                  <div className="w-full space-y-1.5 my-1">
-                    {dynamicFields.map((field, idx) => (
+                      <div>
+                        <p className="text-[10px] text-gray-500">
+                          for participating in{' '}
+                          <span className="font-semibold text-gray-700">
+                            {activeEvent?.title || 'Department Event'}
+                          </span>
+                        </p>
+                        <p className="text-[9px] text-gray-400 mt-0.5">
+                          {resolvedEventDate}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Absolutely Positioned Dynamic Placeholder Tags */}
+                  {dynamicFields.map((field, idx) => {
+                    const translateX =
+                      field.alignment === 'Left'
+                        ? '0%'
+                        : field.alignment === 'Right'
+                        ? '-100%'
+                        : '-50%';
+
+                    return (
                       <button
                         key={field.id}
                         type="button"
                         onClick={() => setActiveFieldIdx(idx)}
                         style={{
-                          fontSize: `${Math.min(22, Math.max(11, Math.round(field.fontSize * 0.55)))}px`,
+                          left: `${field.xPercent}%`,
+                          top: `${field.yPercent}%`,
+                          transform: `translate(${translateX}, -50%)`,
+                          fontSize: `${Math.min(
+                            22,
+                            Math.max(10, Math.round(field.fontSize * 0.55))
+                          )}px`,
                           textAlign: field.alignment.toLowerCase(),
                         }}
-                        className={`w-full px-3 py-1.5 rounded-lg border border-dashed font-mono font-bold transition-colors ${
+                        className={`absolute px-2.5 py-1 rounded-lg border border-dashed font-mono font-bold whitespace-nowrap transition-colors ${
                           idx === activeFieldIdx
-                            ? 'border-[#1D4B2C] bg-[#E1EFE6]/70 text-[#1D4B2C]'
-                            : 'border-gray-300 bg-gray-50/70 text-gray-700'
+                            ? 'border-[#1D4B2C] bg-[#E1EFE6]/90 text-[#1D4B2C] shadow-xs z-10'
+                            : 'border-gray-400 bg-white/85 text-gray-800 hover:border-[#1D4B2C]'
                         }`}
                       >
                         {field.tag}
                       </button>
-                    ))}
-                  </div>
-
-                  <div>
-                    <p className="text-[10px] text-gray-500">
-                      for participating in{' '}
-                      <span className="font-semibold text-gray-700">
-                        {activeEvent?.title || 'Department Event'}
-                      </span>
-                    </p>
-                    <p className="text-[9px] text-gray-400 mt-0.5">
-                      {resolvedEventDate}
-                    </p>
-                  </div>
+                    );
+                  })}
                 </div>
               </div>
             </div>
@@ -1284,7 +1525,10 @@ export default function Publish() {
                         value={activeDynamicField.xPercent}
                         onChange={(e) =>
                           updateActiveDynamicField({
-                            xPercent: Number(e.target.value) || 0,
+                            xPercent: Math.min(
+                              100,
+                              Math.max(0, Number(e.target.value) || 0)
+                            ),
                           })
                         }
                         className="w-9 text-center focus:outline-none"
@@ -1297,7 +1541,10 @@ export default function Publish() {
                         value={activeDynamicField.yPercent}
                         onChange={(e) =>
                           updateActiveDynamicField({
-                            yPercent: Number(e.target.value) || 0,
+                            yPercent: Math.min(
+                              100,
+                              Math.max(0, Number(e.target.value) || 0)
+                            ),
                           })
                         }
                         className="w-9 text-center focus:outline-none"
@@ -1346,17 +1593,25 @@ export default function Publish() {
                     </select>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={handleAddDynamicText}
-                    className="self-end pb-2 text-xs font-bold text-[#1D4B2C] hover:underline"
-                  >
-                    + Add dynamic text
-                  </button>
+                  <div className="flex items-center gap-3 self-end pb-2">
+                    <button
+                      type="button"
+                      onClick={handleAddDynamicText}
+                      className="text-xs font-bold text-[#1D4B2C] hover:underline"
+                    >
+                      + Add dynamic text
+                    </button>
 
-                  <span className="self-end pb-2 text-[11px] text-gray-400">
-                    Sample only
-                  </span>
+                    {dynamicFields.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveDynamicText(activeFieldIdx)}
+                        className="text-xs font-semibold text-red-600 hover:underline"
+                      >
+                        Remove selected
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             )}

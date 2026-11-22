@@ -443,7 +443,8 @@ export default function StudentMasterlist() {
               fullName = '',
               program = profile?.departments?.department_code || '',
               yearLevel = '',
-            ] = line.split(',').map((c) => c.trim());
+            ] = line.split(',').map((c) => c.trim().replace(/^["']+|["']+$/g, '')
+    .trim());
 
             return {
               studentId,
@@ -526,7 +527,7 @@ export default function StudentMasterlist() {
           masterlist_id: insertedList.masterlist_id,
           dwcc_id_number: r.studentId,
           full_name: r.fullName,
-          course_and_year: [r.program, r.yearLevel].filter(Boolean).join(' · '),
+          course_and_year: [r.program, r.yearLevel].filter(Boolean).join(' - '),
           verification_status: r.hasAccount ? 'Matched' : 'Pending',
         }));
 

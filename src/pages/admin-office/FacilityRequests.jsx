@@ -489,7 +489,7 @@ export default function FacilityRequests() {
           .from('reschedule')
           .update({
             reschedule_status:
-              targetClearanceStatus === 'Approved' ? 'Approved' : 'Rejected',
+              targetClearanceStatus === 'Approved' ? 'Approved' : 'Cancelled',
           })
           .eq('reschedule_id', reviewingItem.latestRescheduleId);
       }
