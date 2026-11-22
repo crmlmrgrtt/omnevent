@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import PageGuard, { getDefaultRouteForRole } from './shared/PageGuard';
@@ -45,10 +46,23 @@ function HomeRedirect() {
 }
 
 export default function App() {
+  useEffect(() => {
+    const handleContextMenu = (event) => {
+      event.preventDefault();
+    };
+
+    document.addEventListener('contextmenu', handleContextMenu);
+    return () => {
+      document.removeEventListener('contextmenu', handleContextMenu);
+    };
+  }, []);
   return (
     <AuthProvider>
       <BrowserRouter>
         <Routes>
+          {/* Root Entry Point */}
+          <Route path="/" element={<HomeRedirect />} />
+
           {/* Front Door & Public Verification */}
           <Route path="/login" element={<LandingPortal initialTab="signin" />} />
           <Route path="/signup" element={<LandingPortal initialTab="signup" />} />
@@ -172,21 +186,11 @@ export default function App() {
               </PageGuard>
             }
           />
+
+          {/* Catch-all Fallback */}
+          <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </BrowserRouter>
     </AuthProvider>
   );
 }
-
-import { useEffect } from "react";
-
-useEffect(() => {
-  const handleContextMenu = (event) => {
-    event.preventDefault();
-  };
-
-  document.addEventListener("contextmenu", handleContextMenu);
-  return () => {
-    document.removeEventListener("contextmenu", handleContextMenu);
-  };
-}, []);
