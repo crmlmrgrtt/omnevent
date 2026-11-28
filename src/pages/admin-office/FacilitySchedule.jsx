@@ -13,13 +13,18 @@ import {
   AlertTriangle,
   ArrowLeft,
 } from 'lucide-react';
-import { supabase } from '../../lib/supabaseClient';
+import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 import { ADMIN_NAV_ITEMS } from './Overview';
 
 const normalizeSchoolYear = (sy) =>
   String(sy || '').replace(/\s*[–—-]\s*/g, '-').trim();
+
+const formatDisplaySY = (sy = '') => {
+  const clean = normalizeSchoolYear(sy);
+  return clean.includes('-') ? clean.replace('-', ' – ') : clean;
+};
 
 function toLocalISODate(dateObj) {
   const y = dateObj.getFullYear();
@@ -81,22 +86,33 @@ function matchesSemesterWindow(dateStr, schoolYear, semester) {
   const dt = parseLocalDate(dateStr);
   if (!dt) return true;
 
-  const [startYearStr, endYearStr] = normalizeSchoolYear(schoolYear).split('-');
+  const targetSY = normalizeSchoolYear(schoolYear);
+  const targetSem = String(semester || '').trim();
+
+  if (!targetSY && !targetSem) return true;
+
+  const [startYearStr, endYearStr] = targetSY.split('-');
   const startYear = Number(startYearStr);
   const endYear = Number(endYearStr);
   if (!startYear || !endYear) return true;
 
   const year = dt.getFullYear();
   const month = dt.getMonth() + 1;
+  const semLower = targetSem.toLowerCase();
 
-  if (semester === '1st Semester') {
-    return year === startYear && month >= 7 && month <= 12;
+  if (!semLower) {
+    return year === startYear || year === endYear;
   }
-  if (semester === '2nd Semester') {
-    return year === endYear && month >= 1 && month <= 5;
+  if (semLower.includes('1st')) {
+    return year === startYear && month >= 6 && month <= 11;
   }
-  if (semester === 'Summer') {
-    return year === endYear && month >= 6 && month <= 7;
+  if (semLower.includes('2nd')) {
+    return (
+      (year === startYear && month === 12) || (year === endYear && month >= 1 && month <= 3)
+    );
+  }
+  if (semLower.includes('summer')) {
+    return year === endYear && month >= 4 && month <= 6;
   }
   return true;
 }
@@ -222,9 +238,12 @@ const ROW_HEIGHT_PX = 58;
 export default function FacilitySchedule() {
   const { profile } = useAuth();
 
-  // Header Academic Period State
-  const [schoolYear, setSchoolYear] = useState('2026-2027');
-  const [semester, setSemester] = useState('1st Semester');
+  // Academic term options and active top selection loaded from masterlists via getAcademicTerms
+  const [schoolYear, setSchoolYear] = useState('');
+  const [semester, setSemester] = useState('');
+  const [schoolYearOptions, setSchoolYearOptions] = useState([]);
+  const [semesterOptions, setSemesterOptions] = useState([]);
+  const [termsLoaded, setTermsLoaded] = useState(false);
 
   // Schedule Filter & View Controls
   const [viewMode, setViewMode] = useState('Day'); // 'Day' | 'Week' | 'Month'
@@ -233,7 +252,7 @@ export default function FacilitySchedule() {
   );
   const [selectedVenueId, setSelectedVenueId] = useState('ALL');
 
-  // Live Supabase Data States
+  // Live Data States via Worker Proxy
   const [loading, setLoading] = useState(true);
   const [venues, setVenues] = useState([]);
   const [approvedBookings, setApprovedBookings] = useState([]);
@@ -254,112 +273,123 @@ export default function FacilitySchedule() {
   const [processingVenue, setProcessingVenue] = useState(false);
   const [venueFeedback, setVenueFeedback] = useState(null);
 
+  useEffect(() => {
+    let active = true;
+
+    async function loadAcademicTerms() {
+      try {
+        const res = await callProxy('getAcademicTerms', {
+          departmentId: profile?.department_id ?? 0,
+        });
+        const termData = res?.data || res || {};
+        const years = Array.isArray(termData.schoolYears)
+          ? termData.schoolYears
+          : [];
+        const sems = Array.isArray(termData.semesters)
+          ? termData.semesters
+          : [];
+
+        if (!active) return;
+        setSchoolYearOptions(years);
+        setSemesterOptions(sems);
+        setSchoolYear(
+          normalizeSchoolYear(termData.activeSchoolYear || years[0] || '')
+        );
+        setSemester(String(termData.activeSemester || sems[0] || '').trim());
+      } catch {
+        if (!active) return;
+        setSchoolYearOptions([]);
+        setSemesterOptions([]);
+      } finally {
+        if (active) setTermsLoaded(true);
+      }
+    }
+
+    loadAcademicTerms();
+    return () => {
+      active = false;
+    };
+  }, [profile?.department_id]);
+
   const fetchScheduleData = useCallback(async () => {
     setLoading(true);
 
-    const [
-      { data: venuesData },
-      { data: clearancesData },
-      { data: eventsData },
-    ] = await Promise.all([
-      supabase
-        .from('venues')
-        .select('venue_id, venue_name, max_capacity')
-        .order('venue_id', { ascending: true }),
-      supabase
-        .from('facility_clearances')
-        .select(`
-          clearance_id,
-          event_id,
-          venue_id,
-          event_date,
-          start_time,
-          end_time,
-          clearance_status,
-          remarks,
-          venues ( venue_id, venue_name, max_capacity ),
-          events (
-            event_id,
-            title,
-            audience_scope,
-            departments:organizing_department_id ( department_name, department_code )
-          )
-        `)
-        .order('start_time', { ascending: true }),
-      supabase
-        .from('events')
-        .select(`
-          event_id,
-          approval_status,
-          created_at,
-          facility_clearances ( event_date )
-        `),
-    ]);
-
-    // Filter physical campus venues (exclude Online/Virtual placeholder if present)
-    const physicalVenues = (venuesData || []).filter(
-      (v) => !String(v.venue_name || '').toLowerCase().includes('online')
-    );
-
-    const allClearances = clearancesData || [];
-
-    // Strictly keep ONLY Admin-approved facility clearances for the schedule
-    const confirmedOnly = allClearances
-      .filter((fc) => fc.clearance_status === 'Approved')
-      .map((fc) => {
-        const venueObj = Array.isArray(fc.venues) ? fc.venues[0] : fc.venues;
-        const evObj = Array.isArray(fc.events) ? fc.events[0] : fc.events;
-        const deptObj = Array.isArray(evObj?.departments)
-          ? evObj.departments[0]
-          : evObj?.departments;
-
-        const deptName = deptObj?.department_name || 'Campus Organization';
-        const deptCode = deptObj?.department_code || '';
-        const shortDept = deptName.replace(/^School of\s+/i, '');
-
-        return {
-          ...fc,
-          venueName: venueObj?.venue_name || 'Campus Venue',
-          eventTitle: evObj?.title || 'Confirmed Campus Event',
-          departmentName: deptName,
-          shortDepartmentName: shortDept,
-          departmentCode: deptCode,
-          theme: getDepartmentTheme(deptName, deptCode),
-        };
+    try {
+      const payload = await callProxy('getAdminFacilitySchedule', {
+        schoolYear: normalizeSchoolYear(schoolYear),
+        semester,
       });
 
-    // Pending counts for sidebar navigation badges
-    const pendingFacCount = allClearances.filter(
-      (fc) =>
-        fc.clearance_status === 'Pending Queue' &&
-        matchesSemesterWindow(fc.event_date, schoolYear, semester)
-    ).length;
-
-    const openEvCount = (eventsData || []).filter((ev) => {
-      if (['Approved', 'Declined', 'Cancelled'].includes(ev.approval_status)) {
-        return false;
-      }
-      const fcs = Array.isArray(ev.facility_clearances)
-        ? ev.facility_clearances
-        : ev.facility_clearances
-        ? [ev.facility_clearances]
+      const venuesData = Array.isArray(payload?.venues) ? payload.venues : [];
+      const clearancesData = Array.isArray(payload?.clearances)
+        ? payload.clearances
         : [];
-      const dt = fcs[0]?.event_date || ev.created_at;
-      if (!fcs[0]?.event_date) return true;
-      return matchesSemesterWindow(dt, schoolYear, semester);
-    }).length;
+      const eventsData = Array.isArray(payload?.events) ? payload.events : [];
 
-    setVenues(physicalVenues);
-    setApprovedBookings(confirmedOnly);
-    setPendingFacilitiesCount(pendingFacCount);
-    setUnapprovedEventsCount(openEvCount);
-    setLastUpdatedAt(new Date());
-    setLoading(false);
+      const physicalVenues = venuesData.filter(
+        (v) => !String(v.venue_name || '').toLowerCase().includes('online')
+      );
+
+      const confirmedOnly = clearancesData
+        .filter((fc) => fc.clearance_status === 'Approved')
+        .map((fc) => {
+          const venueObj = Array.isArray(fc.venues) ? fc.venues[0] : fc.venues;
+          const evObj = Array.isArray(fc.events) ? fc.events[0] : fc.events;
+          const deptObj = Array.isArray(evObj?.departments)
+            ? evObj.departments[0]
+            : evObj?.departments;
+
+          const deptName = deptObj?.department_name || 'Campus Organization';
+          const deptCode = deptObj?.department_code || '';
+          const shortDept = deptName.replace(/^School of\s+/i, '');
+
+          return {
+            ...fc,
+            venueName: venueObj?.venue_name || 'Campus Venue',
+            eventTitle: evObj?.title || 'Confirmed Campus Event',
+            departmentName: deptName,
+            shortDepartmentName: shortDept,
+            departmentCode: deptCode,
+            theme: getDepartmentTheme(deptName, deptCode),
+          };
+        });
+
+      const pendingFacCount = clearancesData.filter(
+        (fc) =>
+          fc.clearance_status === 'Pending Queue' &&
+          matchesSemesterWindow(fc.event_date, schoolYear, semester)
+      ).length;
+
+      const openEvCount = eventsData.filter((ev) => {
+        if (['Approved', 'Rejected', 'Cancelled'].includes(ev.approval_status)) {
+          return false;
+        }
+        const fcs = Array.isArray(ev.facility_clearances)
+          ? ev.facility_clearances
+          : ev.facility_clearances
+          ? [ev.facility_clearances]
+          : [];
+        const dt = fcs[0]?.event_date || ev.created_at;
+        if (!fcs[0]?.event_date) return true;
+        return matchesSemesterWindow(dt, schoolYear, semester);
+      }).length;
+
+      setVenues(physicalVenues);
+      setApprovedBookings(confirmedOnly);
+      setPendingFacilitiesCount(pendingFacCount);
+      setUnapprovedEventsCount(openEvCount);
+      setLastUpdatedAt(new Date());
+    } catch (err) {
+      console.error('Failed to load facility schedule:', err);
+    } finally {
+      setLoading(false);
+    }
   }, [schoolYear, semester]);
 
   useEffect(() => {
+    if (!termsLoaded) return;
     fetchScheduleData();
-  }, [fetchScheduleData]);
+  }, [termsLoaded, fetchScheduleData]);
 
   const selectedDateObj = useMemo(
     () => parseLocalDate(selectedDateISO) || new Date(),
@@ -406,7 +436,7 @@ export default function FacilitySchedule() {
   // Week Days (Mon - Sun) for Week View
   const weekDays = useMemo(() => {
     const current = new Date(selectedDateObj);
-    const dayOfWeek = current.getDay(); // 0=Sun..6=Sat
+    const dayOfWeek = current.getDay();
     const diffToMon = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
     const monday = new Date(current);
     monday.setDate(current.getDate() + diffToMon);
@@ -499,7 +529,13 @@ export default function FacilitySchedule() {
     [unapprovedEventsCount, pendingFacilitiesCount]
   );
 
-  // Switch Modal Views ('list' | 'add' | 'edit' | 'delete') — Venue list hides when any action tab opens
+  const activeTermLabel = useMemo(() => {
+    const syLabel = schoolYear ? formatDisplaySY(schoolYear) : 'All School Years';
+    const semLabel = semester || 'All Semesters';
+    return `${syLabel} · ${semLabel}`;
+  }, [schoolYear, semester]);
+
+  // Switch Modal Views ('list' | 'add' | 'edit' | 'delete')
   const openAddVenueTab = () => {
     setVenueFeedback(null);
     setActiveVenue(null);
@@ -527,31 +563,26 @@ export default function FacilitySchedule() {
     setActiveVenue(null);
   };
 
-  // Create New Venue
+  // Create New Venue via Worker Proxy
   const handleAddVenue = async (e) => {
     e.preventDefault();
-    if (!newVenueName.trim()) return;
+    if (!newVenueName.trim() || !profile?.user_id) return;
     setProcessingVenue(true);
     setVenueFeedback(null);
 
     try {
-      const { error } = await supabase.from('venues').insert({
-        venue_name: newVenueName.trim(),
-        max_capacity: Math.max(1, Number(newVenueCapacity) || 50),
+      const cleanName = newVenueName.trim();
+      const cleanCap = Math.max(1, Number(newVenueCapacity) || 50);
+
+      await callProxy('manageAdminVenue', {
+        operation: 'create',
+        venueName: cleanName,
+        maxCapacity: cleanCap,
       });
-
-      if (error) throw error;
-
-      if (profile?.user_id) {
-        await supabase.from('audit_logs').insert({
-          user_id: profile.user_id,
-          action_performed: `VENUE_CREATED|${newVenueName.trim()}|Cap ${newVenueCapacity}`,
-        });
-      }
 
       setVenueFeedback({
         type: 'success',
-        text: `Added "${newVenueName.trim()}" to the master schedule.`,
+        text: `Added "${cleanName}" to the master schedule.`,
       });
       setNewVenueName('');
       setNewVenueCapacity(100);
@@ -560,74 +591,59 @@ export default function FacilitySchedule() {
     } catch (err) {
       setVenueFeedback({
         type: 'error',
-        text: `Could not add venue: ${err.message}`,
+        text: `Could not add venue: ${err?.message || 'Unknown error'}`,
       });
     } finally {
       setProcessingVenue(false);
     }
   };
 
-  // Save Edited Venue
+  // Save Edited Venue via Worker Proxy
   const handleUpdateVenue = async (e) => {
     e.preventDefault();
-    if (!activeVenue || !editVenueName.trim()) return;
+    if (!activeVenue || !editVenueName.trim() || !profile?.user_id) return;
     setProcessingVenue(true);
     setVenueFeedback(null);
 
     try {
-      const { error } = await supabase
-        .from('venues')
-        .update({
-          venue_name: editVenueName.trim(),
-          max_capacity: Math.max(1, Number(editVenueCapacity) || 1),
-        })
-        .eq('venue_id', activeVenue.venue_id);
+      const cleanName = editVenueName.trim();
+      const cleanCap = Math.max(1, Number(editVenueCapacity) || 1);
 
-      if (error) throw error;
-
-      if (profile?.user_id) {
-        await supabase.from('audit_logs').insert({
-          user_id: profile.user_id,
-          action_performed: `VENUE_UPDATED|Venue #${activeVenue.venue_id}|${editVenueName.trim()}|Cap ${editVenueCapacity}`,
-        });
-      }
+      await callProxy('manageAdminVenue', {
+        operation: 'update',
+        venueId: activeVenue.venue_id,
+        venueName: cleanName,
+        maxCapacity: cleanCap,
+      });
 
       setVenueFeedback({
         type: 'success',
-        text: `Updated "${editVenueName.trim()}" (${editVenueCapacity} capacity).`,
+        text: `Updated "${cleanName}" (${cleanCap} capacity).`,
       });
       returnToVenueList();
       await fetchScheduleData();
     } catch (err) {
       setVenueFeedback({
         type: 'error',
-        text: `Could not update venue: ${err.message}`,
+        text: `Could not update venue: ${err?.message || 'Unknown error'}`,
       });
     } finally {
       setProcessingVenue(false);
     }
   };
 
-  // Delete Venue
+  // Delete Venue via Worker Proxy
   const handleDeleteVenue = async () => {
-    if (!activeVenue) return;
+    if (!activeVenue || !profile?.user_id) return;
     setProcessingVenue(true);
     setVenueFeedback(null);
 
     try {
-      const { error } = await supabase
-        .from('venues')
-        .delete()
-        .eq('venue_id', activeVenue.venue_id);
-
-      if (error) throw error;
-
-      if (profile?.user_id) {
-        await supabase.from('audit_logs').insert({
-          user_id: profile.user_id,
-          action_performed: `VENUE_DELETED|Venue #${activeVenue.venue_id}|${activeVenue.venue_name}`,
-        });
-      }
+      await callProxy('manageAdminVenue', {
+        operation: 'delete',
+        venueId: activeVenue.venue_id,
+        venueName: activeVenue.venue_name,
+      });
 
       if (String(selectedVenueId) === String(activeVenue.venue_id)) {
         setSelectedVenueId('ALL');
@@ -642,7 +658,9 @@ export default function FacilitySchedule() {
     } catch (err) {
       setVenueFeedback({
         type: 'error',
-        text: `Cannot delete venue: ${err.message}. Ensure no active clearances depend on it.`,
+        text: `Cannot delete venue: ${
+          err?.message || 'Ensure no active clearances depend on it.'
+        }`,
       });
     } finally {
       setProcessingVenue(false);
@@ -660,8 +678,12 @@ export default function FacilitySchedule() {
           onChange={(e) => setSchoolYear(e.target.value)}
           className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
         >
-          <option value="2026-2027">2026 – 2027</option>
-          <option value="2025-2026">2025 – 2026</option>
+          <option value="">All School Years</option>
+          {schoolYearOptions.map((sy) => (
+            <option key={sy} value={sy}>
+              {formatDisplaySY(sy)}
+            </option>
+          ))}
         </select>
       </div>
 
@@ -676,9 +698,12 @@ export default function FacilitySchedule() {
           onChange={(e) => setSemester(e.target.value)}
           className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
         >
-          <option value="1st Semester">1st Semester</option>
-          <option value="2nd Semester">2nd Semester</option>
-          <option value="Summer">Summer</option>
+          <option value="">All Semesters</option>
+          {semesterOptions.map((sem) => (
+            <option key={sem} value={sem}>
+              {sem}
+            </option>
+          ))}
         </select>
       </div>
     </div>
@@ -1234,8 +1259,7 @@ export default function FacilitySchedule() {
 
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-gray-400 px-1">
             <span>
-              Campus local time · School year {normalizeSchoolYear(schoolYear)} ·{' '}
-              {semester}
+              Campus local time · {activeTermLabel}
             </span>
             <span>
               {lastUpdatedAt
@@ -1243,7 +1267,7 @@ export default function FacilitySchedule() {
                     hour: 'numeric',
                     minute: '2-digit',
                   })}`
-                : 'Syncing with Supabase...'}
+                : 'Syncing...'}
             </span>
           </div>
         </div>
@@ -1317,7 +1341,7 @@ export default function FacilitySchedule() {
                 </div>
               )}
 
-              {/* VIEW 0: VENUE LIST (Hidden when Add, Edit, or Delete tab is active) */}
+              {/* VIEW 0: VENUE LIST */}
               {venueActionMode === 'list' && (
                 <>
                   <div className="max-h-72 overflow-y-auto divide-y divide-gray-100 border border-gray-200 rounded-xl">
@@ -1346,7 +1370,6 @@ export default function FacilitySchedule() {
                               {v.max_capacity} capacity
                             </span>
 
-                            {/* Edit Action Button */}
                             <button
                               type="button"
                               onClick={() => openEditVenueTab(v)}
@@ -1356,7 +1379,6 @@ export default function FacilitySchedule() {
                               <Pencil className="w-3.5 h-3.5" />
                             </button>
 
-                            {/* Delete Action Button */}
                             <button
                               type="button"
                               onClick={() => openDeleteVenueTab(v)}
@@ -1386,7 +1408,7 @@ export default function FacilitySchedule() {
                 </>
               )}
 
-              {/* VIEW 1: ADD NEW CAMPUS VENUE TAB (Venue list hidden) */}
+              {/* VIEW 1: ADD NEW CAMPUS VENUE TAB */}
               {venueActionMode === 'add' && (
                 <form onSubmit={handleAddVenue} className="space-y-4">
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -1439,7 +1461,7 @@ export default function FacilitySchedule() {
                 </form>
               )}
 
-              {/* VIEW 2: EDIT VENUE TAB (Venue list hidden) */}
+              {/* VIEW 2: EDIT VENUE TAB */}
               {venueActionMode === 'edit' && activeVenue && (
                 <form onSubmit={handleUpdateVenue} className="space-y-4">
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -1493,7 +1515,7 @@ export default function FacilitySchedule() {
                 </form>
               )}
 
-              {/* VIEW 3: DELETE VENUE TAB (Venue list hidden) */}
+              {/* VIEW 3: DELETE VENUE TAB */}
               {venueActionMode === 'delete' && activeVenue && (
                 <div className="space-y-4">
                   <div className="p-4 rounded-xl bg-red-50/70 border border-red-200 flex items-start gap-2.5">

@@ -6,7 +6,7 @@ import {
   CheckCircle2,
   X,
 } from 'lucide-react';
-import { supabase } from '../../lib/supabaseClient';
+import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 import { generateCertificateForStudent } from '../../utils/CertificateGenerator';
@@ -35,44 +35,24 @@ export default function MyEvaluations() {
     if (!profile?.user_id) return;
     setLoading(true);
 
-    const { data: logs, error } = await supabase
-      .from('attendance_logs')
-      .select(`
-        attendance_id,
-        event_id,
-        check_in_timestamp,
-        events (
-          event_id,
-          title,
-          evaluation_unlocked,
-          template_id,
-          departments:organizing_department_id ( department_code, department_name ),
-          facility_clearances (
-            event_date,
-            venues ( venue_name )
-          )
-        )
-      `)
-      .eq('student_id', profile.user_id)
-      .order('check_in_timestamp', { ascending: false });
+    try {
+      const payload = await callProxy('getStudentEvaluations', {
+        studentId: profile.user_id,
+      });
 
-    const [{ data: submittedRows }, { data: issuedRows }] = await Promise.all([
-      supabase
-        .from('evaluation_responses')
-        .select('event_id')
-        .eq('student_id', profile.user_id),
-      supabase
-        .from('issued_certificates')
-        .select('event_id, certificate_code')
-        .eq('student_id', profile.user_id),
-    ]);
+      const logs = Array.isArray(payload?.logs) ? payload.logs : [];
+      const submittedRows = Array.isArray(payload?.submittedRows)
+        ? payload.submittedRows
+        : [];
+      const issuedRows = Array.isArray(payload?.issuedRows)
+        ? payload.issuedRows
+        : [];
 
-    const completedSet = new Set((submittedRows || []).map((r) => r.event_id));
-    const certMap = new Map(
-      (issuedRows || []).map((c) => [c.event_id, c.certificate_code])
-    );
+      const completedSet = new Set(submittedRows.map((r) => r.event_id));
+      const certMap = new Map(
+        issuedRows.map((c) => [c.event_id, c.certificate_code])
+      );
 
-    if (!error && logs) {
       const seen = new Set();
       const normalized = [];
 
@@ -98,9 +78,11 @@ export default function MyEvaluations() {
       }
 
       setAttendedEvents(normalized);
+    } catch (err) {
+      setErrorMsg(err?.message || 'Unable to load attended evaluations.');
+    } finally {
+      setLoading(false);
     }
-
-    setLoading(false);
   };
 
   useEffect(() => {
@@ -114,19 +96,21 @@ export default function MyEvaluations() {
     setErrorMsg('');
     setLoadingQuestions(true);
 
-    if (ev.template_id) {
-      const { data: qData } = await supabase
-        .from('evaluation_questions')
-        .select('question_id, question_text, question_type, is_required')
-        .eq('template_id', ev.template_id)
-        .order('question_id', { ascending: true });
-
-      setQuestions(qData || []);
-    } else {
+    try {
+      if (ev.template_id) {
+        const data = await callProxy('getEvaluationQuestions', {
+          templateId: ev.template_id,
+        });
+        setQuestions(Array.isArray(data) ? data : data?.questions || []);
+      } else {
+        setQuestions([]);
+      }
+    } catch (err) {
+      setErrorMsg(err?.message || 'Unable to load evaluation questions.');
       setQuestions([]);
+    } finally {
+      setLoadingQuestions(false);
     }
-
-    setLoadingQuestions(false);
   };
 
   const handleSubmitEvaluation = async (e) => {
@@ -144,11 +128,10 @@ export default function MyEvaluations() {
       }));
 
       if (responseRows.length > 0) {
-        const { error: insertErr } = await supabase
-          .from('evaluation_responses')
-          .insert(responseRows);
-
-        if (insertErr) throw insertErr;
+        await callProxy('submitEvaluationResponses', {
+          eventId: activeEvent.event_id,
+          responses: responseRows,
+        });
       }
 
       const fullName =
@@ -157,7 +140,7 @@ export default function MyEvaluations() {
         profile?.email ||
         'DWCC Student';
 
-      // 1. Generate PDF certificate and insert short storage path into `issued_certificates`
+      // 1. Generate PDF certificate via client generator (passing optional proxy saver if used)
       const generatedCert = await generateCertificateForStudent({
         eventId: activeEvent.event_id,
         eventTitle: activeEvent.title,
@@ -166,31 +149,22 @@ export default function MyEvaluations() {
         studentFullName: fullName,
       });
 
-      // 2. Invoke `generatecertificate` Edge Function to email PDF attachment & update status
+      // 2. Dispatch certificate email & finalize status via Worker proxy
       let emailStatusNote = '';
       if (profile?.email && generatedCert?.certificate_id) {
-        const { data: fnData, error: fnError } = await supabase.functions.invoke(
-          'generate-certificate',
-          {
-            body: {
-              certificate_id: generatedCert.certificate_id,
-              event_id: activeEvent.event_id,
-              student_id: profile.user_id,
-              recipient_email: profile.email,
-              student_name: fullName,
-              event_title: activeEvent.title,
-              certificate_code: generatedCert.certificate_code,
-              certificate_url: generatedCert.downloadUrl || '',
-              pdf_base64: generatedCert.pdfBase64 || '',
-            },
-          }
-        );
+        const fnData = await callProxy('dispatchCertificateEmail', {
+          certificate_id: generatedCert.certificate_id,
+          event_id: activeEvent.event_id,
+          student_id: profile.user_id,
+          recipient_email: profile.email,
+          student_name: fullName,
+          event_title: activeEvent.title,
+          certificate_code: generatedCert.certificate_code,
+          certificate_url: generatedCert.downloadUrl || '',
+          pdf_base64: generatedCert.pdfBase64 || '',
+        });
 
-        console.log('generate-certificate invoke result:', { fnData, fnError });
-
-        if (fnError) {
-          emailStatusNote = ` (email dispatch error: ${fnError.message || 'invoke failed'})`;
-        } else if (fnData?.email_dispatch_status === 'Sent') {
+        if (fnData?.email_dispatch_status === 'Sent') {
           emailStatusNote = ` and emailed to ${profile.email}`;
         } else {
           emailStatusNote = ` (email status: ${fnData?.email_dispatch_status || 'Failed'})`;
@@ -205,9 +179,8 @@ export default function MyEvaluations() {
           255
         );
 
-      await supabase.from('audit_logs').insert({
-        user_id: profile.user_id,
-        action_performed: auditAction,
+      await callProxy('recordAuditLog', {
+        actionPerformed: auditAction,
       });
 
       setFeedback(
@@ -217,7 +190,9 @@ export default function MyEvaluations() {
       setAnswers({});
       await fetchAttendedEvaluations();
     } catch (err) {
-      setErrorMsg(err.message || 'Unable to submit evaluation. Please try again.');
+      setErrorMsg(
+        err?.message || 'Unable to submit evaluation. Please try again.'
+      );
     } finally {
       setSubmitting(false);
     }

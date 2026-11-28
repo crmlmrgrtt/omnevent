@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
     ArrowLeft,
@@ -10,23 +10,132 @@ import {
     Building2,
     Globe,
     Calendar,
+    Ticket,
 } from 'lucide-react';
-import { supabase } from '../../lib/supabaseClient';
+import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 import { OFFICER_NAV_ITEMS } from './Overview';
 
+const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
 const MAX_DESCRIPTION_CHARS = 1000;
+const MIN_FACILITY_MINUTES = 7 * 60;  // 07:00 (7:00 AM)
+const MAX_FACILITY_MINUTES = 22 * 60; // 22:00 (10:00 PM)
+
+function normalizeSchoolYear(sy = '') {
+    return String(sy || '').replace(/\s*[–—-]\s*/g, '-').trim();
+}
+
+function normalizeSemester(sem = '') {
+    return String(sem || '').trim();
+}
+
+function formatDisplaySY(sy = '') {
+    const clean = normalizeSchoolYear(sy);
+    return clean.includes('-') ? clean.replace('-', ' – ') : clean;
+}
+
+function readSharedActiveSchoolYear() {
+    try {
+        return normalizeSchoolYear(localStorage.getItem(SHARED_ACTIVE_SY_KEY) || '');
+    } catch {
+        return '';
+    }
+}
+
+function getSemesterRank(semester = '') {
+    const s = String(semester || '').trim().toLowerCase();
+    if (s.includes('1st')) return 1;
+    if (s.includes('2nd')) return 2;
+    if (s.includes('summer')) return 3;
+    return 0;
+}
+
+// Maps a calendar date to academic term ordinal: (startYear * 10) + semesterRank
+// 1st Sem: Jun-Nov (1), 2nd Sem: Dec-Mar (2), Summer: Apr-Jun (3)
+function getCurrentAcademicTermInfo(date = new Date()) {
+    const year = date.getFullYear();
+    const month = date.getMonth() + 1; // 1..12
+
+    if (month >= 6 && month <= 11) {
+        const sy = `${year}-${year + 1}`;
+        return { schoolYear: sy, semester: '1st Semester', ordinal: year * 10 + 1 };
+    }
+    if (month === 12) {
+        const sy = `${year}-${year + 1}`;
+        return { schoolYear: sy, semester: '2nd Semester', ordinal: year * 10 + 2 };
+    }
+    if (month >= 1 && month <= 3) {
+        const startYear = year - 1;
+        const sy = `${startYear}-${year}`;
+        return { schoolYear: sy, semester: '2nd Semester', ordinal: startYear * 10 + 2 };
+    }
+    // April - May -> Summer of academic year ending this calendar year
+    const startYear = year - 1;
+    const sy = `${startYear}-${year}`;
+    return { schoolYear: sy, semester: 'Summer', ordinal: startYear * 10 + 3 };
+}
+
+function getTermOrdinal(schoolYear = '', semester = '') {
+    const cleanSY = normalizeSchoolYear(schoolYear);
+    const match = cleanSY.match(/^(\d{4})-(\d{4})$/);
+    const semRank = getSemesterRank(semester);
+    if (!match || !semRank) return null;
+    const startYear = Number(match[1]);
+    return startYear * 10 + semRank;
+}
+
+function isPastAcademicTerm(schoolYear = '', semester = '', now = new Date()) {
+    const targetOrd = getTermOrdinal(schoolYear, semester);
+    if (targetOrd === null) return false;
+    const current = getCurrentAcademicTermInfo(now);
+    return targetOrd < current.ordinal;
+}
+
+function getTodayLocalDateStr() {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+}
+
+function parseTimeToMinutes(hhmm = '') {
+    const match = String(hhmm || '').trim().match(/^(\d{2}):(\d{2})$/);
+    if (!match) return null;
+    const hours = Number(match[1]);
+    const mins = Number(match[2]);
+    if (hours < 0 || hours > 23 || mins < 0 || mins > 59) return null;
+    return hours * 60 + mins;
+}
+
+function getVenueMaxCapacity(venue) {
+    if (!venue) return null;
+    const raw = venue.max_capacity ?? venue.capacity;
+    const num = Number(raw);
+    return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+function isOnlineVenueRecord(venue) {
+    const name = String(venue?.venue_name || '').trim().toLowerCase();
+    return name === 'online' || name === 'online / virtual';
+}
 
 export default function CreateEvent() {
     const { profile } = useAuth();
     const navigate = useNavigate();
 
-    // Header Academic Term State
-    const [schoolYear, setSchoolYear] = useState('2026-2027');
-    const [semester, setSemester] = useState('1st Semester');
+    const currentTerm = useMemo(() => getCurrentAcademicTermInfo(new Date()), []);
 
-    // Auto-generated Event ID & Venues from Supabase
+    // Active Academic Year & Active Semester state (restricted to active term only)
+    const [activeSchoolYear, setActiveSchoolYear] = useState(() =>
+        normalizeSchoolYear(readSharedActiveSchoolYear() || currentTerm.schoolYear || '2026-2027')
+    );
+    const [activeSemester, setActiveSemester] = useState(() =>
+        normalizeSemester(currentTerm.semester || '1st Semester')
+    );
+
+    // Auto-generated Event ID & Venues from Proxy
     const [generatedEventId, setGeneratedEventId] = useState('Generating...');
     const [venues, setVenues] = useState([]);
 
@@ -37,8 +146,10 @@ export default function CreateEvent() {
     const [participantLimit, setParticipantLimit] = useState('');
     const [registrationDeadline, setRegistrationDeadline] = useState('');
     const [modality, setModality] = useState('Online'); // 'Online' | 'Campus Facility'
+    const [isPaidEvent, setIsPaidEvent] = useState(false);
+    const [registrationFee, setRegistrationFee] = useState('');
 
-    // Optional Campus Facility Booking Fields (when Campus Facility is selected)
+    // Campus Facility Booking Fields (required when Campus Facility is selected)
     const [selectedVenueId, setSelectedVenueId] = useState('');
     const [eventDate, setEventDate] = useState('');
     const [startTime, setStartTime] = useState('08:00');
@@ -49,48 +160,109 @@ export default function CreateEvent() {
     const [statusBanner, setStatusBanner] = useState(null);
 
     const currentYear = new Date().getFullYear();
+    const todayDateStr = getTodayLocalDateStr();
     const departmentName =
         profile?.departments?.department_name || 'Department Workspace';
 
-    // 1. Compute next sequential EVT-YYYY-NNN ID from public.events
+    const activeSchoolYearOptions = useMemo(
+        () => (activeSchoolYear ? [activeSchoolYear] : []),
+        [activeSchoolYear]
+    );
+
+    const activeSemesterOptions = useMemo(
+        () => (activeSemester ? [activeSemester] : []),
+        [activeSemester]
+    );
+
+    const onlineVenue = useMemo(
+        () => venues.find((v) => isOnlineVenueRecord(v)) || null,
+        [venues]
+    );
+
+    const physicalVenues = useMemo(
+        () => venues.filter((v) => !isOnlineVenueRecord(v)),
+        [venues]
+    );
+
+    const selectedVenue =
+        modality === 'Campus Facility'
+            ? physicalVenues.find((v) => String(v.venue_id) === String(selectedVenueId)) || null
+            : null;
+    const selectedVenueCapacity = getVenueMaxCapacity(selectedVenue);
+
+    // Load active academic term from backend if available
+    useEffect(() => {
+        let active = true;
+        async function loadActiveTerm() {
+            try {
+                const res = await callProxy('getAcademicTerms', {
+                    departmentId: profile?.department_id ?? 0,
+                });
+                const termData = res?.data || res || {};
+                const resolvedSY = normalizeSchoolYear(
+                    termData.activeSchoolYear ||
+                    termData.active_school_year ||
+                    readSharedActiveSchoolYear() ||
+                    ''
+                );
+                const resolvedSem = normalizeSemester(
+                    termData.activeSemester ||
+                    termData.active_semester ||
+                    ''
+                );
+                if (!active) return;
+                if (resolvedSY) setActiveSchoolYear(resolvedSY);
+                if (resolvedSem) setActiveSemester(resolvedSem);
+            } catch {
+                // Keep shared/current active term fallback
+            }
+        }
+        loadActiveTerm();
+        return () => {
+            active = false;
+        };
+    }, [profile?.department_id]);
+
+    // 1. Compute next sequential EVT-YYYY-NNN ID via Worker proxy
     const fetchNextEventId = useCallback(async () => {
         const prefix = `EVT-${currentYear}-`;
-        const { data, error } = await supabase
-            .from('events')
-            .select('event_id')
-            .ilike('event_id', `${prefix}%`);
-
-        if (error) {
-            setGeneratedEventId(`${prefix}001`);
-            return `${prefix}001`;
-        }
-
-        let maxNum = 0;
-        (data || []).forEach((row) => {
-            const match = String(row.event_id || '').match(/(\d+)$/);
-            if (match) {
-                const num = parseInt(match[1], 10);
-                if (!Number.isNaN(num) && num > maxNum) {
-                    maxNum = num;
-                }
+        try {
+            const data = await callProxy('getNextEventId', { prefix });
+            if (data?.nextEventId) {
+                setGeneratedEventId(data.nextEventId);
+                return data.nextEventId;
             }
-        });
 
-        const nextId = `${prefix}${String(maxNum + 1).padStart(3, '0')}`;
-        setGeneratedEventId(nextId);
-        return nextId;
+            const existingIds = Array.isArray(data?.eventIds) ? data.eventIds : [];
+            let maxNum = 0;
+            existingIds.forEach((id) => {
+                const match = String(id || '').match(/(\d+)$/);
+                if (match) {
+                    const num = parseInt(match[1], 10);
+                    if (!Number.isNaN(num) && num > maxNum) {
+                        maxNum = num;
+                    }
+                }
+            });
+
+            const nextId = `${prefix}${String(maxNum + 1).padStart(3, '0')}`;
+            setGeneratedEventId(nextId);
+            return nextId;
+        } catch {
+            const fallbackId = `${prefix}001`;
+            setGeneratedEventId(fallbackId);
+            return fallbackId;
+        }
     }, [currentYear]);
 
-    // 2. Fetch active venues from public.venues for Campus Facility modality
+    // 2. Fetch active venues via Worker proxy
     const fetchActiveVenues = useCallback(async () => {
-        const { data } = await supabase
-            .from('venues')
-            .select('venue_id, venue_name, max_capacity')
-            .eq('is_active', true)
-            .order('venue_name', { ascending: true });
-
-        if (data) {
-            setVenues(data);
+        try {
+            const data = await callProxy('getActiveVenues');
+            const list = Array.isArray(data) ? data : data?.venues || [];
+            setVenues(list);
+        } catch {
+            setVenues([]);
         }
     }, []);
 
@@ -99,30 +271,122 @@ export default function CreateEvent() {
         fetchActiveVenues();
     }, [fetchNextEventId, fetchActiveVenues]);
 
-    // Submit Event Request to Supabase
+    const validateForm = () => {
+        const cleanSY = normalizeSchoolYear(activeSchoolYear);
+        const cleanSem = normalizeSemester(activeSemester);
+        const cleanTitle = title.trim();
+        const cleanDesc = description.trim();
+        const limitNum = Number(participantLimit);
+
+        if (
+            !cleanSY ||
+            !cleanSem ||
+            !cleanTitle ||
+            !cleanDesc ||
+            !audienceScope ||
+            !registrationDeadline ||
+            !modality ||
+            !Number.isInteger(limitNum) ||
+            limitNum <= 0
+        ) {
+            return {
+                ok: false,
+                error: 'All required event fields must be completed with a valid participant limit.',
+            };
+        }
+
+        let cleanFee = 0;
+        if (isPaidEvent) {
+            const feeNum = Number(registrationFee);
+            if (!Number.isFinite(feeNum) || feeNum <= 0) {
+                return {
+                    ok: false,
+                    error: 'Please enter a registration fee greater than 0.00 for a paid event.',
+                };
+            }
+            cleanFee = Number(feeNum.toFixed(2));
+        }
+
+        if (isPastAcademicTerm(cleanSY, cleanSem)) {
+            return {
+                ok: false,
+                error: `Cannot create an event for ${cleanSem} (${cleanSY}) because that term has already passed.`,
+            };
+        }
+
+        if (modality === 'Campus Facility') {
+            if (!selectedVenueId || !eventDate || !startTime || !endTime) {
+                return {
+                    ok: false,
+                    error: 'Please select a venue, event date, start time, and end time for the campus facility.',
+                };
+            }
+
+            if (eventDate < todayDateStr) {
+                return {
+                    ok: false,
+                    error: 'Campus facility event date cannot be in the past.',
+                };
+            }
+
+            const startMins = parseTimeToMinutes(startTime);
+            const endMins = parseTimeToMinutes(endTime);
+
+            if (startMins === null || endMins === null) {
+                return {
+                    ok: false,
+                    error: 'Please enter valid start and end times.',
+                };
+            }
+
+            if (startMins < MIN_FACILITY_MINUTES || endMins > MAX_FACILITY_MINUTES) {
+                return {
+                    ok: false,
+                    error: 'Campus facility events can only be scheduled between 7:00 AM and 10:00 PM.',
+                };
+            }
+
+            if (endMins <= startMins) {
+                return {
+                    ok: false,
+                    error: 'End time must be later than start time.',
+                };
+            }
+
+            if (selectedVenueCapacity !== null && limitNum > selectedVenueCapacity) {
+                return {
+                    ok: false,
+                    error: `Participant limit (${limitNum}) must be less than or equal to ${selectedVenue.venue_name}'s maximum capacity (${selectedVenueCapacity}).`,
+                };
+            }
+        }
+
+        return {
+            ok: true,
+            cleanSY,
+            cleanSem,
+            cleanTitle,
+            cleanDesc,
+            limitNum,
+            cleanFee,
+        };
+    };
+
+    // Submit Event Request via Worker proxy
     const handleSubmit = async (e) => {
         e.preventDefault();
         if (!profile?.department_id || !profile?.user_id) return;
 
-        const cleanTitle = title.trim();
-        const cleanDesc = description.trim();
-        const limitNum = parseInt(participantLimit, 10);
-
-        if (!cleanTitle || !cleanDesc || !registrationDeadline || Number.isNaN(limitNum) || limitNum <= 0) {
+        const validation = validateForm();
+        if (!validation.ok) {
             setStatusBanner({
                 type: 'error',
-                text: 'Please complete all required event details before submitting.',
+                text: validation.error,
             });
             return;
         }
 
-        if (modality === 'Campus Facility' && selectedVenueId && !eventDate) {
-            setStatusBanner({
-                type: 'error',
-                text: 'Please select an event date for your requested campus facility.',
-            });
-            return;
-        }
+        const { cleanSY, cleanSem, cleanTitle, cleanDesc, limitNum, cleanFee } = validation;
 
         setSubmitting(true);
         setStatusBanner(null);
@@ -136,42 +400,46 @@ export default function CreateEvent() {
                     ? `${cleanDesc}\n\n[Modality: Online]`
                     : `${cleanDesc}\n\n[Modality: Campus Facility]`;
 
-            const { error: insertErr } = await supabase.from('events').insert({
-                event_id: eventIdToSave,
-                title: cleanTitle,
-                description: fullDescription,
-                organizing_department_id: profile.department_id,
-                created_by_officer_id: profile.user_id,
-                audience_scope: audienceScope,
-                max_registration_limit: limitNum,
-                registration_deadline: new Date(registrationDeadline).toISOString(),
-                approval_status: 'Pending',
-                evaluation_unlocked: false,
-            });
-
-            if (insertErr) throw insertErr;
-
-            // If Campus Facility and a venue + date were chosen, create initial facility clearance request
-            if (modality === 'Campus Facility' && selectedVenueId && eventDate) {
-                const { error: clearanceErr } = await supabase
-                    .from('facility_clearances')
-                    .insert({
-                        event_id: eventIdToSave,
+            const facilityRequest =
+                modality === 'Online'
+                    ? {
+                        venue_id: onlineVenue?.venue_id ? Number(onlineVenue.venue_id) : null,
+                        event_date: registrationDeadline.slice(0, 10) || todayDateStr,
+                        start_time: '08:00',
+                        end_time: '17:00',
+                        clearance_status: 'No Approval Required',
+                        remarks: 'Online activity — tracked in schedule; no facility clearance required.',
+                    }
+                    : {
                         venue_id: Number(selectedVenueId),
                         event_date: eventDate,
                         start_time: startTime,
                         end_time: endTime,
-                        clearance_status: 'Pending Queue',
-                    });
+                        clearance_status: 'Draft',
+                    };
 
-                if (clearanceErr) throw clearanceErr;
-            }
-
-            // Record in audit_logs
-            await supabase.from('audit_logs').insert({
-                user_id: profile.user_id,
-                action_performed: `EVENT_REQUEST_SUBMITTED|${eventIdToSave}|${cleanTitle}|${modality}|${schoolYear}|${semester}`,
+            const result = await callProxy('createEventRequest', {
+                event: {
+                    event_id: eventIdToSave,
+                    title: cleanTitle,
+                    description: fullDescription,
+                    school_year: cleanSY,
+                    semester: cleanSem,
+                    organizing_department_id: profile.department_id,
+                    created_by_officer_id: profile.user_id,
+                    audience_scope: audienceScope,
+                    max_registration_limit: limitNum,
+                    is_paid_event: Boolean(isPaidEvent),
+                    registration_fee: isPaidEvent ? cleanFee : 0,
+                    registration_deadline: new Date(registrationDeadline).toISOString(),
+                    approval_status: 'Pending',
+                    evaluation_unlocked: false,
+                },
+                facilityRequest,
+                auditAction: `EVENT_REQUEST_SUBMITTED|${eventIdToSave}|${cleanTitle}|${modality}|${cleanSY}|${cleanSem}`,
             });
+
+            const savedEventId = result?.event_id || eventIdToSave;
 
             // Reset form and advance to next Event ID
             setTitle('');
@@ -180,19 +448,30 @@ export default function CreateEvent() {
             setParticipantLimit('');
             setRegistrationDeadline('');
             setModality('Online');
+            setIsPaidEvent(false);
+            setRegistrationFee('');
             setSelectedVenueId('');
             setEventDate('');
+            setStartTime('08:00');
+            setEndTime('12:00');
 
             await fetchNextEventId();
 
+            const feeSummary = isPaidEvent
+                ? `Paid (₱${cleanFee.toFixed(2)})`
+                : 'Free (₱0.00)';
+
             setStatusBanner({
                 type: 'success',
-                text: `Event request ${eventIdToSave} ("${cleanTitle}") has been submitted to the Admin Office for review.`,
+                text:
+                    modality === 'Campus Facility'
+                        ? `Event request ${savedEventId} ("${cleanTitle}") for ${cleanSem} (${cleanSY}) · ${feeSummary} submitted with a Draft facility request.`
+                        : `Event request ${savedEventId} ("${cleanTitle}") for ${cleanSem} (${cleanSY}) · ${feeSummary} submitted (Facility status: No Approval Required).`,
             });
         } catch (err) {
             setStatusBanner({
                 type: 'error',
-                text: `Could not submit event request: ${err.message}`,
+                text: `Could not submit event request: ${err?.message || 'Unknown error'}`,
             });
         } finally {
             setSubmitting(false);
@@ -206,12 +485,19 @@ export default function CreateEvent() {
                     School Year
                 </p>
                 <select
-                    value={schoolYear}
-                    onChange={(e) => setSchoolYear(e.target.value)}
-                    className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+                    disabled
+                    value={activeSchoolYearOptions[0] || ''}
+                    className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-not-allowed mt-1 pr-2 opacity-90"
                 >
-                    <option value="2026-2027">2026 – 2027</option>
-                    <option value="2025-2026">2025 – 2026</option>
+                    {activeSchoolYearOptions.length === 0 ? (
+                        <option value="">No active SY</option>
+                    ) : (
+                        activeSchoolYearOptions.map((sy) => (
+                            <option key={sy} value={sy}>
+                                {formatDisplaySY(sy)}
+                            </option>
+                        ))
+                    )}
                 </select>
             </div>
 
@@ -222,13 +508,19 @@ export default function CreateEvent() {
                     Semester
                 </p>
                 <select
-                    value={semester}
-                    onChange={(e) => setSemester(e.target.value)}
-                    className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+                    disabled
+                    value={activeSemesterOptions[0] || ''}
+                    className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-not-allowed mt-1 pr-2 opacity-90"
                 >
-                    <option value="1st Semester">1st Semester</option>
-                    <option value="2nd Semester">2nd Semester</option>
-                    <option value="Summer">Summer</option>
+                    {activeSemesterOptions.length === 0 ? (
+                        <option value="">No active semester</option>
+                    ) : (
+                        activeSemesterOptions.map((sem) => (
+                            <option key={sem} value={sem}>
+                                {sem}
+                            </option>
+                        ))
+                    )}
                 </select>
             </div>
 
@@ -254,13 +546,13 @@ export default function CreateEvent() {
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                     <div>
                         <p className="text-[11px] font-bold tracking-wider uppercase text-[#1D4B2C]">
-                            {departmentName}
+                            {departmentName} · {activeSemester} ({formatDisplaySY(activeSchoolYear)})
                         </p>
                         <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900 mt-1">
                             Create Event Request
                         </h1>
                         <p className="text-xs text-gray-500 mt-1">
-                            Plan your activity and send it to the Admin Office for approval.
+                            Plan your activity for the active academic term and send it to the Adviser for approval.
                         </p>
                     </div>
 
@@ -280,8 +572,8 @@ export default function CreateEvent() {
                 {statusBanner && (
                     <div
                         className={`p-3.5 rounded-2xl border text-xs font-medium flex items-center gap-2.5 ${statusBanner.type === 'error'
-                                ? 'bg-red-50 border-red-200 text-red-700'
-                                : 'bg-[#E1EFE6]/80 border-[#C6DFCF] text-[#1D4B2C]'
+                            ? 'bg-red-50 border-red-200 text-red-700'
+                            : 'bg-[#E1EFE6]/80 border-[#C6DFCF] text-[#1D4B2C]'
                             }`}
                     >
                         <CheckCircle2 className="w-4 h-4 shrink-0" />
@@ -351,14 +643,14 @@ export default function CreateEvent() {
                                     type="button"
                                     onClick={() => setAudienceScope('Department-Only')}
                                     className={`flex items-start gap-3 p-4 rounded-xl border text-left transition-all ${audienceScope === 'Department-Only'
-                                            ? 'border-[#1D4B2C] bg-[#F2F7F4]/80 ring-1 ring-[#1D4B2C]/20'
-                                            : 'border-gray-200 bg-white hover:border-gray-300'
+                                        ? 'border-[#1D4B2C] bg-[#F2F7F4]/80 ring-1 ring-[#1D4B2C]/20'
+                                        : 'border-gray-200 bg-white hover:border-gray-300'
                                         }`}
                                 >
                                     <span
                                         className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${audienceScope === 'Department-Only'
-                                                ? 'border-[#1D4B2C]'
-                                                : 'border-gray-300'
+                                            ? 'border-[#1D4B2C]'
+                                            : 'border-gray-300'
                                             }`}
                                     >
                                         {audienceScope === 'Department-Only' && (
@@ -380,14 +672,14 @@ export default function CreateEvent() {
                                     type="button"
                                     onClick={() => setAudienceScope('Campus-Wide')}
                                     className={`flex items-start gap-3 p-4 rounded-xl border text-left transition-all ${audienceScope === 'Campus-Wide'
-                                            ? 'border-[#1D4B2C] bg-[#F2F7F4]/80 ring-1 ring-[#1D4B2C]/20'
-                                            : 'border-gray-200 bg-white hover:border-gray-300'
+                                        ? 'border-[#1D4B2C] bg-[#F2F7F4]/80 ring-1 ring-[#1D4B2C]/20'
+                                        : 'border-gray-200 bg-white hover:border-gray-300'
                                         }`}
                                 >
                                     <span
                                         className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${audienceScope === 'Campus-Wide'
-                                                ? 'border-[#1D4B2C]'
-                                                : 'border-gray-300'
+                                            ? 'border-[#1D4B2C]'
+                                            : 'border-gray-300'
                                             }`}
                                     >
                                         {audienceScope === 'Campus-Wide' && (
@@ -415,12 +707,25 @@ export default function CreateEvent() {
                                 <input
                                     type="number"
                                     min="1"
+                                    max={selectedVenueCapacity || undefined}
                                     required
-                                    placeholder="Enter maximum participants"
+                                    placeholder={
+                                        selectedVenueCapacity
+                                            ? `Up to ${selectedVenueCapacity}`
+                                            : 'Enter maximum participants'
+                                    }
                                     value={participantLimit}
                                     onChange={(e) => setParticipantLimit(e.target.value)}
                                     className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 text-xs text-gray-900 placeholder:text-gray-400 focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
                                 />
+                                {selectedVenueCapacity !== null && (
+                                    <p className="text-[11px] text-gray-500 mt-1">
+                                        Max capacity for {selectedVenue.venue_name}:{' '}
+                                        <span className="font-semibold text-gray-700">
+                                            {selectedVenueCapacity}
+                                        </span>
+                                    </p>
+                                )}
                             </div>
 
                             <div className="sm:col-span-7">
@@ -429,14 +734,117 @@ export default function CreateEvent() {
                                 </label>
                                 <div className="relative">
                                     <input
-                                        type="datetime-local"
+                                        type="date"
                                         required
+                                        min={todayDateStr}
                                         value={registrationDeadline}
                                         onChange={(e) => setRegistrationDeadline(e.target.value)}
                                         className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
                                     />
                                 </div>
                             </div>
+                        </div>
+
+                        {/* Free vs. Paid Event & Registration Fee */}
+                        <div className="space-y-3">
+                            <div className="flex items-center justify-between gap-2">
+                                <label className="block text-xs font-semibold text-gray-800">
+                                    Registration Fee
+                                </label>
+                                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-gray-500">
+                                    <Ticket className="w-3.5 h-3.5 text-[#1D4B2C]" />
+                                    <span>{isPaidEvent ? 'Paid Event' : 'Free Event'}</span>
+                                </span>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                                {/* Free Event */}
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setIsPaidEvent(false);
+                                        setRegistrationFee('');
+                                    }}
+                                    className={`flex items-start gap-3 p-4 rounded-xl border text-left transition-all ${!isPaidEvent
+                                        ? 'border-[#1D4B2C] bg-[#F2F7F4]/80 ring-1 ring-[#1D4B2C]/20'
+                                        : 'border-gray-200 bg-white hover:border-gray-300'
+                                        }`}
+                                >
+                                    <span
+                                        className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${!isPaidEvent
+                                            ? 'border-[#1D4B2C]'
+                                            : 'border-gray-300'
+                                            }`}
+                                    >
+                                        {!isPaidEvent && (
+                                            <span className="w-2 h-2 rounded-full bg-[#1D4B2C]" />
+                                        )}
+                                    </span>
+                                    <div>
+                                        <p className="text-xs font-bold text-gray-900">
+                                            Free Event
+                                        </p>
+                                        <p className="text-[11px] text-gray-500 mt-0.5">
+                                            No registration fee (₱0.00)
+                                        </p>
+                                    </div>
+                                </button>
+
+                                {/* Paid Event */}
+                                <button
+                                    type="button"
+                                    onClick={() => setIsPaidEvent(true)}
+                                    className={`flex items-start gap-3 p-4 rounded-xl border text-left transition-all ${isPaidEvent
+                                        ? 'border-[#1D4B2C] bg-[#F2F7F4]/80 ring-1 ring-[#1D4B2C]/20'
+                                        : 'border-gray-200 bg-white hover:border-gray-300'
+                                        }`}
+                                >
+                                    <span
+                                        className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${isPaidEvent
+                                            ? 'border-[#1D4B2C]'
+                                            : 'border-gray-300'
+                                            }`}
+                                    >
+                                        {isPaidEvent && (
+                                            <span className="w-2 h-2 rounded-full bg-[#1D4B2C]" />
+                                        )}
+                                    </span>
+                                    <div>
+                                        <p className="text-xs font-bold text-gray-900">
+                                            Paid Event
+                                        </p>
+                                        <p className="text-[11px] text-gray-500 mt-0.5">
+                                            Set a registration fee amount
+                                        </p>
+                                    </div>
+                                </button>
+                            </div>
+
+                            {isPaidEvent && (
+                                <div className="p-4 rounded-xl bg-[#F7FAF8] border border-gray-200/80 space-y-2">
+                                    <label className="block text-[11px] font-semibold text-gray-700">
+                                        Registration Fee Amount (PHP) <span className="text-red-500">*</span>
+                                    </label>
+                                    <div className="relative max-w-xs">
+                                        <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-xs font-bold text-gray-500">
+                                            ₱
+                                        </span>
+                                        <input
+                                            type="number"
+                                            step="0.01"
+                                            min="0.01"
+                                            required
+                                            placeholder="0.00"
+                                            value={registrationFee}
+                                            onChange={(e) => setRegistrationFee(e.target.value)}
+                                            className="w-full pl-8 pr-3.5 py-2 rounded-xl border border-gray-200 bg-white text-xs text-gray-900 placeholder:text-gray-400 focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
+                                        />
+                                    </div>
+                                    <p className="text-[11px] text-gray-500">
+                                        Enter an amount greater than ₱0.00.
+                                    </p>
+                                </div>
+                            )}
                         </div>
 
                         {/* Modality */}
@@ -449,16 +857,20 @@ export default function CreateEvent() {
                                 {/* Online */}
                                 <button
                                     type="button"
-                                    onClick={() => setModality('Online')}
+                                    onClick={() => {
+                                        setModality('Online');
+                                        setSelectedVenueId('');
+                                        setEventDate('');
+                                    }}
                                     className={`flex items-start gap-3 p-4 rounded-xl border text-left transition-all ${modality === 'Online'
-                                            ? 'border-[#1D4B2C] bg-[#F2F7F4]/80 ring-1 ring-[#1D4B2C]/20'
-                                            : 'border-gray-200 bg-white hover:border-gray-300'
+                                        ? 'border-[#1D4B2C] bg-[#F2F7F4]/80 ring-1 ring-[#1D4B2C]/20'
+                                        : 'border-gray-200 bg-white hover:border-gray-300'
                                         }`}
                                 >
                                     <span
                                         className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${modality === 'Online'
-                                                ? 'border-[#1D4B2C]'
-                                                : 'border-gray-300'
+                                            ? 'border-[#1D4B2C]'
+                                            : 'border-gray-300'
                                             }`}
                                     >
                                         {modality === 'Online' && (
@@ -471,7 +883,7 @@ export default function CreateEvent() {
                                             <p className="text-xs font-bold text-gray-900">Online</p>
                                         </div>
                                         <p className="text-[11px] text-gray-500 mt-0.5">
-                                            Host your event virtually
+                                            Logged as No Approval Required
                                         </p>
                                     </div>
                                 </button>
@@ -481,14 +893,14 @@ export default function CreateEvent() {
                                     type="button"
                                     onClick={() => setModality('Campus Facility')}
                                     className={`flex items-start gap-3 p-4 rounded-xl border text-left transition-all ${modality === 'Campus Facility'
-                                            ? 'border-[#1D4B2C] bg-[#F2F7F4]/80 ring-1 ring-[#1D4B2C]/20'
-                                            : 'border-gray-200 bg-white hover:border-gray-300'
+                                        ? 'border-[#1D4B2C] bg-[#F2F7F4]/80 ring-1 ring-[#1D4B2C]/20'
+                                        : 'border-gray-200 bg-white hover:border-gray-300'
                                         }`}
                                 >
                                     <span
                                         className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${modality === 'Campus Facility'
-                                                ? 'border-[#1D4B2C]'
-                                                : 'border-gray-300'
+                                            ? 'border-[#1D4B2C]'
+                                            : 'border-gray-300'
                                             }`}
                                     >
                                         {modality === 'Campus Facility' && (
@@ -503,49 +915,54 @@ export default function CreateEvent() {
                                             </p>
                                         </div>
                                         <p className="text-[11px] text-gray-500 mt-0.5">
-                                            Hold your event on campus
+                                            Saved as Draft until proposal approval
                                         </p>
                                     </div>
                                 </button>
                             </div>
 
-                            <p className="text-[11px] text-gray-400">
-                                Choose how participants will attend your event.
-                            </p>
-
-                            {/* Conditional Venue & Schedule Selector when Campus Facility is chosen */}
+                            {/* Required Venue & Schedule Selector when Campus Facility is chosen */}
                             {modality === 'Campus Facility' && (
                                 <div className="mt-3 p-4 rounded-xl bg-[#F7FAF8] border border-gray-200/80 space-y-3">
                                     <div className="flex items-center gap-2 text-xs font-bold text-[#1D4B2C]">
                                         <Calendar className="w-3.5 h-3.5" />
-                                        <span>Campus Facility & Schedule Request (Optional now, or set in Facility Requests)</span>
+                                        <span>
+                                            Campus Facility Draft Request (7:00 AM – 10:00 PM; sent after proposal approval)
+                                        </span>
                                     </div>
 
                                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                         <div>
                                             <label className="block text-[11px] font-semibold text-gray-700 mb-1">
-                                                Preferred Venue
+                                                Campus Venue <span className="text-red-500">*</span>
                                             </label>
                                             <select
+                                                required
                                                 value={selectedVenueId}
                                                 onChange={(e) => setSelectedVenueId(e.target.value)}
                                                 className="w-full px-3 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 bg-white focus:outline-none focus:border-[#1D4B2C]"
                                             >
-                                                <option value="">Select venue later...</option>
-                                                {venues.map((v) => (
-                                                    <option key={v.venue_id} value={v.venue_id}>
-                                                        {v.venue_name} (Cap: {v.max_capacity})
-                                                    </option>
-                                                ))}
+                                                <option value="">Select a venue...</option>
+                                                {physicalVenues.map((v) => {
+                                                    const cap = getVenueMaxCapacity(v);
+                                                    return (
+                                                        <option key={v.venue_id} value={v.venue_id}>
+                                                            {v.venue_name}
+                                                            {cap !== null ? ` (Max: ${cap})` : ''}
+                                                        </option>
+                                                    );
+                                                })}
                                             </select>
                                         </div>
 
                                         <div>
                                             <label className="block text-[11px] font-semibold text-gray-700 mb-1">
-                                                Event Date
+                                                Event Date <span className="text-red-500">*</span>
                                             </label>
                                             <input
                                                 type="date"
+                                                required
+                                                min={todayDateStr}
                                                 value={eventDate}
                                                 onChange={(e) => setEventDate(e.target.value)}
                                                 className="w-full px-3 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 bg-white focus:outline-none focus:border-[#1D4B2C]"
@@ -554,10 +971,13 @@ export default function CreateEvent() {
 
                                         <div>
                                             <label className="block text-[11px] font-semibold text-gray-700 mb-1">
-                                                Start Time
+                                                Start Time <span className="text-red-500">*</span>
                                             </label>
                                             <input
                                                 type="time"
+                                                required
+                                                min="07:00"
+                                                max="22:00"
                                                 value={startTime}
                                                 onChange={(e) => setStartTime(e.target.value)}
                                                 className="w-full px-3 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 bg-white focus:outline-none focus:border-[#1D4B2C]"
@@ -566,10 +986,13 @@ export default function CreateEvent() {
 
                                         <div>
                                             <label className="block text-[11px] font-semibold text-gray-700 mb-1">
-                                                End Time
+                                                End Time <span className="text-red-500">*</span>
                                             </label>
                                             <input
                                                 type="time"
+                                                required
+                                                min="07:00"
+                                                max="22:00"
                                                 value={endTime}
                                                 onChange={(e) => setEndTime(e.target.value)}
                                                 className="w-full px-3 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 bg-white focus:outline-none focus:border-[#1D4B2C]"
@@ -584,7 +1007,7 @@ export default function CreateEvent() {
                         <div className="pt-4 border-t border-gray-100 space-y-3">
                             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                                 <p className="text-xs text-gray-500">
-                                    Your request will be reviewed by the Admin Office.
+                                    Your request will be reviewed by the Adviser.
                                 </p>
 
                                 <button
@@ -629,14 +1052,13 @@ export default function CreateEvent() {
                                     Include this ID in your project proposal.
                                 </p>
                                 <p className="text-[11px] text-gray-400 leading-relaxed">
-                                    Reserved for this request. Keep it for tracking and correspondence with the Admin Office.
+                                    Reserved for this request. Keep it for tracking and correspondence with the Adviser.
                                 </p>
                             </div>
                         </div>
 
                         {/* Card 2: Locked Until Approval */}
                         <div className="rounded-2xl border border-gray-200/90 bg-white overflow-hidden shadow-2xs">
-                            {/* Warm Amber Banner */}
                             <div className="px-5 py-3.5 bg-[#FBF4E4] border-b border-[#F1E1BE] flex items-center gap-3">
                                 <div className="w-7 h-7 rounded-lg bg-[#F5E6C4] text-[#9A6B16] flex items-center justify-center shrink-0">
                                     <Lock className="w-3.5 h-3.5" />
@@ -646,7 +1068,7 @@ export default function CreateEvent() {
                                         Locked until approval
                                     </p>
                                     <p className="text-[11px] text-[#A37424]">
-                                        Admin Office review required
+                                        Adviser review required
                                     </p>
                                 </div>
                             </div>
@@ -657,7 +1079,7 @@ export default function CreateEvent() {
                                         Approval comes first
                                     </h3>
                                     <p className="text-[11px] text-gray-500 mt-0.5">
-                                        These features remain locked until the Admin Office approves your event request.
+                                        These features remain locked until the Adviser approves your event request.
                                     </p>
                                 </div>
 
@@ -712,7 +1134,7 @@ export default function CreateEvent() {
                                 <span>Before you submit</span>
                             </div>
                             <p className="text-[11px] text-gray-600 leading-relaxed pl-6">
-                                Review your details and use the Event ID in your project proposal. Submission sends your request to the Admin Office; it does not publish the event.
+                                Review your details and use the Event ID in your project proposal. Submission sends your request to the Adviser; it does not publish the event.
                             </p>
                         </div>
                     </div>

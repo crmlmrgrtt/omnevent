@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
   CheckCircle2,
@@ -6,12 +6,84 @@ import {
   ChevronLeft,
   ChevronRight,
   Calendar,
-  X,
 } from 'lucide-react';
-import { supabase } from '../../lib/supabaseClient';
+import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 import { OFFICER_NAV_ITEMS } from './Overview';
+
+const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
+const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
+const DEFAULT_SEMESTERS = ['1st Semester', '2nd Semester', 'Summer'];
+
+const normalizeSchoolYear = (sy) =>
+  String(sy || '').replace(/\s*[–—-]\s*/g, '-').trim();
+
+const formatDisplaySY = (sy = '') => {
+  const clean = normalizeSchoolYear(sy);
+  return clean.includes('-') ? clean.replace('-', ' – ') : clean;
+};
+
+function readSharedSchoolYears() {
+  try {
+    const years = new Set();
+    const rawList = localStorage.getItem(SHARED_SY_STORAGE_KEY);
+    if (rawList) {
+      const parsed = JSON.parse(rawList);
+      if (Array.isArray(parsed)) {
+        parsed.forEach((y) => {
+          const norm = normalizeSchoolYear(y);
+          if (norm) years.add(norm);
+        });
+      }
+    }
+    const activeSY = normalizeSchoolYear(
+      localStorage.getItem(SHARED_ACTIVE_SY_KEY) || ''
+    );
+    if (activeSY) years.add(activeSY);
+
+    return Array.from(years).sort((a, b) =>
+      b.localeCompare(a, undefined, { numeric: true })
+    );
+  } catch {
+    return [];
+  }
+}
+
+function getSchoolYearFromDate(dateStr) {
+  if (!dateStr) return '';
+  const match = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (match) {
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    return month >= 8 ? `${year}-${year + 1}` : `${year - 1}-${year}`;
+  }
+  const dt = new Date(dateStr);
+  if (Number.isNaN(dt.getTime())) return '';
+  const year = dt.getFullYear();
+  const month = dt.getMonth() + 1;
+  return month >= 8 ? `${year}-${year + 1}` : `${year - 1}-${year}`;
+}
+
+function resolveSemesterFromRecord(rowSem, dateStr) {
+  const explicit = String(rowSem || '').trim();
+  if (explicit) return explicit;
+
+  if (!dateStr) return '';
+  const match = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (match) {
+    const month = Number(match[2]);
+    if (month >= 8 && month <= 12) return '1st Semester';
+    if (month >= 1 && month <= 5) return '2nd Semester';
+    return 'Summer';
+  }
+  const dt = new Date(dateStr);
+  if (Number.isNaN(dt.getTime())) return '';
+  const month = dt.getMonth() + 1;
+  if (month >= 8 && month <= 12) return '1st Semester';
+  if (month >= 1 && month <= 5) return '2nd Semester';
+  return 'Summer';
+}
 
 // Format "14:00:00" or "14:00" -> "2:00 PM"
 function formatTime12h(timeStr) {
@@ -25,22 +97,15 @@ function formatTime12h(timeStr) {
   return `${hour12}:${m} ${suffix}`;
 }
 
-// Format "2026-11-26" -> "Nov 26, 2026"
-function formatDateShort(dateStr) {
-  if (!dateStr) return '';
-  const [y, m, d] = String(dateStr).split('-').map(Number);
-  if (!y || !m || !d) return dateStr;
-  const dt = new Date(y, m - 1, d);
-  return dt.toLocaleDateString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  });
-}
-
-// Get Monday of the week for a given Date object
+// Get Monday of the week for a given Date object or ISO date string
 function getMondayOfWeek(baseDate) {
-  const d = new Date(baseDate);
+  let d;
+  if (typeof baseDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(baseDate.slice(0, 10))) {
+    const [y, m, dayNum] = baseDate.slice(0, 10).split('-').map(Number);
+    d = new Date(y, m - 1, dayNum);
+  } else {
+    d = new Date(baseDate);
+  }
   d.setHours(0, 0, 0, 0);
   const day = d.getDay(); // 0 = Sun, 1 = Mon, ...
   const diff = day === 0 ? -6 : 1 - day;
@@ -56,49 +121,243 @@ function toIsoDateLocal(dateObj) {
   return `${y}-${m}-${d}`;
 }
 
-const ALLOWED_FACILITY_EVENT_STATUSES = new Set([
-  'Approved',
-  'Project Proposal Approved',
-]);
+function normalizeClearanceStatus(status) {
+  return String(status || '').trim().toLowerCase();
+}
+
+function matchesAcademicTerm(
+  { schoolYear: rowSY, semester: rowSem, dateStr },
+  selectedSY,
+  selectedSem
+) {
+  const targetSY = normalizeSchoolYear(selectedSY);
+  const targetSem = String(selectedSem || '').trim();
+
+  if (!targetSY && !targetSem) return true;
+
+  const cleanRowSY =
+    normalizeSchoolYear(rowSY) || getSchoolYearFromDate(dateStr);
+  const cleanRowSem = resolveSemesterFromRecord(rowSem, dateStr);
+
+  if (targetSY && cleanRowSY && cleanRowSY !== targetSY) {
+    return false;
+  }
+
+  if (
+    targetSem &&
+    cleanRowSem &&
+    cleanRowSem.toLowerCase() !== targetSem.toLowerCase()
+  ) {
+    return false;
+  }
+
+  return true;
+}
 
 export default function Facilities() {
   const { profile } = useAuth();
+  const userSelectedSYRef = useRef(false);
+  const userSelectedSemRef = useRef(false);
+  const userNavigatedWeekRef = useRef(false);
 
-  // Header Academic Term State
-  const [schoolYear, setSchoolYear] = useState('2026-2027');
-  const [semester, setSemester] = useState('1st Semester');
+  // Academic term options and active top selection
+  const [schoolYear, setSchoolYear] = useState('');
+  const [semester, setSemester] = useState('');
+  const [schoolYearOptions, setSchoolYearOptions] = useState(() =>
+    readSharedSchoolYears()
+  );
+  const [semesterOptions, setSemesterOptions] = useState(DEFAULT_SEMESTERS);
+  const [termsLoaded, setTermsLoaded] = useState(false);
 
-  // Live Supabase Data States
+  // Schedule Data States via Worker Proxy
   const [venues, setVenues] = useState([]);
-  const [deptEvents, setDeptEvents] = useState([]);
-  const [deptRequests, setDeptRequests] = useState([]);
   const [campusClearances, setCampusClearances] = useState([]);
   const [loadingData, setLoadingData] = useState(true);
-
-  // New Facility Request Form State
-  const [selectedVenueId, setSelectedVenueId] = useState('');
-  const [selectedEventId, setSelectedEventId] = useState('');
-  const [eventDate, setEventDate] = useState('');
-  const [startTime, setStartTime] = useState('');
-  const [endTime, setEndTime] = useState('');
-  const [submitting, setSubmitting] = useState(false);
   const [banner, setBanner] = useState(null);
 
   // Schedule Grid Filter & Week Navigation State
   const [scheduleVenueFilter, setScheduleVenueFilter] = useState('all');
   const [weekStart, setWeekStart] = useState(() => getMondayOfWeek(new Date()));
 
-  // Reschedule Modal State
-  const [rescheduleTarget, setRescheduleTarget] = useState(null);
-  const [reschedVenueId, setReschedVenueId] = useState('');
-  const [reschedDate, setReschedDate] = useState('');
-  const [reschedStart, setReschedStart] = useState('');
-  const [reschedEnd, setReschedEnd] = useState('');
-  const [reschedReason, setReschedReason] = useState('');
-  const [submittingResched, setSubmittingResched] = useState(false);
-
   const departmentName =
     profile?.departments?.department_name || 'Department Workspace';
+
+  const handleSchoolYearChange = useCallback((val) => {
+    userSelectedSYRef.current = true;
+    userNavigatedWeekRef.current = false;
+    setSchoolYear(normalizeSchoolYear(val));
+    setBanner(null);
+  }, []);
+
+  const handleSemesterChange = useCallback((val) => {
+    userSelectedSemRef.current = true;
+    userNavigatedWeekRef.current = false;
+    setSemester(String(val || '').trim());
+    setBanner(null);
+  }, []);
+
+  const activeTermLabel = useMemo(() => {
+    const syLabel = schoolYear ? formatDisplaySY(schoolYear) : 'All School Years';
+    const semLabel = semester || 'All Semesters';
+    return `${semLabel} (${syLabel})`;
+  }, [schoolYear, semester]);
+
+  useEffect(() => {
+    let active = true;
+
+    async function loadAcademicTerms() {
+      try {
+        const res = await callProxy('getAcademicTerms', {
+          departmentId: profile?.department_id ?? 0,
+        });
+        const termData = res?.data || res || {};
+        const years = Array.isArray(termData.schoolYears)
+          ? termData.schoolYears.map(normalizeSchoolYear).filter(Boolean)
+          : [];
+        const sems = Array.isArray(termData.semesters)
+          ? termData.semesters.map((s) => String(s || '').trim()).filter(Boolean)
+          : [];
+
+        if (!active) return;
+        setSchoolYearOptions((prev) =>
+          Array.from(
+            new Set([...years, ...prev, ...readSharedSchoolYears()])
+          ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+        );
+        setSemesterOptions(
+          Array.from(new Set([...DEFAULT_SEMESTERS, ...sems]))
+        );
+
+        if (!userSelectedSYRef.current) {
+          const nextSY = normalizeSchoolYear(
+            termData.activeSchoolYear || years[0] || ''
+          );
+          if (nextSY) {
+            setSchoolYear((prev) => prev || nextSY);
+          }
+        }
+
+        if (!userSelectedSemRef.current) {
+          const nextSem = String(termData.activeSemester || '').trim();
+          if (nextSem) {
+            setSemester((prev) => prev || nextSem);
+          }
+        }
+      } catch {
+        if (!active) return;
+        setSchoolYearOptions((prev) =>
+          Array.from(
+            new Set([...prev, ...readSharedSchoolYears()])
+          ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+        );
+      } finally {
+        if (active) setTermsLoaded(true);
+      }
+    }
+
+    loadAcademicTerms();
+    return () => {
+      active = false;
+    };
+  }, [profile?.department_id]);
+
+  const filteredCampusClearances = useMemo(
+    () =>
+      campusClearances.filter((row) => {
+        const evt = Array.isArray(row.events) ? row.events[0] : row.events;
+        return matchesAcademicTerm(
+          {
+            schoolYear: evt?.school_year ?? row.school_year,
+            semester: evt?.semester ?? row.semester,
+            dateStr: row.event_date || row.created_at,
+          },
+          schoolYear,
+          semester
+        );
+      }),
+    [campusClearances, schoolYear, semester]
+  );
+
+  // Only facilities/clearances with an Approved clearance status are plotted
+  const approvedClearances = useMemo(
+    () =>
+      filteredCampusClearances.filter(
+        (c) => normalizeClearanceStatus(c.clearance_status) === 'approved'
+      ),
+    [filteredCampusClearances]
+  );
+
+  // Combine active venues with any facility referenced on an approved clearance row
+  const scheduleVenues = useMemo(() => {
+    const byId = new Map();
+
+    venues.forEach((v) => {
+      const key = String(v.venue_id ?? v.venue_name);
+      byId.set(key, {
+        ...v,
+        is_active: v.is_active !== false,
+      });
+    });
+
+    approvedClearances.forEach((c) => {
+      const venueObj = Array.isArray(c.venues) ? c.venues[0] : c.venues;
+      const venueId = c.venue_id ?? venueObj?.venue_id ?? venueObj?.venue_name;
+      if (!venueId) return;
+
+      const key = String(venueId);
+      if (!byId.has(key)) {
+        byId.set(key, {
+          venue_id: venueId,
+          venue_name: venueObj?.venue_name || `Venue #${venueId}`,
+          max_capacity: venueObj?.max_capacity ?? venueObj?.capacity ?? '—',
+          is_active: true,
+        });
+      }
+    });
+
+    return Array.from(byId.values());
+  }, [venues, approvedClearances]);
+
+  const combinedSchoolYearOptions = useMemo(() => {
+    const derivedFromClearances = campusClearances
+      .map((row) => {
+        const evt = Array.isArray(row.events) ? row.events[0] : row.events;
+        return normalizeSchoolYear(
+          evt?.school_year ??
+            row.school_year ??
+            getSchoolYearFromDate(row.event_date || row.created_at)
+        );
+      })
+      .filter(Boolean);
+
+    return Array.from(
+      new Set([
+        ...schoolYearOptions.map(normalizeSchoolYear).filter(Boolean),
+        ...derivedFromClearances,
+        ...readSharedSchoolYears(),
+      ])
+    ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+  }, [schoolYearOptions, campusClearances]);
+
+  const combinedSemesterOptions = useMemo(() => {
+    const derivedFromClearances = campusClearances
+      .map((row) => {
+        const evt = Array.isArray(row.events) ? row.events[0] : row.events;
+        return resolveSemesterFromRecord(
+          evt?.semester ?? row.semester,
+          row.event_date || row.created_at
+        );
+      })
+      .filter(Boolean);
+
+    return Array.from(
+      new Set([
+        ...DEFAULT_SEMESTERS,
+        ...semesterOptions,
+        ...derivedFromClearances,
+      ])
+    );
+  }, [semesterOptions, campusClearances]);
 
   // Build Monday–Sunday columns for the active week
   const weekDays = useMemo(() => {
@@ -114,6 +373,32 @@ export default function Facilities() {
     });
   }, [weekStart]);
 
+  // Automatically focus the week containing approved clearances when the current week has none
+  useEffect(() => {
+    if (userNavigatedWeekRef.current || approvedClearances.length === 0) return;
+
+    const weekSet = new Set(weekDays.map((d) => d.iso));
+    const hasBookingInCurrentWeek = approvedClearances.some((c) => {
+      const dateStr = String(c.event_date || '').slice(0, 10);
+      if (!weekSet.has(dateStr)) return false;
+      if (scheduleVenueFilter === 'all') return true;
+      return String(c.venue_id) === String(scheduleVenueFilter);
+    });
+
+    if (!hasBookingInCurrentWeek) {
+      const firstMatch = approvedClearances.find((c) => {
+        const hasDate = /^\d{4}-\d{2}-\d{2}/.test(String(c.event_date || ''));
+        if (!hasDate) return false;
+        if (scheduleVenueFilter === 'all') return true;
+        return String(c.venue_id) === String(scheduleVenueFilter);
+      });
+
+      if (firstMatch?.event_date) {
+        setWeekStart(getMondayOfWeek(firstMatch.event_date));
+      }
+    }
+  }, [approvedClearances, weekDays, scheduleVenueFilter]);
+
   const dateRangeLabel = useMemo(() => {
     const mon = weekDays[0]?.dateObj;
     const sun = weekDays[6]?.dateObj;
@@ -126,311 +411,52 @@ export default function Facilities() {
     return `${monMonth} ${mon.getDate()} – ${sunMonth} ${sun.getDate()}, ${sun.getFullYear()}`;
   }, [weekDays]);
 
-  // Find the currently selected event in the dropdown/form
-  const selectedEvent = useMemo(
-    () =>
-      deptEvents.find((ev) => String(ev.event_id) === String(selectedEventId)) ||
-      null,
-    [deptEvents, selectedEventId]
-  );
-
-  // Disable submit facility request button if the event is not yet approved
-  const isEventEligibleForFacility = Boolean(
-    selectedEvent &&
-      ALLOWED_FACILITY_EVENT_STATUSES.has(
-        String(selectedEvent.approval_status || '').trim()
-      )
-  );
-
-  // 1. Fetch Venues, Department Events, Department Clearances & Campus-Wide Schedule
-  const fetchFacilityData = useCallback(async () => {
+  // Fetch Venues & Campus-Wide Schedule via Worker Proxy
+  const fetchFacilitySchedule = useCallback(async () => {
     if (!profile?.department_id) return;
     setLoadingData(true);
 
-    const [
-      { data: venuesData },
-      { data: eventsData },
-      { data: allClearancesData },
-    ] = await Promise.all([
-      supabase
-        .from('venues')
-        .select('*')
-        .order('venue_name', { ascending: true }),
-      supabase
-        .from('events')
-        .select('event_id, title, approval_status, created_at')
-        .eq('organizing_department_id', profile.department_id)
-        .not('approval_status', 'in', '("Cancelled","Declined")')
-        .order('created_at', { ascending: false }),
-      supabase
-        .from('facility_clearances')
-        .select(`
-          clearance_id,
-          event_id,
-          venue_id,
-          event_date,
-          start_time,
-          end_time,
-          clearance_status,
-          remarks,
-          created_at,
-          venues ( venue_id, venue_name, max_capacity ),
-          events!inner (
-            event_id,
-            title,
-            organizing_department_id,
-            departments ( department_code )
-          )
-        `)
-        .order('event_date', { ascending: true }),
-    ]);
+    try {
+      const targetSY = normalizeSchoolYear(schoolYear);
+      const targetSem = String(semester || '').trim();
 
-    const activeVenues = venuesData || [];
-    setVenues(activeVenues);
+      const response = await callProxy('getFacilityScheduleAndRequests', {
+        departmentId: profile.department_id,
+        department_id: profile.department_id,
+        schoolYear: targetSY || undefined,
+        school_year: targetSY || undefined,
+        semester: targetSem || undefined,
+      });
+      const payload = response?.data ?? response ?? {};
 
-    const eligibleEvents = eventsData || [];
-    setDeptEvents(eligibleEvents);
-    if (eligibleEvents.length > 0) {
-      setSelectedEventId((prev) => prev || eligibleEvents[0].event_id);
+      const activeVenues = Array.isArray(payload?.venues) ? payload.venues : [];
+      setVenues(activeVenues);
+
+      const allRows = Array.isArray(payload?.clearances)
+        ? payload.clearances
+        : [];
+      setCampusClearances(allRows);
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: `Failed to load facility schedule: ${err?.message || 'Unknown error'}`,
+      });
+    } finally {
+      setLoadingData(false);
     }
-
-    const allRows = allClearancesData || [];
-    setCampusClearances(allRows);
-
-    // Filter department-specific requests
-    const myDeptRows = allRows
-      .filter((row) => {
-        const evt = Array.isArray(row.events) ? row.events[0] : row.events;
-        return evt?.organizing_department_id === profile.department_id;
-      })
-      .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
-
-    setDeptRequests(myDeptRows);
-    setLoadingData(false);
-  }, [profile?.department_id]);
+  }, [profile?.department_id, schoolYear, semester]);
 
   useEffect(() => {
-    fetchFacilityData();
-  }, [fetchFacilityData]);
-
-  // Submit New Facility Request
-  const handleSubmitFacilityRequest = async (e) => {
-    e.preventDefault();
-    if (!profile?.department_id || !profile?.user_id) return;
-
-    if (!selectedEventId || !selectedEvent) {
-      setBanner({
-        type: 'error',
-        text: 'Please select an event first before requesting a campus venue.',
-      });
-      return;
-    }
-
-    if (!isEventEligibleForFacility) {
-      setBanner({
-        type: 'error',
-        text: `Facility requests can only be submitted once the event status is "Project Proposal Approved" or "Approved" (current status: ${selectedEvent.approval_status}).`,
-      });
-      return;
-    }
-
-    if (!selectedVenueId || !eventDate || !startTime || !endTime) {
-      setBanner({
-        type: 'error',
-        text: 'Please select a venue, date, start time, and end time.',
-      });
-      return;
-    }
-
-    if (endTime <= startTime) {
-      setBanner({
-        type: 'error',
-        text: 'End time must be later than start time.',
-      });
-      return;
-    }
-
-    const chosenVenue = venues.find(
-      (v) => String(v.venue_id) === String(selectedVenueId)
-    );
-    if (chosenVenue && !chosenVenue.is_active) {
-      setBanner({
-        type: 'error',
-        text: `${chosenVenue.venue_name} is currently unavailable / under maintenance.`,
-      });
-      return;
-    }
-
-    // Check against approved bookings for conflict warning
-    const conflict = campusClearances.find(
-      (c) =>
-        String(c.venue_id) === String(selectedVenueId) &&
-        c.event_date === eventDate &&
-        c.clearance_status === 'Approved' &&
-        startTime < String(c.end_time).slice(0, 5) &&
-        endTime > String(c.start_time).slice(0, 5)
-    );
-
-    if (conflict) {
-      setBanner({
-        type: 'error',
-        text: `Time conflict: ${chosenVenue?.venue_name || 'This venue'} already has an approved booking on ${formatDateShort(eventDate)} during that slot.`,
-      });
-      return;
-    }
-
-    setSubmitting(true);
-    setBanner(null);
-
-    try {
-      const { error: insertErr } = await supabase
-        .from('facility_clearances')
-        .insert({
-          event_id: selectedEventId,
-          venue_id: Number(selectedVenueId),
-          event_date: eventDate,
-          start_time: startTime,
-          end_time: endTime,
-          clearance_status: 'Pending Queue',
-        });
-
-      if (insertErr) throw insertErr;
-
-      await supabase.from('audit_logs').insert({
-        user_id: profile.user_id,
-        action_performed: `FACILITY_REQUEST_SUBMITTED|${selectedEventId}|${chosenVenue?.venue_name || selectedVenueId}|${eventDate}|${startTime}-${endTime}`,
-      });
-
-      setSelectedVenueId('');
-      setEventDate('');
-      setStartTime('');
-      setEndTime('');
-
-      setBanner({
-        type: 'success',
-        text: 'Facility request submitted and queued for Admin Office clearance.',
-      });
-
-      await fetchFacilityData();
-    } catch (err) {
-      setBanner({
-        type: 'error',
-        text: `Failed to submit facility request: ${err.message}`,
-      });
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  // Open Reschedule Modal
-  const openRescheduleModal = (reqRow) => {
-    setRescheduleTarget(reqRow);
-    setReschedVenueId(String(reqRow.venue_id));
-    setReschedDate(reqRow.event_date || '');
-    setReschedStart(String(reqRow.start_time || '').slice(0, 5));
-    setReschedEnd(String(reqRow.end_time || '').slice(0, 5));
-    setReschedReason('');
-  };
-
-  // Submit Reschedule Request (inserts new facility_clearance + reschedule row)
-  const handleConfirmReschedule = async (e) => {
-    e.preventDefault();
-    if (!rescheduleTarget || !profile?.user_id) return;
-
-    if (
-      !reschedVenueId ||
-      !reschedDate ||
-      !reschedStart ||
-      !reschedEnd ||
-      !reschedReason.trim()
-    ) {
-      return;
-    }
-
-    setSubmittingResched(true);
-    try {
-      const { data: newClearance, error: newErr } = await supabase
-        .from('facility_clearances')
-        .insert({
-          event_id: rescheduleTarget.event_id,
-          venue_id: Number(reschedVenueId),
-          event_date: reschedDate,
-          start_time: reschedStart,
-          end_time: reschedEnd,
-          clearance_status: 'Pending Queue',
-          remarks: `Reschedule requested: ${reschedReason.trim()}`,
-        })
-        .select('clearance_id')
-        .single();
-
-      if (newErr) throw newErr;
-
-      await supabase.from('reschedule').insert({
-        previous_clearance_id: rescheduleTarget.clearance_id,
-        new_clearance_id: newClearance.clearance_id,
-        requested_by_officer_id: profile.user_id,
-        reason: reschedReason.trim(),
-        reschedule_status: 'Pending',
-      });
-
-      await supabase.from('audit_logs').insert({
-        user_id: profile.user_id,
-        action_performed: `FACILITY_RESCHEDULE_REQUESTED|${rescheduleTarget.event_id}|${reschedDate}|${reschedStart}-${reschedEnd}`,
-      });
-
-      setRescheduleTarget(null);
-      setBanner({
-        type: 'success',
-        text: 'Reschedule request submitted for Admin Office review.',
-      });
-
-      await fetchFacilityData();
-    } catch (err) {
-      setBanner({
-        type: 'error',
-        text: `Reschedule request failed: ${err.message}`,
-      });
-    } finally {
-      setSubmittingResched(false);
-    }
-  };
-
-  // Map DB clearance_status to visual badge styling
-  const renderClearanceBadge = (status) => {
-    if (status === 'Approved') {
-      return (
-        <span className="inline-flex items-center px-2.5 py-1 rounded-md bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-semibold">
-          Approved
-        </span>
-      );
-    }
-    if (status === 'Declined') {
-      return (
-        <span className="inline-flex items-center px-2.5 py-1 rounded-md bg-red-50 text-red-700 border border-red-200/70 text-[11px] font-semibold">
-          Rejected
-        </span>
-      );
-    }
-    if (status === 'Superseded') {
-      return (
-        <span className="inline-flex items-center px-2.5 py-1 rounded-md bg-purple-50 text-purple-700 border border-purple-200/70 text-[11px] font-semibold">
-          Revoked
-        </span>
-      );
-    }
-    return (
-      <span className="inline-flex items-center px-2.5 py-1 rounded-md bg-amber-50 text-amber-800 border border-amber-200/70 text-[11px] font-semibold">
-        Pending
-      </span>
-    );
-  };
+    if (!termsLoaded) return;
+    fetchFacilitySchedule();
+  }, [termsLoaded, fetchFacilitySchedule]);
 
   const displayedScheduleVenues = useMemo(() => {
-    if (scheduleVenueFilter === 'all') return venues;
-    return venues.filter(
+    if (scheduleVenueFilter === 'all') return scheduleVenues;
+    return scheduleVenues.filter(
       (v) => String(v.venue_id) === String(scheduleVenueFilter)
     );
-  }, [venues, scheduleVenueFilter]);
+  }, [scheduleVenues, scheduleVenueFilter]);
 
   const headerSelectors = (
     <div className="flex items-center gap-6">
@@ -439,16 +465,20 @@ export default function Facilities() {
           School Year
         </p>
         <select
-          value={schoolYear}
-          onChange={(e) => setSchoolYear(e.target.value)}
+          value={normalizeSchoolYear(schoolYear)}
+          onChange={(e) => handleSchoolYearChange(e.target.value)}
           className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
         >
-          <option value="2026-2027">2026 – 2027</option>
-          <option value="2025-2026">2025 – 2026</option>
+          <option value="">All School Years</option>
+          {combinedSchoolYearOptions.map((sy) => (
+            <option key={sy} value={sy}>
+              {formatDisplaySY(sy)}
+            </option>
+          ))}
         </select>
       </div>
 
-      <div className="h-6 w-px bg-gray-200" />
+      <div className="h-6 w-px bg-[#C6DFCF]/70" />
 
       <div>
         <p className="text-[10px] font-medium text-gray-400 leading-none">
@@ -456,19 +486,23 @@ export default function Facilities() {
         </p>
         <select
           value={semester}
-          onChange={(e) => setSemester(e.target.value)}
+          onChange={(e) => handleSemesterChange(e.target.value)}
           className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
         >
-          <option value="1st Semester">1st Semester</option>
-          <option value="2nd Semester">2nd Semester</option>
-          <option value="Summer">Summer</option>
+          <option value="">All Semesters</option>
+          {combinedSemesterOptions.map((sem) => (
+            <option key={sem} value={sem}>
+              {sem}
+            </option>
+          ))}
         </select>
       </div>
 
       <button
         type="button"
-        className="relative p-2 rounded-xl text-gray-500 hover:bg-[#F2F7F4] hover:text-[#1D4B2C] transition-colors ml-2"
-        aria-label="Notifications"
+        onClick={fetchFacilitySchedule}
+        className="relative p-2 rounded-xl text-[#1D4B2C]/80 hover:bg-[#F2F7F4] hover:text-[#1D4B2C] transition-colors ml-2"
+        aria-label="Refresh schedule"
       >
         <Bell className="w-4 h-4" />
       </button>
@@ -489,10 +523,11 @@ export default function Facilities() {
             {departmentName}
           </p>
           <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900 mt-1">
-            Facility Requests & Schedule
+            Activity Schedule
           </h1>
           <p className="text-xs text-gray-500 mt-1">
-            Request a campus venue, track clearance, and check availability before you book.
+            View scheduled campus activities and approved facility bookings for{' '}
+            <span className="font-semibold text-gray-700">{activeTermLabel}</span>.
           </p>
         </div>
 
@@ -509,266 +544,19 @@ export default function Facilities() {
           </div>
         )}
 
-        {/* SECTION 1: NEW FACILITY REQUEST */}
-        <section className="rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs space-y-5">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div>
-              <h2 className="text-base font-bold text-gray-900">
-                New facility request
-              </h2>
-              <p className="text-xs text-gray-500 mt-0.5">
-                Check the schedule below before choosing a venue and time.
-              </p>
-            </div>
-
-            {deptEvents.length > 0 && (
-              <div className="flex items-center gap-2">
-                <label className="text-[11px] font-semibold text-gray-500 whitespace-nowrap">
-                  For Event:
-                </label>
-                <select
-                  value={selectedEventId}
-                  onChange={(e) => setSelectedEventId(e.target.value)}
-                  className="px-3 py-1.5 rounded-xl border border-gray-200 text-xs font-semibold text-gray-800 bg-[#FAFDFB] focus:outline-none focus:border-[#1D4B2C] max-w-xs truncate"
-                >
-                  {deptEvents.map((ev) => (
-                    <option key={ev.event_id} value={ev.event_id}>
-                      {ev.event_id} · {ev.title} ({ev.approval_status})
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-          </div>
-
-          {/* Event Selector Status Lock Notice */}
-          {selectedEvent && !isEventEligibleForFacility && (
-            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200/80 text-xs text-amber-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <span>
-                Facility requests are locked until the Admin Office sets this event to{' '}
-                <strong>Project Proposal Approved</strong> or <strong>Approved</strong>.
-              </span>
-              <span className="px-2.5 py-0.5 rounded bg-amber-100 font-semibold shrink-0 w-fit">
-                Current: {selectedEvent.approval_status}
-              </span>
-            </div>
-          )}
-
-          <form onSubmit={handleSubmitFacilityRequest} className="space-y-4">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3.5">
-              {/* Available Campus Venue */}
-              <div className="lg:col-span-4">
-                <label className="block text-[11px] font-semibold text-gray-700 mb-1.5">
-                  Available Campus Venue <span className="text-red-500">*</span>
-                </label>
-                <select
-                  required
-                  value={selectedVenueId}
-                  onChange={(e) => setSelectedVenueId(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 text-xs font-medium text-gray-900 bg-white focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
-                >
-                  <option value="">Select an available venue</option>
-                  {venues
-                    .filter((v) => v.is_active)
-                    .map((v) => (
-                      <option key={v.venue_id} value={v.venue_id}>
-                        {v.venue_name} ({v.max_capacity} seats)
-                      </option>
-                    ))}
-                </select>
-              </div>
-
-              {/* Event Date */}
-              <div className="lg:col-span-3">
-                <label className="block text-[11px] font-semibold text-gray-700 mb-1.5">
-                  Event Date <span className="text-red-500">*</span>
-                </label>
-                <input
-                  type="date"
-                  required
-                  value={eventDate}
-                  onChange={(e) => setEventDate(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
-                />
-              </div>
-
-              {/* Start Time */}
-              <div className="lg:col-span-2">
-                <label className="block text-[11px] font-semibold text-gray-700 mb-1.5">
-                  Start Time <span className="text-red-500">*</span>
-                </label>
-                <input
-                  type="time"
-                  required
-                  value={startTime}
-                  onChange={(e) => setStartTime(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
-                />
-              </div>
-
-              {/* End Time */}
-              <div className="lg:col-span-3">
-                <label className="block text-[11px] font-semibold text-gray-700 mb-1.5">
-                  End Time <span className="text-red-500">*</span>
-                </label>
-                <input
-                  type="time"
-                  required
-                  value={endTime}
-                  onChange={(e) => setEndTime(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
-                />
-              </div>
-            </div>
-
-            <div className="pt-2 border-t border-gray-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <p className="text-[11px] text-gray-400">
-                All fields are required. Venue use is subject to Admin Office clearance.
-              </p>
-
-              {/* Submit Facility Request Button */}
-              <button
-                type="submit"
-                disabled={!isEventEligibleForFacility || submitting}
-                title={
-                  !selectedEvent
-                    ? 'Select an event first'
-                    : !isEventEligibleForFacility
-                      ? 'Event must be Approved or Project Proposal Approved before requesting a facility'
-                      : 'Submit facility request'
-                }
-                className="px-5 py-2.5 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-[#1D4B2C] shrink-0"
-              >
-                {submitting ? 'Submitting...' : 'Submit Facility Request'}
-              </button>
-            </div>
-          </form>
-        </section>
-
-        {/* SECTION 2: DEPARTMENT VENUE REQUESTS */}
-        <section className="rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs space-y-4">
+        {/* SCHEDULE MATRIX (VIEW-ONLY, MON–SUN, APPROVED CLEARANCES AUTO-PLOTTED) */}
+        <section className="rounded-2xl border border-[#C6DFCF]/70 bg-white p-6 shadow-2xs space-y-5">
           <div className="flex items-start justify-between gap-4">
             <div>
               <h2 className="text-base font-bold text-gray-900">
-                Department venue requests
+                Facility &amp; Activity Schedule
               </h2>
               <p className="text-xs text-gray-500 mt-0.5">
-                Track clearance and review remarks from the Admin Office.
+                Facilities with an Approved clearance status are automatically plotted for {activeTermLabel}.
               </p>
             </div>
 
-            <span className="px-3 py-1 rounded-full bg-[#F2F7F4] border border-gray-200/80 text-[11px] font-semibold text-gray-600 shrink-0">
-              {deptRequests.length}{' '}
-              {deptRequests.length === 1 ? 'request' : 'requests'}
-            </span>
-          </div>
-
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="bg-[#FAFDFB] text-[10px] font-bold uppercase tracking-wider text-gray-400 border-y border-gray-100">
-                  <th className="py-3 pr-4">VENUE</th>
-                  <th className="py-3 px-3">DATE & TIME</th>
-                  <th className="py-3 px-3">CLEARANCE STATUS</th>
-                  <th className="py-3 px-3">ADMIN OFFICE REMARKS</th>
-                  <th className="py-3 pl-3 text-right">ACTION</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-gray-100 text-xs">
-                {loadingData ? (
-                  <tr>
-                    <td colSpan="5" className="py-8 text-center text-gray-400">
-                      Loading department venue requests...
-                    </td>
-                  </tr>
-                ) : deptRequests.length === 0 ? (
-                  <tr>
-                    <td colSpan="5" className="py-8 text-center text-gray-400">
-                      No venue requests submitted yet for your department.
-                    </td>
-                  </tr>
-                ) : (
-                  deptRequests.map((req) => {
-                    const venueObj = Array.isArray(req.venues)
-                      ? req.venues[0]
-                      : req.venues;
-                    const evtObj = Array.isArray(req.events)
-                      ? req.events[0]
-                      : req.events;
-
-                    return (
-                      <tr
-                        key={req.clearance_id}
-                        className="hover:bg-[#F7FAF8] transition-colors"
-                      >
-                        <td className="py-3.5 pr-4">
-                          <p className="font-bold text-gray-900">
-                            {venueObj?.venue_name || `Venue #${req.venue_id}`}
-                          </p>
-                          <p className="text-[11px] text-gray-400 mt-0.5">
-                            {evtObj?.title || req.event_id}
-                          </p>
-                        </td>
-
-                        <td className="py-3.5 px-3 whitespace-nowrap">
-                          <p className="font-semibold text-gray-800">
-                            {formatDateShort(req.event_date)}
-                          </p>
-                          <p className="text-[11px] text-gray-400 mt-0.5">
-                            {formatTime12h(req.start_time)} –{' '}
-                            {formatTime12h(req.end_time)}
-                          </p>
-                        </td>
-
-                        <td className="py-3.5 px-3 whitespace-nowrap">
-                          {renderClearanceBadge(req.clearance_status)}
-                        </td>
-
-                        <td className="py-3.5 px-3 text-gray-500">
-                          {req.remarks ||
-                            (req.clearance_status === 'Pending Queue'
-                              ? 'Awaiting venue coordinator review.'
-                              : req.clearance_status === 'Approved'
-                                ? 'Cleared by Admin Office.'
-                                : 'No remarks provided.')}
-                        </td>
-
-                        <td className="py-3.5 pl-3 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => openRescheduleModal(req)}
-                            className="px-3.5 py-1.5 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-xs font-semibold text-gray-700 shadow-2xs transition-colors"
-                          >
-                            Request Reschedule
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-
-          <p className="text-[11px] text-gray-400 pt-1">
-            Showing all {deptRequests.length} department{' '}
-            {deptRequests.length === 1 ? 'request' : 'requests'}
-          </p>
-        </section>
-
-        {/* SECTION 3: FACILITY SCHEDULE (VIEW-ONLY MATRIX, MON–SUN, APPROVED ONLY) */}
-        <section className="rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs space-y-5">
-          <div className="flex items-start justify-between gap-4">
-            <div>
-              <h2 className="text-base font-bold text-gray-900">
-                Facility schedule
-              </h2>
-              <p className="text-xs text-gray-500 mt-0.5">
-                Campus-wide approved bookings across all active facilities. Check open slots before requesting.
-              </p>
-            </div>
-
-            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#F2F7F4] border border-gray-200/80 text-[11px] font-semibold text-gray-500 shrink-0">
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#F2F7F4] border border-[#C6DFCF]/70 text-[11px] font-semibold text-[#1D4B2C] shrink-0">
               <Eye className="w-3 h-3" />
               <span>View only</span>
             </span>
@@ -783,13 +571,16 @@ export default function Facilities() {
                 </label>
                 <select
                   value={scheduleVenueFilter}
-                  onChange={(e) => setScheduleVenueFilter(e.target.value)}
-                  className="px-3.5 py-2 rounded-xl border border-gray-200 text-xs font-semibold text-gray-800 bg-white focus:outline-none focus:border-[#1D4B2C]"
+                  onChange={(e) => {
+                    userNavigatedWeekRef.current = false;
+                    setScheduleVenueFilter(e.target.value);
+                  }}
+                  className="px-3.5 py-2 rounded-xl border border-[#C6DFCF] text-xs font-semibold text-gray-800 bg-white focus:outline-none focus:border-[#1D4B2C]"
                 >
                   <option value="all">
-                    All active facilities ({venues.filter((v) => v.is_active).length})
+                    All facilities ({scheduleVenues.filter((v) => v.is_active).length})
                   </option>
-                  {venues.map((v) => (
+                  {scheduleVenues.map((v) => (
                     <option key={v.venue_id} value={v.venue_id}>
                       {v.venue_name}
                     </option>
@@ -801,8 +592,8 @@ export default function Facilities() {
                 <label className="block text-[11px] font-semibold text-gray-600 mb-1.5">
                   Date range
                 </label>
-                <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border border-gray-200 bg-white text-xs font-semibold text-gray-800">
-                  <Calendar className="w-3.5 h-3.5 text-gray-400" />
+                <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border border-[#C6DFCF] bg-[#FAFDFB] text-xs font-semibold text-gray-800">
+                  <Calendar className="w-3.5 h-3.5 text-[#1D4B2C]/70" />
                   <span>{dateRangeLabel}</span>
                 </div>
               </div>
@@ -813,7 +604,7 @@ export default function Facilities() {
               <div className="flex items-center gap-4 text-[11px] font-medium text-gray-600">
                 <span className="inline-flex items-center gap-1.5">
                   <span className="w-2 h-2 rounded-full bg-[#1D4B2C]" />
-                  Approved
+                  Approved Clearance
                 </span>
                 <span className="inline-flex items-center gap-1.5">
                   <span className="w-2 h-2 rounded-full bg-gray-400" />
@@ -824,28 +615,30 @@ export default function Facilities() {
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
+                    userNavigatedWeekRef.current = true;
                     setWeekStart((prev) => {
                       const d = new Date(prev);
                       d.setDate(d.getDate() - 7);
                       return d;
-                    })
-                  }
-                  className="p-2 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-gray-600"
+                    });
+                  }}
+                  className="p-2 rounded-xl border border-[#C6DFCF] bg-white hover:bg-[#F2F7F4] text-[#1D4B2C]"
                   aria-label="Previous week"
                 >
                   <ChevronLeft className="w-3.5 h-3.5" />
                 </button>
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
+                    userNavigatedWeekRef.current = true;
                     setWeekStart((prev) => {
                       const d = new Date(prev);
                       d.setDate(d.getDate() + 7);
                       return d;
-                    })
-                  }
-                  className="p-2 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-gray-600"
+                    });
+                  }}
+                  className="p-2 rounded-xl border border-[#C6DFCF] bg-white hover:bg-[#F2F7F4] text-[#1D4B2C]"
                   aria-label="Next week"
                 >
                   <ChevronRight className="w-3.5 h-3.5" />
@@ -855,57 +648,59 @@ export default function Facilities() {
           </div>
 
           {/* Weekly Facility Matrix Table (MON–SUN) */}
-          <div className="overflow-x-auto border border-gray-200/80 rounded-2xl">
+          <div className="overflow-x-auto border border-[#C6DFCF]/80 rounded-2xl">
             <table className="w-full text-left border-collapse min-w-[1040px]">
               <thead>
-                <tr className="bg-[#FAFDFB] text-[10px] font-bold uppercase tracking-wider text-gray-500 border-b border-gray-200/80">
-                  <th className="py-3.5 px-4 w-48 border-r border-gray-100">
+                <tr className="bg-[#FAFDFB] text-[10px] font-bold uppercase tracking-wider text-[#1D4B2C]/70 border-b border-[#E1EFE6]">
+                  <th className="py-3.5 px-4 w-48 border-r border-[#E1EFE6]">
                     CAMPUS VENUE
                   </th>
                   {weekDays.map((day) => (
                     <th
                       key={day.iso}
-                      className="py-3.5 px-3 border-r last:border-r-0 border-gray-100"
+                      className="py-3.5 px-3 border-r last:border-r-0 border-[#E1EFE6]"
                     >
                       {day.headerLabel}
                     </th>
                   ))}
                 </tr>
               </thead>
-              <tbody className="divide-y divide-gray-100 text-xs">
+              <tbody className="divide-y divide-[#E1EFE6]/70 text-xs">
                 {loadingData ? (
                   <tr>
                     <td colSpan="8" className="py-10 text-center text-gray-400">
-                      Loading campus facility schedule...
+                      Loading activity schedule...
                     </td>
                   </tr>
                 ) : displayedScheduleVenues.length === 0 ? (
                   <tr>
                     <td colSpan="8" className="py-10 text-center text-gray-400">
-                      No active campus venues found in Supabase.
+                      No campus venues found.
                     </td>
                   </tr>
                 ) : (
                   displayedScheduleVenues.map((venue) => (
                     <tr key={venue.venue_id} className="align-top">
                       {/* Venue Info Column */}
-                      <td className="py-4 px-4 border-r border-gray-100 bg-white">
+                      <td className="py-4 px-4 border-r border-[#E1EFE6] bg-white">
                         <p className="font-bold text-gray-900">
                           {venue.venue_name}
                         </p>
                         <p className="text-[11px] text-gray-400 mt-0.5">
-                          {venue.max_capacity} seats ·{' '}
+                          {typeof venue.max_capacity === 'number'
+                            ? `${venue.max_capacity} seats · `
+                            : ''}
                           {venue.is_active ? 'Active' : 'Unavailable'}
                         </p>
                       </td>
 
-                      {/* Day Cells (MON–SUN, Approved Clearances Only) */}
+                      {/* Day Cells (MON–SUN, Approved Clearances Auto-Plotted) */}
                       {weekDays.map((day) => {
                         if (!venue.is_active) {
                           return (
                             <td
                               key={day.iso}
-                              className="p-2.5 border-r last:border-r-0 border-gray-100"
+                              className="p-2.5 border-r last:border-r-0 border-[#E1EFE6]"
                             >
                               <div className="p-2.5 rounded-xl bg-gray-100 text-gray-500">
                                 <p className="text-[10px] font-bold">All day</p>
@@ -917,21 +712,29 @@ export default function Facilities() {
                           );
                         }
 
-                        const cellBookings = campusClearances.filter(
-                          (c) =>
-                            c.venue_id === venue.venue_id &&
-                            c.event_date === day.iso &&
-                            c.clearance_status === 'Approved'
-                        );
+                        const cellBookings = approvedClearances.filter((c) => {
+                          const bookingVenueKey = String(
+                            c.venue_id ?? c.venues?.venue_name ?? ''
+                          );
+                          const matchesVenue =
+                            bookingVenueKey === String(venue.venue_id) ||
+                            String(c.venues?.venue_name || '').toLowerCase() ===
+                              String(venue.venue_name || '').toLowerCase();
+
+                          return (
+                            matchesVenue &&
+                            String(c.event_date || '').slice(0, 10) === day.iso
+                          );
+                        });
 
                         return (
                           <td
                             key={day.iso}
-                            className="p-2.5 border-r last:border-r-0 border-gray-100 align-middle"
+                            className="p-2.5 border-r last:border-r-0 border-[#E1EFE6] align-middle"
                           >
                             {cellBookings.length === 0 ? (
                               <span className="text-[11px] text-gray-300 px-2">
-                                No bookings
+                                No activities
                               </span>
                             ) : (
                               <div className="space-y-1.5">
@@ -975,133 +778,12 @@ export default function Facilities() {
 
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-gray-400">
             <span>
-              Times shown in Philippine Time (UTC+8). Only Admin-approved facility clearances are displayed on the schedule.
+              Times shown in Philippine Time (UTC+8). Facilities with an Approved clearance status are automatically plotted.
             </span>
-            <span>View only · No direct booking</span>
+            <span>View only · Schedule overview</span>
           </div>
         </section>
       </div>
-
-      {/* REQUEST RESCHEDULE MODAL */}
-      {rescheduleTarget && (
-        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
-          <form
-            onSubmit={handleConfirmReschedule}
-            className="bg-white rounded-2xl border border-gray-200 max-w-lg w-full p-6 shadow-xl space-y-4"
-          >
-            <div className="flex items-start justify-between gap-4 border-b border-gray-100 pb-3.5">
-              <div>
-                <h3 className="text-base font-bold text-gray-900">
-                  Request Facility Reschedule
-                </h3>
-                <p className="text-xs text-gray-500 mt-0.5">
-                  Submit an updated venue or schedule proposal for Admin Office approval.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setRescheduleTarget(null)}
-                className="p-1.5 rounded-lg text-gray-400 hover:bg-gray-100 hover:text-gray-700"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-              <div className="sm:col-span-2">
-                <label className="block text-[11px] font-semibold text-gray-700 mb-1">
-                  Campus Venue
-                </label>
-                <select
-                  required
-                  value={reschedVenueId}
-                  onChange={(e) => setReschedVenueId(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 text-xs text-gray-900 bg-white focus:outline-none focus:border-[#1D4B2C]"
-                >
-                  {venues
-                    .filter((v) => v.is_active)
-                    .map((v) => (
-                      <option key={v.venue_id} value={v.venue_id}>
-                        {v.venue_name} ({v.max_capacity} seats)
-                      </option>
-                    ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-semibold text-gray-700 mb-1">
-                  New Event Date
-                </label>
-                <input
-                  type="date"
-                  required
-                  value={reschedDate}
-                  onChange={(e) => setReschedDate(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C]"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="block text-[11px] font-semibold text-gray-700 mb-1">
-                    Start
-                  </label>
-                  <input
-                    type="time"
-                    required
-                    value={reschedStart}
-                    onChange={(e) => setReschedStart(e.target.value)}
-                    className="w-full px-2.5 py-2.5 rounded-xl border border-gray-200 text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C]"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-gray-700 mb-1">
-                    End
-                  </label>
-                  <input
-                    type="time"
-                    required
-                    value={reschedEnd}
-                    onChange={(e) => setReschedEnd(e.target.value)}
-                    className="w-full px-2.5 py-2.5 rounded-xl border border-gray-200 text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C]"
-                  />
-                </div>
-              </div>
-
-              <div className="sm:col-span-2">
-                <label className="block text-[11px] font-semibold text-gray-700 mb-1">
-                  Reason for Rescheduling <span className="text-red-500">*</span>
-                </label>
-                <textarea
-                  rows={3}
-                  required
-                  placeholder="Explain why the date, time, or venue needs to be updated..."
-                  value={reschedReason}
-                  onChange={(e) => setReschedReason(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C]"
-                />
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2.5 pt-2">
-              <button
-                type="button"
-                onClick={() => setRescheduleTarget(null)}
-                className="px-4 py-2 rounded-xl border border-gray-200 text-xs font-semibold text-gray-700 hover:bg-gray-50"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={submittingResched}
-                className="px-4 py-2 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold disabled:opacity-50"
-              >
-                {submittingResched ? 'Submitting...' : 'Submit Reschedule'}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
     </SidebarLayout>
   );
 }

@@ -5,6 +5,7 @@ import PageGuard, { getDefaultRouteForRole } from './shared/PageGuard';
 
 // Public Pages
 import LandingPortal from './pages/landing/LandingPortal';
+import ResetPassword from './pages/landing/resetPassword';
 
 // Student Portal Pages
 import BrowseEvents from './pages/students/BrowseEvents';
@@ -20,11 +21,25 @@ import Facility from './pages/officers/Facilities';
 import PublishEvent from './pages/officers/Publish';
 import Attendance from './pages/officers/Attendance';
 
+// Adviser Portal Pages
+import AdviserOverview from './pages/advisers/Overview';
+import AdviserAccounts from './pages/advisers/Accounts';
+import AdviserEvents from './pages/advisers/Events';
+import AdviserEvaluations from './pages/advisers/Evaluations';
+import AdviserCertificates from './pages/advisers/Certificates';
+
 // Admin Office Portal Pages
 import AdminOverview from './pages/admin-office/Overview';
 import AdminEvents from './pages/admin-office/EventProposals';
 import AdminFacilities from './pages/admin-office/FacilityRequests';
 import AdminSchedule from './pages/admin-office/FacilitySchedule';
+
+// ISSO Portal Pages
+import ISSOOverview from './pages/isso-super-admin/Overview';
+import ISSOAccounts from './pages/isso-super-admin/Accounts';
+import ISSOPetitions from './pages/isso-super-admin/Petitions';
+import ISSORetention from './pages/isso-super-admin/Retention';
+import ISSOAuditLogs from './pages/isso-super-admin/AuditLogs';
 
 function HomeRedirect() {
   const { session, role, loading } = useAuth();
@@ -51,9 +66,40 @@ export default function App() {
       event.preventDefault();
     };
 
+    const handleKeyDown = (event) => {
+      const key = (event.key || '').toLowerCase();
+      const code = event.code || '';
+      const ctrlOrMeta = event.ctrlKey || event.metaKey;
+
+      // F12
+      const isF12 = key === 'f12' || code === 'F12';
+
+      // Ctrl+Shift+I / J / C / K or Cmd+Option+I / J / C
+      const isInspectShortcut =
+        (ctrlOrMeta && event.shiftKey && ['i', 'j', 'c', 'k'].includes(key)) ||
+        (event.metaKey && event.altKey && ['i', 'j', 'c'].includes(key));
+
+      // Ctrl+U or Cmd+Option+U (View Source)
+      const isViewSource =
+        (ctrlOrMeta && key === 'u') ||
+        (event.metaKey && event.altKey && key === 'u');
+
+      // Ctrl+S or Cmd+S (Save Page)
+      const isSavePage = ctrlOrMeta && key === 's';
+
+      if (isF12 || isInspectShortcut || isViewSource || isSavePage) {
+        event.preventDefault();
+        event.stopPropagation();
+        return false;
+      }
+    };
+
     document.addEventListener('contextmenu', handleContextMenu);
+    window.addEventListener('keydown', handleKeyDown, { capture: true });
+
     return () => {
       document.removeEventListener('contextmenu', handleContextMenu);
+      window.removeEventListener('keydown', handleKeyDown, { capture: true });
     };
   }, []);
   return (
@@ -68,6 +114,7 @@ export default function App() {
           <Route path="/signup" element={<LandingPortal initialTab="signup" />} />
           <Route path="/verify" element={<LandingPortal initialTab="verify" />} />
           <Route path="/verify/:code" element={<LandingPortal initialTab="verify" />} />
+          <Route path='/reset-password' element={<ResetPassword />} />
 
           {/* Student Portal Routes */}
           <Route
@@ -153,6 +200,48 @@ export default function App() {
             }
           />
 
+          {/* Adviser Portal Routes */}
+          <Route
+            path="/adviser/overview"
+            element={
+              <PageGuard allowedRoles={['Department Adviser']}>
+                <AdviserOverview />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/adviser/accounts"
+            element={
+              <PageGuard allowedRoles={['Department Adviser']}>
+                <AdviserAccounts />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/adviser/events"
+            element={
+              <PageGuard allowedRoles={['Department Adviser']}>
+                <AdviserEvents />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/adviser/evaluations"
+            element={
+              <PageGuard allowedRoles={['Department Adviser']}>
+                <AdviserEvaluations />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/adviser/certificates"
+            element={
+              <PageGuard allowedRoles={['Department Adviser']}>
+                <AdviserCertificates />
+              </PageGuard>
+            }
+          />
+
           {/* Admin Office Portal Routes */}
           <Route
             path="/admin-office/overview"
@@ -183,6 +272,48 @@ export default function App() {
             element={
               <PageGuard allowedRoles={['Admin Personnel']}>
                 <AdminSchedule />
+              </PageGuard>
+            }
+          />
+
+          {/* ISSO Portal Routes */}
+          <Route
+            path="/isso/overview"
+            element={
+              <PageGuard allowedRoles={['ISSO System Admin']}>
+                <ISSOOverview />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/isso/accounts"
+            element={
+              <PageGuard allowedRoles={['ISSO System Admin']}>
+                <ISSOAccounts />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/isso/petitions"
+            element={
+              <PageGuard allowedRoles={['ISSO System Admin']}>
+                <ISSOPetitions />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/isso/retention"
+            element={
+              <PageGuard allowedRoles={['ISSO System Admin']}>
+                <ISSORetention />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/isso/audit-logs"
+            element={
+              <PageGuard allowedRoles={['ISSO System Admin']}>
+                <ISSOAuditLogs />
               </PageGuard>
             }
           />

@@ -1,7 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-    Leaf,
     ClipboardCheck,
     Award,
     MailCheck,
@@ -10,18 +9,66 @@ import {
     EyeOff,
     CheckCircle2,
     XCircle,
+    Clock,
+    KeyRound,
+    RotateCcw,
 } from 'lucide-react';
-import { supabase } from '../../lib/supabaseClient';
+import { callProxy, loginWithProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
 import { getDefaultRouteForRole } from '../../shared/PageGuard';
 import './landing.css';
 
+const FEATURE_ITEMS = [
+    {
+        icon: ClipboardCheck,
+        title: 'Digital Approvals & Attendance Sync',
+        description: 'Cross-references registration with actual check-ins',
+    },
+    {
+        icon: Award,
+        title: 'Instant, Error-Free Certificates',
+        description: 'Automated credential generation upon evaluation',
+    },
+    {
+        icon: MailCheck,
+        title: 'Direct Gmail Distribution',
+        description: 'Eliminates manual issuing and follow-up delays',
+    },
+];
+
+function cleanText(value = '') {
+    return String(value || '').trim().replace(/\s+/g, ' ');
+}
+
+function isMiddleInitialOnly(middleName = '') {
+    const cleaned = cleanText(middleName);
+    if (!cleaned) return false;
+    return cleaned.replace(/\./g, '').trim().length <= 1;
+}
+
+function buildFullName({ firstName = '', middleName = '', lastName = '' }) {
+    const first = cleanText(firstName);
+    const middle = cleanText(middleName);
+    const last = cleanText(lastName);
+    const given = [first, middle].filter(Boolean).join(' ');
+    return last && given ? `${last}, ${given}` : last || given;
+}
+
 export default function LandingPortal({ initialTab = 'signin' }) {
-    const { session, role, loading, profileError, signOut } = useAuth();
+    const auth = useAuth();
+    const currentUser = auth.user || auth.profile || auth.session || null;
+    const {
+        role,
+        loading,
+        profileError,
+        timedOutMessage,
+        clearTimedOutMessage,
+        signOut,
+    } = auth;
+
     const navigate = useNavigate();
     const hasRedirected = useRef(false);
 
-    // 'signin' | 'signup' | 'verify'
     const [activeTab, setActiveTab] = useState(initialTab);
     const [departments, setDepartments] = useState([]);
 
@@ -30,9 +77,16 @@ export default function LandingPortal({ initialTab = 'signin' }) {
     const [password, setPassword] = useState('');
     const [showPassword, setShowPassword] = useState(false);
 
-    // Sign Up state
+    // Sign Up & OTP Activation state
+    const [signupStep, setSignupStep] = useState('form');
+    const [pendingOtpEmail, setPendingOtpEmail] = useState('');
+    const [pendingDwccId, setPendingDwccId] = useState('');
+    const [otpCode, setOtpCode] = useState('');
+    const [resendingOtp, setResendingOtp] = useState(false);
+
     const [dwccId, setDwccId] = useState('');
     const [firstName, setFirstName] = useState('');
+    const [middleName, setMiddleName] = useState('');
     const [lastName, setLastName] = useState('');
     const [departmentId, setDepartmentId] = useState('');
     const [signupEmail, setSignupEmail] = useState('');
@@ -40,12 +94,12 @@ export default function LandingPortal({ initialTab = 'signin' }) {
     const [showSignupPass, setShowSignupPass] = useState(false);
     const [agreeTerms, setAgreeTerms] = useState(false);
 
-    // Verify Certificate / Event state
+    // Verify state
     const [verifyCode, setVerifyCode] = useState('');
     const [verifyResult, setVerifyResult] = useState(null);
     const [verifyNotFound, setVerifyNotFound] = useState(false);
 
-    // Shared Feedback & Modals
+    // Shared UI & Petition Modal state
     const [errorMsg, setErrorMsg] = useState('');
     const [successMsg, setSuccessMsg] = useState('');
     const [submitting, setSubmitting] = useState(false);
@@ -54,55 +108,48 @@ export default function LandingPortal({ initialTab = 'signin' }) {
     const [petitionEmail, setPetitionEmail] = useState('');
     const [petitionReason, setPetitionReason] = useState('');
 
-    // Form Clear Helpers
-    const clearSignInFields = () => {
-        setEmail('');
-        setPassword('');
-        setShowPassword(false);
-    };
-
-    const clearSignUpFields = () => {
+    const resetSignUpForm = () => {
         setDwccId('');
         setFirstName('');
+        setMiddleName('');
         setLastName('');
         setSignupEmail('');
         setSignupPassword('');
         setShowSignupPass(false);
         setAgreeTerms(false);
+        setSignupStep('form');
+        setPendingOtpEmail('');
+        setPendingDwccId('');
+        setOtpCode('');
         if (departments.length > 0) {
             setDepartmentId(String(departments[0].department_id));
         }
     };
 
-    const clearVerifyFields = () => {
-        setVerifyCode('');
-    };
-
     useEffect(() => {
-        supabase
-            .from('departments')
-            .select('department_id, department_code, department_name')
-            .order('department_code')
-            .then(({ data }) => {
-                if (data && data.length > 0) {
-                    setDepartments(data);
-                    setDepartmentId(String(data[0].department_id));
+        let active = true;
+        callProxy('getDepartments')
+            .then((data) => {
+                const list = Array.isArray(data) ? data : data?.departments || [];
+                if (active && list.length > 0) {
+                    setDepartments(list);
+                    setDepartmentId((prev) => prev || String(list[0].department_id));
                 }
-            });
+            })
+            .catch(() => { });
+        return () => {
+            active = false;
+        };
     }, []);
 
     useEffect(() => {
-        if (!loading) setSubmitting(false);
-    }, [loading]);
-
-    useEffect(() => {
-        if (loading || !session || hasRedirected.current) return;
+        if (loading || profileError || !currentUser || hasRedirected.current) return;
         const target = getDefaultRouteForRole(role);
         if (target && window.location.pathname !== target) {
             hasRedirected.current = true;
             navigate(target, { replace: true });
         }
-    }, [loading, session, role, navigate]);
+    }, [loading, profileError, currentUser, role, navigate]);
 
     const switchTab = (tab) => {
         setActiveTab(tab);
@@ -110,211 +157,247 @@ export default function LandingPortal({ initialTab = 'signin' }) {
         setSuccessMsg('');
         setVerifyResult(null);
         setVerifyNotFound(false);
+        if (tab !== 'signup') {
+            setSignupStep('form');
+            setOtpCode('');
+        }
+        if (typeof clearTimedOutMessage === 'function') {
+            clearTimedOutMessage();
+        }
     };
 
     const handleSignIn = async (e) => {
         e.preventDefault();
-        hasRedirected.current = false;
+        setSubmitting(true);
+        setErrorMsg('');
+        setSuccessMsg('');
+        if (typeof clearTimedOutMessage === 'function') {
+            clearTimedOutMessage();
+        }
+
+        try {
+            const profile = await loginWithProxy(email.trim(), password);
+            if (typeof auth.refreshSession === 'function') {
+                await auth.refreshSession();
+            } else if (typeof auth.setUser === 'function') {
+                auth.setUser(profile);
+            }
+            setEmail('');
+            setPassword('');
+            setShowPassword(false);
+
+            const target = getDefaultRouteForRole(profile?.role_name || role);
+            if (target && !hasRedirected.current) {
+                hasRedirected.current = true;
+                navigate(target, { replace: true });
+            }
+        } catch (err) {
+            setErrorMsg(err?.message || 'Sign in failed.');
+        } finally {
+            setSubmitting(false);
+        }
+    };
+
+    const handleForgotPassword = async () => {
+        const cleanEmail = email.trim().toLowerCase();
+        if (!cleanEmail) {
+            setErrorMsg('Enter your DWCC email address first, then click Forgot password.');
+            return;
+        }
+
         setSubmitting(true);
         setErrorMsg('');
         setSuccessMsg('');
 
-        const { error } = await supabase.auth.signInWithPassword({
-            email: email.trim(),
-            password,
-        });
-
-        if (error) {
-            setErrorMsg(error.message);
-            setSubmitting(false);
-            return;
-        }
-
-        // Clear Sign In text fields upon successful authentication
-        clearSignInFields();
-    };
-
-    const handleForgotPassword = async () => {
-        if (!email.trim()) {
-            setErrorMsg('Enter your DWCC email address first, then click Forgot password.');
-            return;
-        }
-        setSubmitting(true);
-        setErrorMsg('');
-        const { error } = await supabase.auth.resetPasswordForEmail(email.trim(), {
-            redirectTo: `${window.location.origin}/login`,
-        });
-        setSubmitting(false);
-        if (error) {
-            setErrorMsg(error.message);
-        } else {
+        try {
+            await callProxy('resetPassword', {
+                email: cleanEmail,
+                redirectTo: `${window.location.origin}/reset-password`,
+            });
             setSuccessMsg('Password reset link sent to your institutional email.');
-            clearSignInFields();
+            setEmail('');
+            setPassword('');
+        } catch (err) {
+            setErrorMsg(err?.message || 'Unable to send password reset email.');
+        } finally {
+            setSubmitting(false);
         }
     };
 
     const handleSignUp = async (e) => {
         e.preventDefault();
-        setSubmitting(true);
         setErrorMsg('');
         setSuccessMsg('');
 
         const cleanEmail = signupEmail.trim().toLowerCase();
-        const cleanId = dwccId.trim();
+        const cleanId = cleanText(dwccId);
+        const cleanFirst = cleanText(firstName);
+        const cleanMiddle = cleanText(middleName);
+        const cleanLast = cleanText(lastName);
+
+        if (isMiddleInitialOnly(cleanMiddle)) {
+            setErrorMsg('Please enter your full middle name, not a middle initial.');
+            return;
+        }
 
         if (!cleanEmail.endsWith('@dwcc.edu.ph')) {
             setErrorMsg('Registration requires an official @dwcc.edu.ph email address.');
-            setSubmitting(false);
             return;
         }
 
-        // 1. Verify against active semester masterlist (unauthenticated anon SELECT)
-        const { data: match, error: matchErr } = await supabase
-            .from('masterlist_entries')
-            .select('entry_id, masterlists!inner(department_id, is_active)')
-            .eq('dwcc_id_number', cleanId)
-            .eq('masterlists.department_id', Number(departmentId))
-            .eq('masterlists.is_active', true)
-            .maybeSingle();
-
-        if (matchErr || !match) {
-            setErrorMsg(
-                'Verification rejected: Your DWCC Student ID was not found in the active semester masterlist for the selected department.'
-            );
-            setSubmitting(false);
+        if (!agreeTerms) {
+            setErrorMsg('Please agree to the Data Privacy Act consent before continuing.');
             return;
         }
 
-        // 2. Create Supabase Auth user (DB trigger automatically creates the public.users row)
-        const { data: authData, error: authErr } = await supabase.auth.signUp({
-            email: cleanEmail,
-            password: signupPassword,
-            options: {
-                data: {
-                    dwcc_id_number: cleanId,
-                    first_name: firstName.trim(),
-                    last_name: lastName.trim(),
-                    department_id: Number(departmentId),
-                    role_id: 1, // Student
-                },
-            },
+        const fullname = buildFullName({
+            firstName: cleanFirst,
+            middleName: cleanMiddle,
+            lastName: cleanLast,
         });
 
-        if (authErr) {
-            setErrorMsg(authErr.message);
+        setSubmitting(true);
+        try {
+            const signUpRes = await callProxy('signUp', {
+                dwcc_id_number: cleanId,
+                fullname,
+                first_name: cleanFirst,
+                middle_name: cleanMiddle || null,
+                last_name: cleanLast,
+                department_id: Number(departmentId) || null,
+                email: cleanEmail,
+                password: signupPassword,
+            });
+
+            const signUpData = signUpRes?.data ?? signUpRes;
+            const targetEmail = signUpData?.email || cleanEmail;
+
+            setPendingOtpEmail(targetEmail);
+            setPendingDwccId(cleanId);
+            setOtpCode('');
+            setSignupStep('otp');
+            setSuccessMsg(
+                `An activation OTP has been sent to ${targetEmail}. Enter the code below to activate your account.`
+            );
+        } catch (err) {
+            setErrorMsg(err?.message || 'Account creation failed.');
+        } finally {
             setSubmitting(false);
+        }
+    };
+
+    const handleVerifyOtp = async (e) => {
+        e.preventDefault();
+        const cleanedOtp = cleanText(otpCode).replace(/\s+/g, '');
+        if (!cleanedOtp) {
+            setErrorMsg('Please enter the OTP sent to your email.');
             return;
         }
 
-        // 3. Keep user unauthenticated until they explicitly Sign In
-        if (authData?.session) {
-            await supabase.auth.signOut({ scope: 'local' });
-        }
+        const targetEmail = pendingOtpEmail || signupEmail.trim().toLowerCase();
+        setSubmitting(true);
+        setErrorMsg('');
+        setSuccessMsg('');
 
-        // Clear all Sign Up fields, prefill Sign In email, and switch tabs
-        clearSignUpFields();
-        setSuccessMsg('Masterlist match confirmed! Please sign in.');
-        setEmail(cleanEmail);
-        setActiveTab('signin');
-        setSubmitting(false);
+        try {
+            await callProxy('verifySignUpOtp', {
+                email: targetEmail,
+                otp: cleanedOtp,
+                dwcc_id_number: pendingDwccId || cleanText(dwccId),
+            });
+
+            resetSignUpForm();
+            setSuccessMsg('OTP verified! Your account is now active. Please sign in.');
+            setEmail(targetEmail);
+            setActiveTab('signin');
+        } catch (err) {
+            setErrorMsg(err?.message || 'Invalid or expired OTP. Please try again.');
+        } finally {
+            setSubmitting(false);
+        }
+    };
+
+    const handleResendOtp = async () => {
+        const targetEmail = pendingOtpEmail || signupEmail.trim().toLowerCase();
+        if (!targetEmail) return;
+
+        setResendingOtp(true);
+        setErrorMsg('');
+        setSuccessMsg('');
+
+        try {
+            await callProxy('resendSignUpOtp', {
+                email: targetEmail,
+                dwcc_id_number: pendingDwccId || cleanText(dwccId),
+            });
+            setSuccessMsg(`A new OTP has been sent to ${targetEmail}.`);
+        } catch (err) {
+            setErrorMsg(err?.message || 'Unable to resend OTP right now.');
+        } finally {
+            setResendingOtp(false);
+        }
     };
 
     const handleVerifyCertificate = async (e) => {
         e.preventDefault();
-        const code = verifyCode.trim();
+        const code = cleanText(verifyCode);
         if (!code) return;
 
         setSubmitting(true);
         setVerifyResult(null);
         setVerifyNotFound(false);
 
-        const { data: cert } = await supabase
-            .from('issued_certificates')
-            .select(`
-                certificate_id,
-                certificate_code,
-                issued_at,
-                users ( first_name, last_name, dwcc_id_number ),
-                events ( title, event_id, departments ( department_code, department_name ) )
-            `)
-            .eq('certificate_code', code)
-            .maybeSingle();
-
-        if (cert) {
-            setVerifyResult({ kind: 'certificate', record: cert });
-            clearVerifyFields();
-            setSubmitting(false);
-            return;
-        }
-
-        const { data: ev } = await supabase
-            .from('events')
-            .select(`
-                event_id,
-                title,
-                approval_status,
-                audience_scope,
-                departments ( department_code, department_name )
-            `)
-            .eq('event_id', code)
-            .maybeSingle();
-
-        if (ev) {
-            setVerifyResult({ kind: 'event', record: ev });
-            clearVerifyFields();
-        } else {
+        try {
+            const result = await callProxy('verifyPublicCredential', { code });
+            if (result?.kind && result?.record) {
+                setVerifyResult(result);
+                setVerifyCode('');
+            } else {
+                setVerifyNotFound(true);
+            }
+        } catch {
             setVerifyNotFound(true);
+        } finally {
+            setSubmitting(false);
         }
-        setSubmitting(false);
     };
 
     const handlePetitionSubmit = async (e) => {
         e.preventDefault();
         setSubmitting(true);
 
-        const { data: userRow } = await supabase
-            .from('users')
-            .select('user_id')
-            .eq('dwcc_id_number', petitionId.trim())
-            .eq('email', petitionEmail.trim().toLowerCase())
-            .maybeSingle();
+        try {
+            await callProxy('submitAccountPetition', {
+                dwcc_id_number: cleanText(petitionId),
+                email: petitionEmail.trim().toLowerCase(),
+                reason: cleanText(petitionReason),
+            });
 
-        if (!userRow) {
-            alert('No Graduated or Inactive record matched that DWCC ID and email.');
-            setSubmitting(false);
-            return;
-        }
-
-        const { error } = await supabase.from('account_petitions').insert({
-            user_id: userRow.user_id,
-            reason: petitionReason.trim(),
-            petition_status: 'Pending',
-        });
-
-        setSubmitting(false);
-        if (error) {
-            alert(error.message);
-        } else {
             alert('Reactivation petition submitted to ISSO System Admin.');
             setShowPetitionModal(false);
             setPetitionId('');
             setPetitionEmail('');
             setPetitionReason('');
+        } catch (err) {
+            alert(err?.message || 'Failed to submit reactivation petition.');
+        } finally {
+            setSubmitting(false);
         }
     };
+
+    const isBusy = submitting || loading;
 
     return (
         <div className="landing-canvas">
             <div className="landing-card grid grid-cols-1 lg:grid-cols-12">
-                {/* LEFT PANEL: Institutional Branding & Feature Cards */}
+                {/* LEFT PANEL */}
                 <div className="landing-left-panel lg:col-span-6 p-8 sm:p-10 flex flex-col justify-between text-white">
                     <div className="space-y-6">
-                        {/* Logo Header */}
                         <div className="flex items-center gap-3">
                             <img
                                 src="/dwcc-logo.png"
                                 alt="Divine Word College of Calapan Logo"
-                                className="w-10 h-10 rounded-full object-contain bg-green p-0.05 shrink-0"
+                                className="w-10 h-10 rounded-full object-contain bg-[#1D4B2C] p-0.5 shrink-0"
                             />
                             <div>
                                 <span className="text-lg font-bold tracking-tight text-white">
@@ -326,7 +409,6 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                             </div>
                         </div>
 
-                        {/* Headline */}
                         <div className="pt-1">
                             <h1 className="text-2xl sm:text-[26px] font-bold leading-snug tracking-tight text-white">
                                 Departmental Event &amp; Certificate Automation
@@ -336,53 +418,23 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                             </p>
                         </div>
 
-                        {/* 3 Feature Cards */}
                         <div className="space-y-3 pt-1">
-                            <div className="landing-feature-box">
-                                <div className="landing-feature-icon">
-                                    <ClipboardCheck className="w-4 h-4" />
+                            {FEATURE_ITEMS.map(({ icon: Icon, title, description }) => (
+                                <div key={title} className="landing-feature-box">
+                                    <div className="landing-feature-icon">
+                                        <Icon className="w-4 h-4" />
+                                    </div>
+                                    <div>
+                                        <h3 className="text-xs font-semibold text-white">{title}</h3>
+                                        <p className="text-[11px] text-emerald-100/70 mt-0.5">
+                                            {description}
+                                        </p>
+                                    </div>
                                 </div>
-                                <div>
-                                    <h3 className="text-xs font-semibold text-white">
-                                        Digital Approvals &amp; Attendance Sync
-                                    </h3>
-                                    <p className="text-[11px] text-emerald-100/70 mt-0.5">
-                                        Cross-references registration with actual check-ins
-                                    </p>
-                                </div>
-                            </div>
-
-                            <div className="landing-feature-box">
-                                <div className="landing-feature-icon">
-                                    <Award className="w-4 h-4" />
-                                </div>
-                                <div>
-                                    <h3 className="text-xs font-semibold text-white">
-                                        Instant, Error-Free Certificates
-                                    </h3>
-                                    <p className="text-[11px] text-emerald-100/70 mt-0.5">
-                                        Automated credential generation upon evaluation
-                                    </p>
-                                </div>
-                            </div>
-
-                            <div className="landing-feature-box">
-                                <div className="landing-feature-icon">
-                                    <MailCheck className="w-4 h-4" />
-                                </div>
-                                <div>
-                                    <h3 className="text-xs font-semibold text-white">
-                                        Direct Gmail Distribution
-                                    </h3>
-                                    <p className="text-[11px] text-emerald-100/70 mt-0.5">
-                                        Eliminates manual issuing and follow-up delays
-                                    </p>
-                                </div>
-                            </div>
+                            ))}
                         </div>
                     </div>
 
-                    {/* Bottom Independent Tool Disclaimer */}
                     <div className="landing-disclaimer-box mt-6">
                         <Info className="w-4 h-4 text-emerald-200/80 shrink-0" />
                         <p className="text-[11px] text-emerald-100/80 leading-relaxed">
@@ -391,41 +443,59 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                     </div>
                 </div>
 
-                {/* RIGHT PANEL: Fixed-Height Container with Internal Scroll */}
+                {/* RIGHT PANEL */}
                 <div className="landing-right-panel lg:col-span-6 p-8 sm:p-10">
-                    {/* Pinned Top 3-Tab Pill Bar */}
                     <div className="landing-pill-tabs w-full max-w-sm mx-auto mb-6">
-                        <button
-                            type="button"
-                            onClick={() => switchTab('signin')}
-                            className={`landing-pill-btn ${activeTab === 'signin' ? 'active' : ''}`}
-                        >
-                            Sign In
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => switchTab('signup')}
-                            className={`landing-pill-btn ${activeTab === 'signup' ? 'active' : ''}`}
-                        >
-                            Sign Up
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => switchTab('verify')}
-                            className={`landing-pill-btn ${activeTab === 'verify' ? 'active' : ''}`}
-                        >
-                            Verify Certificate
-                        </button>
+                        {[
+                            { id: 'signin', label: 'Sign In' },
+                            { id: 'signup', label: 'Sign Up' },
+                            { id: 'verify', label: 'Verify Certificate' },
+                        ].map((tab) => (
+                            <button
+                                key={tab.id}
+                                type="button"
+                                onClick={() => switchTab(tab.id)}
+                                className={`landing-pill-btn ${activeTab === tab.id ? 'active' : ''}`}
+                            >
+                                {tab.label}
+                            </button>
+                        ))}
                     </div>
 
-                    {/* Scrollable Form Region */}
                     <div className="landing-scroll-body">
-                        {/* Alerts */}
+                        {timedOutMessage && (
+                            <div
+                                role="status"
+                                className="mb-4 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start justify-between gap-3"
+                            >
+                                <div className="flex items-start gap-2.5">
+                                    <Clock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                                    <div className="space-y-0.5">
+                                        <p className="font-bold text-amber-950">Session Timed Out</p>
+                                        <p className="text-amber-800">{timedOutMessage}</p>
+                                    </div>
+                                </div>
+                                {typeof clearTimedOutMessage === 'function' && (
+                                    <button
+                                        type="button"
+                                        onClick={clearTimedOutMessage}
+                                        className="text-[11px] font-semibold text-amber-900 hover:underline shrink-0"
+                                    >
+                                        Dismiss
+                                    </button>
+                                )}
+                            </div>
+                        )}
+
                         {(errorMsg || profileError) && (
                             <div className="mb-4 p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 space-y-1">
                                 <p>{errorMsg || `Profile error: ${profileError}`}</p>
-                                {session && (
-                                    <button type="button" onClick={signOut} className="underline font-semibold">
+                                {currentUser && (
+                                    <button
+                                        type="button"
+                                        onClick={signOut}
+                                        className="underline font-semibold"
+                                    >
                                         Reset Session
                                     </button>
                                 )}
@@ -438,7 +508,6 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                             </div>
                         )}
 
-                        {/* TAB 1: SIGN IN */}
                         {activeTab === 'signin' && (
                             <div>
                                 <div className="text-center mb-6">
@@ -456,7 +525,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                                         <input
                                             type="email"
                                             required
-                                            placeholder="camille.santos@dwcc.edu.ph"
+                                            placeholder="e.g., juan.delacruz@dwcc.edu.ph"
                                             value={email}
                                             onChange={(e) => setEmail(e.target.value)}
                                             className="landing-field"
@@ -487,21 +556,21 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                                             />
                                             <button
                                                 type="button"
-                                                onClick={() => setShowPassword(!showPassword)}
+                                                onClick={() => setShowPassword((prev) => !prev)}
                                                 className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
                                                 aria-label="Toggle password visibility"
                                             >
-                                                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                                                {showPassword ? (
+                                                    <EyeOff className="w-4 h-4" />
+                                                ) : (
+                                                    <Eye className="w-4 h-4" />
+                                                )}
                                             </button>
                                         </div>
                                     </div>
 
-                                    <button
-                                        type="submit"
-                                        disabled={submitting || loading}
-                                        className="landing-submit-btn mt-2"
-                                    >
-                                        {submitting || loading ? 'Signing in...' : 'Sign In'}
+                                    <button type="submit" disabled={isBusy} className="landing-submit-btn mt-2">
+                                        {isBusy ? 'Signing in...' : 'Sign In'}
                                     </button>
                                 </form>
 
@@ -518,8 +587,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                             </div>
                         )}
 
-                        {/* TAB 2: SIGN UP (Scrollable inside fixed card) */}
-                        {activeTab === 'signup' && (
+                        {activeTab === 'signup' && signupStep === 'form' && (
                             <div>
                                 <div className="text-center mb-4">
                                     <h2 className="text-xl font-bold text-gray-900">Create student account</h2>
@@ -537,7 +605,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                                             <input
                                                 type="text"
                                                 required
-                                                placeholder="e.g., 2023-00412"
+                                                placeholder="e.g., 12345"
                                                 value={dwccId}
                                                 onChange={(e) => setDwccId(e.target.value)}
                                                 className="landing-field"
@@ -561,7 +629,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                                         </div>
                                     </div>
 
-                                    <div className="grid grid-cols-2 gap-3">
+                                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                                         <div>
                                             <label className="block text-xs font-semibold text-gray-700 mb-1">
                                                 First Name
@@ -569,9 +637,26 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                                             <input
                                                 type="text"
                                                 required
-                                                placeholder="Camille"
+                                                placeholder="e.g., Juan"
                                                 value={firstName}
                                                 onChange={(e) => setFirstName(e.target.value)}
+                                                className="landing-field"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="block text-xs font-semibold text-gray-700 mb-1">
+                                                Middle Name
+                                            </label>
+                                            <input
+                                                type="text"
+                                                placeholder="e.g., Reyes"
+                                                value={middleName}
+                                                onChange={(e) => {
+                                                    setMiddleName(e.target.value);
+                                                    if (errorMsg.includes('middle name')) {
+                                                        setErrorMsg('');
+                                                    }
+                                                }}
                                                 className="landing-field"
                                             />
                                         </div>
@@ -582,7 +667,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                                             <input
                                                 type="text"
                                                 required
-                                                placeholder="Santos"
+                                                placeholder="e.g., Dela Cruz"
                                                 value={lastName}
                                                 onChange={(e) => setLastName(e.target.value)}
                                                 className="landing-field"
@@ -597,7 +682,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                                         <input
                                             type="email"
                                             required
-                                            placeholder="camille.santos@dwcc.edu.ph"
+                                            placeholder="e.g., juan.delacruz@dwcc.edu.ph"
                                             value={signupEmail}
                                             onChange={(e) => setSignupEmail(e.target.value)}
                                             className="landing-field"
@@ -620,10 +705,15 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                                             />
                                             <button
                                                 type="button"
-                                                onClick={() => setShowSignupPass(!showSignupPass)}
+                                                onClick={() => setShowSignupPass((prev) => !prev)}
                                                 className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
+                                                aria-label="Toggle password visibility"
                                             >
-                                                {showSignupPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                                                {showSignupPass ? (
+                                                    <EyeOff className="w-4 h-4" />
+                                                ) : (
+                                                    <Eye className="w-4 h-4" />
+                                                )}
                                             </button>
                                         </div>
                                     </div>
@@ -637,14 +727,20 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                                             onChange={(e) => setAgreeTerms(e.target.checked)}
                                             className="mt-0.5 rounded border-gray-300 text-[#1D4B2C] focus:ring-[#1D4B2C]"
                                         />
-                                        <label htmlFor="privacy-consent" className="text-[11px] text-gray-600 leading-snug">
+                                        <label
+                                            htmlFor="privacy-consent"
+                                            className="text-[11px] text-gray-600 leading-snug"
+                                        >
                                             I consent to department masterlist verification under the{' '}
-                                            <span className="font-semibold text-[#1D4B2C]">Data Privacy Act of 2012</span>.
+                                            <span className="font-semibold text-[#1D4B2C]">
+                                                Data Privacy Act of 2012
+                                            </span>
+                                            .
                                         </label>
                                     </div>
 
                                     <button type="submit" disabled={submitting} className="landing-submit-btn">
-                                        {submitting ? 'Verifying Masterlist...' : 'Verify & Create Account'}
+                                        {submitting ? 'Sending OTP...' : 'Verify & Create Account'}
                                     </button>
                                 </form>
 
@@ -661,11 +757,83 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                             </div>
                         )}
 
-                        {/* TAB 3: VERIFY CERTIFICATE / EVENT */}
+                        {activeTab === 'signup' && signupStep === 'otp' && (
+                            <div className="space-y-4">
+                                <div className="text-center">
+                                    <div className="w-10 h-10 rounded-full bg-emerald-50 border border-emerald-200 text-[#1D4B2C] flex items-center justify-center mx-auto mb-2.5">
+                                        <KeyRound className="w-5 h-5" />
+                                    </div>
+                                    <h2 className="text-xl font-bold text-gray-900">
+                                        Activate your account
+                                    </h2>
+                                    <p className="text-xs text-gray-500 mt-1">
+                                        Enter the one-time password (OTP) sent to{' '}
+                                        <span className="font-semibold text-gray-800">
+                                            {pendingOtpEmail || signupEmail}
+                                        </span>
+                                    </p>
+                                </div>
+
+                                <form onSubmit={handleVerifyOtp} className="space-y-4">
+                                    <div>
+                                        <label className="block text-xs font-semibold text-gray-700 mb-1.5">
+                                            One-Time Password (OTP)
+                                        </label>
+                                        <input
+                                            type="text"
+                                            inputMode="numeric"
+                                            autoComplete="one-time-code"
+                                            required
+                                            placeholder="Enter OTP code"
+                                            value={otpCode}
+                                            onChange={(e) => setOtpCode(e.target.value)}
+                                            className="landing-field font-mono text-center tracking-widest text-base"
+                                        />
+                                    </div>
+
+                                    <button
+                                        type="submit"
+                                        disabled={submitting || !otpCode.trim()}
+                                        className="landing-submit-btn"
+                                    >
+                                        {submitting ? 'Activating Account...' : 'Verify OTP & Activate Account'}
+                                    </button>
+                                </form>
+
+                                <div className="flex items-center justify-between text-xs pt-1">
+                                    <button
+                                        type="button"
+                                        disabled={resendingOtp || submitting}
+                                        onClick={handleResendOtp}
+                                        className="inline-flex items-center gap-1.5 font-semibold text-[#1D4B2C] hover:underline disabled:opacity-50"
+                                    >
+                                        <RotateCcw className="w-3.5 h-3.5" />
+                                        <span>{resendingOtp ? 'Resending...' : 'Resend OTP'}</span>
+                                    </button>
+
+                                    <button
+                                        type="button"
+                                        disabled={submitting || resendingOtp}
+                                        onClick={() => {
+                                            setSignupStep('form');
+                                            setOtpCode('');
+                                            setErrorMsg('');
+                                            setSuccessMsg('');
+                                        }}
+                                        className="text-gray-500 hover:text-gray-800 hover:underline disabled:opacity-50"
+                                    >
+                                        Edit registration details
+                                    </button>
+                                </div>
+                            </div>
+                        )}
+
                         {activeTab === 'verify' && (
                             <div>
                                 <div className="text-center mb-6">
-                                    <h2 className="text-xl font-bold text-gray-900">Verify Digital Credential</h2>
+                                    <h2 className="text-xl font-bold text-gray-900">
+                                        Verify Digital Credential
+                                    </h2>
                                     <p className="text-xs text-gray-500 mt-1">
                                         Enter a certificate verification code or official Event ID
                                     </p>
@@ -712,7 +880,13 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                                         <p>
                                             <span className="text-gray-500">Recipient:</span>{' '}
                                             <strong>
-                                                {verifyResult.record.users?.first_name} {verifyResult.record.users?.last_name}
+                                                {verifyResult.record.users?.fullname ||
+                                                    [
+                                                        verifyResult.record.users?.first_name,
+                                                        verifyResult.record.users?.last_name,
+                                                    ]
+                                                        .filter(Boolean)
+                                                        .join(' ')}
                                             </strong>{' '}
                                             ({verifyResult.record.users?.dwcc_id_number})
                                         </p>
@@ -739,7 +913,8 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                                         </div>
                                         <p className="font-bold text-gray-900">{verifyResult.record.title}</p>
                                         <p className="text-gray-600">
-                                            {verifyResult.record.departments?.department_name} • {verifyResult.record.audience_scope}
+                                            {verifyResult.record.departments?.department_name} •{' '}
+                                            {verifyResult.record.audience_scope}
                                         </p>
                                     </div>
                                 )}
@@ -747,7 +922,6 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                         )}
                     </div>
 
-                    {/* Pinned Bottom Alumni Petition Link */}
                     <div className="pt-4 mt-4 border-t border-gray-100 flex items-center justify-between text-[11px] text-gray-400 shrink-0">
                         <span>Graduated or inactive account?</span>
                         <button
@@ -761,7 +935,6 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                 </div>
             </div>
 
-            {/* Alumni Account Reactivation Petition Modal */}
             {showPetitionModal && (
                 <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
                     <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">

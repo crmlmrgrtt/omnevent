@@ -6,18 +6,22 @@ import {
   AlertTriangle,
   CheckCircle2,
   X,
-  Building2,
   Clock,
   History,
   Users,
 } from 'lucide-react';
-import { supabase } from '../../lib/supabaseClient';
+import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 import { ADMIN_NAV_ITEMS } from './Overview';
 
 const normalizeSchoolYear = (sy) =>
   String(sy || '').replace(/\s*[–—-]\s*/g, '-').trim();
+
+const formatDisplaySY = (sy = '') => {
+  const clean = normalizeSchoolYear(sy);
+  return clean.includes('-') ? clean.replace('-', ' – ') : clean;
+};
 
 function parseLocalDate(dateStr) {
   if (!dateStr) return null;
@@ -85,22 +89,33 @@ function matchesSemesterWindow(dateStr, schoolYear, semester) {
   const dt = parseLocalDate(dateStr);
   if (!dt) return true;
 
-  const [startYearStr, endYearStr] = normalizeSchoolYear(schoolYear).split('-');
+  const targetSY = normalizeSchoolYear(schoolYear);
+  const targetSem = String(semester || '').trim();
+
+  if (!targetSY && !targetSem) return true;
+
+  const [startYearStr, endYearStr] = targetSY.split('-');
   const startYear = Number(startYearStr);
   const endYear = Number(endYearStr);
   if (!startYear || !endYear) return true;
 
   const year = dt.getFullYear();
   const month = dt.getMonth() + 1;
+  const semLower = targetSem.toLowerCase();
 
-  if (semester === '1st Semester') {
-    return year === startYear && month >= 7 && month <= 12;
+  if (!semLower) {
+    return year === startYear || year === endYear;
   }
-  if (semester === '2nd Semester') {
-    return year === endYear && month >= 1 && month <= 5;
+  if (semLower.includes('1st')) {
+    return year === startYear && month >= 6 && month <= 11;
   }
-  if (semester === 'Summer') {
-    return year === endYear && month >= 6 && month <= 7;
+  if (semLower.includes('2nd')) {
+    return (
+      (year === startYear && month === 12) || (year === endYear && month >= 1 && month <= 3)
+    );
+  }
+  if (semLower.includes('summer')) {
+    return year === endYear && month >= 4 && month <= 6;
   }
   return true;
 }
@@ -109,11 +124,14 @@ export default function FacilityRequests() {
   const { profile } = useAuth();
   const navigate = useNavigate();
 
-  // Header Academic Period State
-  const [schoolYear, setSchoolYear] = useState('2026-2027');
-  const [semester, setSemester] = useState('1st Semester');
+  // Academic term options and active top selection loaded from masterlists via getAcademicTerms
+  const [schoolYear, setSchoolYear] = useState('');
+  const [semester, setSemester] = useState('');
+  const [schoolYearOptions, setSchoolYearOptions] = useState([]);
+  const [semesterOptions, setSemesterOptions] = useState([]);
+  const [termsLoaded, setTermsLoaded] = useState(false);
 
-  // Live Supabase Data States
+  // Live Data States via Worker Proxy
   const [loading, setLoading] = useState(true);
   const [clearances, setClearances] = useState([]);
   const [unapprovedEventsCount, setUnapprovedEventsCount] = useState(0);
@@ -130,165 +148,161 @@ export default function FacilityRequests() {
   const [savingReview, setSavingReview] = useState(false);
   const [feedbackBanner, setFeedbackBanner] = useState(null);
 
+  useEffect(() => {
+    let active = true;
+
+    async function loadAcademicTerms() {
+      try {
+        const res = await callProxy('getAcademicTerms', {
+          departmentId: profile?.department_id ?? 0,
+        });
+        const termData = res?.data || res || {};
+        const years = Array.isArray(termData.schoolYears)
+          ? termData.schoolYears
+          : [];
+        const sems = Array.isArray(termData.semesters)
+          ? termData.semesters
+          : [];
+
+        if (!active) return;
+        setSchoolYearOptions(years);
+        setSemesterOptions(sems);
+        setSchoolYear(
+          normalizeSchoolYear(termData.activeSchoolYear || years[0] || '')
+        );
+        setSemester(String(termData.activeSemester || sems[0] || '').trim());
+      } catch {
+        if (!active) return;
+        setSchoolYearOptions([]);
+        setSemesterOptions([]);
+      } finally {
+        if (active) setTermsLoaded(true);
+      }
+    }
+
+    loadAcademicTerms();
+    return () => {
+      active = false;
+    };
+  }, [profile?.department_id]);
+
   const fetchFacilityRequests = useCallback(async () => {
     setLoading(true);
 
-    const [
-      { data: clearancesData },
-      { data: reschedulesData },
-      { data: eventsData },
-    ] = await Promise.all([
-      supabase
-        .from('facility_clearances')
-        .select(`
-          clearance_id,
-          event_id,
-          venue_id,
-          event_date,
-          start_time,
-          end_time,
-          clearance_status,
-          remarks,
-          created_at,
-          reviewed_at,
-          venues ( venue_id, venue_name, max_capacity ),
-          events (
-            event_id,
-            title,
-            description,
-            audience_scope,
-            max_registration_limit,
-            approval_status,
-            organizing_department_id,
-            departments:organizing_department_id ( department_name, department_code )
-          )
-        `)
-        .order('created_at', { ascending: false }),
-      supabase
-        .from('reschedule')
-        .select(`
-          reschedule_id,
-          previous_clearance_id,
-          new_clearance_id,
-          reason,
-          reschedule_status,
-          created_at
-        `)
-        .order('created_at', { ascending: false }),
-      supabase
-        .from('events')
-        .select(`
-          event_id,
-          approval_status,
-          created_at,
-          facility_clearances ( event_date )
-        `),
-    ]);
+    try {
+      const payload = await callProxy('getAdminFacilityRequests', {
+        schoolYear: normalizeSchoolYear(schoolYear),
+        semester,
+      });
 
-    // Map reschedule history per clearance_id (chaining prior replacements)
-    const prevToNewMap = new Map();
-    const newToRecordsMap = new Map();
-    (reschedulesData || []).forEach((r) => {
-      if (r.previous_clearance_id && r.new_clearance_id) {
-        prevToNewMap.set(r.new_clearance_id, r.previous_clearance_id);
-      }
-      if (r.new_clearance_id) {
-        const list = newToRecordsMap.get(r.new_clearance_id) || [];
-        list.push(r);
-        newToRecordsMap.set(r.new_clearance_id, list);
-      }
-    });
+      const rawClearances = Array.isArray(payload?.clearances)
+        ? payload.clearances
+        : [];
+      const reschedulesData = Array.isArray(payload?.reschedules)
+        ? payload.reschedules
+        : [];
+      const eventsData = Array.isArray(payload?.events) ? payload.events : [];
 
-    const getRescheduleChain = (clearanceId) => {
-      const chain = [];
-      let cursor = clearanceId;
-      const visited = new Set();
-      while (cursor && !visited.has(cursor)) {
-        visited.add(cursor);
-        const recs = newToRecordsMap.get(cursor) || [];
-        chain.push(...recs);
-        cursor = prevToNewMap.get(cursor);
-      }
-      return chain;
-    };
+      // Map reschedule history per clearance_id (chaining prior replacements)
+      const prevToNewMap = new Map();
+      const newToRecordsMap = new Map();
+      reschedulesData.forEach((r) => {
+        if (r.previous_clearance_id && r.new_clearance_id) {
+          prevToNewMap.set(r.new_clearance_id, r.previous_clearance_id);
+        }
+        if (r.new_clearance_id) {
+          const list = newToRecordsMap.get(r.new_clearance_id) || [];
+          list.push(r);
+          newToRecordsMap.set(r.new_clearance_id, list);
+        }
+      });
 
-    const rawClearances = clearancesData || [];
+      const getRescheduleChain = (clearanceId) => {
+        const chain = [];
+        let cursor = clearanceId;
+        const visited = new Set();
+        while (cursor && !visited.has(cursor)) {
+          visited.add(cursor);
+          const recs = newToRecordsMap.get(cursor) || [];
+          chain.push(...recs);
+          cursor = prevToNewMap.get(cursor);
+        }
+        return chain;
+      };
 
-    // Build enriched records with conflict check & reschedule history
-    const enriched = rawClearances.map((fc) => {
-      const venueObj = Array.isArray(fc.venues) ? fc.venues[0] : fc.venues;
-      const evObj = Array.isArray(fc.events) ? fc.events[0] : fc.events;
-      const deptObj = Array.isArray(evObj?.departments)
-        ? evObj.departments[0]
-        : evObj?.departments;
+      // Build enriched records with conflict check & reschedule history
+      const enriched = rawClearances.map((fc) => {
+        const venueObj = Array.isArray(fc.venues) ? fc.venues[0] : fc.venues;
+        const evObj = Array.isArray(fc.events) ? fc.events[0] : fc.events;
+        const deptObj = Array.isArray(evObj?.departments)
+          ? evObj.departments[0]
+          : evObj?.departments;
 
-      const isOnlineVenue =
-        String(venueObj?.venue_name || '')
-          .toLowerCase()
-          .includes('online') ||
-        fc.clearance_status === 'No Approval Required';
+        const isOnlineVenue =
+          String(venueObj?.venue_name || '')
+            .toLowerCase()
+            .includes('online') ||
+          fc.clearance_status === 'No Approval Required';
 
-      // Detect overlapping bookings in the same venue & date (excluding Declined/Superseded)
-      const conflicts = isOnlineVenue
-        ? []
-        : rawClearances.filter((other) => {
-            if (other.clearance_id === fc.clearance_id) return false;
-            if (other.venue_id !== fc.venue_id) return false;
-            if (other.event_date !== fc.event_date) return false;
-            if (
-              ['Declined', 'Superseded', 'No Approval Required'].includes(
-                other.clearance_status
-              )
-            ) {
-              return false;
-            }
-            return timesOverlap(
-              fc.start_time,
-              fc.end_time,
-              other.start_time,
-              other.end_time
-            );
-          });
+        // Detect overlapping bookings in the same venue & date (excluding Declined/Superseded)
+        const conflicts = isOnlineVenue
+          ? []
+          : rawClearances.filter((other) => {
+              if (other.clearance_id === fc.clearance_id) return false;
+              if (other.venue_id !== fc.venue_id) return false;
+              if (other.event_date !== fc.event_date) return false;
+              if (
+                ['Declined', 'Superseded', 'No Approval Required'].includes(
+                  other.clearance_status
+                )
+              ) {
+                return false;
+              }
+              return timesOverlap(
+                fc.start_time,
+                fc.end_time,
+                other.start_time,
+                other.end_time
+              );
+            });
 
-      const primaryConflict = conflicts[0] || null;
-      const conflictEventObj = primaryConflict
-        ? Array.isArray(primaryConflict.events)
-          ? primaryConflict.events[0]
-          : primaryConflict.events
-        : null;
+        const primaryConflict = conflicts[0] || null;
+        const conflictEventObj = primaryConflict
+          ? Array.isArray(primaryConflict.events)
+            ? primaryConflict.events[0]
+            : primaryConflict.events
+          : null;
 
-      const rescheduleChain = getRescheduleChain(fc.clearance_id);
-      const latestReschedule = rescheduleChain[0] || null;
+        const rescheduleChain = getRescheduleChain(fc.clearance_id);
+        const latestReschedule = rescheduleChain[0] || null;
 
-      // Determine display status & helper sub-caption
-      const remarksLower = String(fc.remarks || '').toLowerCase();
-      let displayStatus = fc.clearance_status;
-      let statusSubtext = 'Awaiting staff review';
+        // Determine display status & helper sub-caption
+        const remarksLower = String(fc.remarks || '').toLowerCase();
+        let displayStatus = fc.clearance_status;
+        let statusSubtext = 'Awaiting staff review';
 
-      if (fc.clearance_status === 'Approved') {
-        displayStatus = 'Approved';
-        statusSubtext = fc.remarks || 'Facility cleared by Admin';
-      } else if (fc.clearance_status === 'Declined') {
-        displayStatus = 'Declined';
-        statusSubtext = fc.remarks || 'Request declined';
-      } else if (fc.clearance_status === 'Superseded') {
-        displayStatus = 'Superseded';
-        statusSubtext = 'Replaced by reschedule';
-      } else if (fc.clearance_status === 'No Approval Required') {
-        displayStatus = 'No Approval Required';
-        statusSubtext = 'Virtual activity logged';
-      } else {
-        // Pending Queue sub-states based on conflicts or Admin remarks
-        if (remarksLower.includes('awaiting documents') || remarksLower.includes('document')) {
+        if (fc.clearance_status === 'Approved') {
+          displayStatus = 'Approved';
+          statusSubtext = fc.remarks || 'Facility cleared by Admin';
+        } else if (fc.clearance_status === 'Declined') {
+          displayStatus = 'Declined';
+          statusSubtext = fc.remarks || 'Request declined';
+        } else if (fc.clearance_status === 'Superseded') {
+          displayStatus = 'Superseded';
+          statusSubtext = 'Replaced by reschedule';
+        } else if (fc.clearance_status === 'No Approval Required') {
+          displayStatus = 'No Approval Required';
+          statusSubtext = 'Virtual activity logged';
+        } else if (
+          remarksLower.includes('awaiting documents') ||
+          remarksLower.includes('document')
+        ) {
           displayStatus = 'Awaiting Documents';
           statusSubtext = fc.remarks || 'Safety clearance needed';
         } else if (remarksLower.includes('under review')) {
           displayStatus = 'Under Review';
           statusSubtext = fc.remarks || 'Documents received';
-        } else if (
-          remarksLower.includes('on hold') ||
-          primaryConflict
-        ) {
+        } else if (remarksLower.includes('on hold') || primaryConflict) {
           displayStatus = 'On Hold';
           statusSubtext = primaryConflict
             ? 'Resolve overlap first'
@@ -297,58 +311,66 @@ export default function FacilityRequests() {
           displayStatus = 'Pending';
           statusSubtext = fc.remarks || 'Awaiting staff review';
         }
-      }
 
-      return {
-        ...fc,
-        venueName: venueObj?.venue_name || 'Campus Venue',
-        maxCapacity: venueObj?.max_capacity ?? null,
-        eventTitle: evObj?.title || 'Department Event',
-        eventDescription: evObj?.description || '',
-        audienceScope: evObj?.audience_scope || 'Department-Only',
-        eventApprovalStatus: evObj?.approval_status || 'Pending Queue',
-        departmentName: deptObj?.department_name || 'Campus Organization',
-        departmentCode: deptObj?.department_code || '',
-        hasConflict: Boolean(primaryConflict),
-        conflictTitle: conflictEventObj?.title || primaryConflict?.event_id || '',
-        conflictTimeRange: primaryConflict
-          ? `${formatTime12h(primaryConflict.start_time)} – ${formatTime12h(
-              primaryConflict.end_time
-            )}`
-          : '',
-        rescheduleCount: rescheduleChain.length,
-        latestRescheduleDate: latestReschedule?.created_at || null,
-        latestRescheduleReason: latestReschedule?.reason || '',
-        latestRescheduleId: latestReschedule?.reschedule_id || null,
-        displayStatus,
-        statusSubtext,
-      };
-    });
+        return {
+          ...fc,
+          venueName: venueObj?.venue_name || 'Campus Venue',
+          maxCapacity: venueObj?.max_capacity ?? null,
+          eventTitle: evObj?.title || 'Department Event',
+          eventDescription: evObj?.description || '',
+          audienceScope: evObj?.audience_scope || 'Department-Only',
+          eventApprovalStatus: evObj?.approval_status || 'Pending Queue',
+          departmentName: deptObj?.department_name || 'Campus Organization',
+          departmentCode: deptObj?.department_code || '',
+          hasConflict: Boolean(primaryConflict),
+          conflictTitle:
+            conflictEventObj?.title || primaryConflict?.event_id || '',
+          conflictTimeRange: primaryConflict
+            ? `${formatTime12h(primaryConflict.start_time)} – ${formatTime12h(
+                primaryConflict.end_time
+              )}`
+            : '',
+          rescheduleCount: rescheduleChain.length,
+          latestRescheduleDate: latestReschedule?.created_at || null,
+          latestRescheduleReason: latestReschedule?.reason || '',
+          latestRescheduleId: latestReschedule?.reschedule_id || null,
+          displayStatus,
+          statusSubtext,
+        };
+      });
 
-    // Count unapproved semester events for sidebar badge consistency
-    const openEventsCount = (eventsData || []).filter((ev) => {
-      if (['Approved', 'Declined', 'Cancelled'].includes(ev.approval_status)) {
-        return false;
-      }
-      const fcs = Array.isArray(ev.facility_clearances)
-        ? ev.facility_clearances
-        : ev.facility_clearances
-        ? [ev.facility_clearances]
-        : [];
-      const dt = fcs[0]?.event_date || ev.created_at;
-      if (!fcs[0]?.event_date) return true;
-      return matchesSemesterWindow(dt, schoolYear, semester);
-    }).length;
+      // Count unapproved semester events for sidebar badge consistency
+      const openEventsCount = eventsData.filter((ev) => {
+        if (['Approved', 'Declined', 'Cancelled'].includes(ev.approval_status)) {
+          return false;
+        }
+        const fcs = Array.isArray(ev.facility_clearances)
+          ? ev.facility_clearances
+          : ev.facility_clearances
+          ? [ev.facility_clearances]
+          : [];
+        const dt = fcs[0]?.event_date || ev.created_at;
+        if (!fcs[0]?.event_date) return true;
+        return matchesSemesterWindow(dt, schoolYear, semester);
+      }).length;
 
-    setClearances(enriched);
-    setUnapprovedEventsCount(openEventsCount);
-    setLastUpdatedAt(new Date());
-    setLoading(false);
+      setClearances(enriched);
+      setUnapprovedEventsCount(openEventsCount);
+      setLastUpdatedAt(new Date());
+    } catch (err) {
+      setFeedbackBanner({
+        type: 'error',
+        text: `Failed to load facility requests: ${err?.message || 'Unknown error'}`,
+      });
+    } finally {
+      setLoading(false);
+    }
   }, [schoolYear, semester]);
 
   useEffect(() => {
+    if (!termsLoaded) return;
     fetchFacilityRequests();
-  }, [fetchFacilityRequests]);
+  }, [termsLoaded, fetchFacilityRequests]);
 
   // Semester-scoped Facility Clearances (excluding superseded/virtual-only rows from pending queue)
   const semesterRequests = useMemo(
@@ -397,7 +419,6 @@ export default function FacilityRequests() {
     if (queueFilter === 'DECLINED') {
       return semesterRequests.filter((fc) => fc.clearance_status === 'Declined');
     }
-    // Default ('ALL'): show pending/active requests first, then reviewed ones
     return [...semesterRequests].sort((a, b) => {
       const rank = (s) =>
         s === 'Pending Queue' ? 1 : s === 'Approved' ? 2 : 3;
@@ -430,6 +451,12 @@ export default function FacilityRequests() {
     [unapprovedEventsCount, awaitingReviewList.length]
   );
 
+  const activeTermLabel = useMemo(() => {
+    const syLabel = schoolYear ? formatDisplaySY(schoolYear) : 'All School Years';
+    const semLabel = semester || 'All Semesters';
+    return `${syLabel} · ${semLabel}`;
+  }, [schoolYear, semester]);
+
   const openReviewModal = (item) => {
     setReviewingItem(item);
     setTargetClearanceStatus(
@@ -453,14 +480,16 @@ export default function FacilityRequests() {
 
   const handleSaveClearanceReview = async (e) => {
     e.preventDefault();
-    if (!reviewingItem) return;
+    if (!reviewingItem || !profile?.user_id) return;
     setSavingReview(true);
     setFeedbackBanner(null);
 
     try {
       const combinedRemarks =
         targetClearanceStatus === 'Pending Queue' && subStageTag
-          ? `${subStageTag}${adminRemarks.trim() ? `: ${adminRemarks.trim()}` : ''}`
+          ? `${subStageTag}${
+              adminRemarks.trim() ? `: ${adminRemarks.trim()}` : ''
+            }`
           : adminRemarks.trim() ||
             (targetClearanceStatus === 'Approved'
               ? 'Facility cleared by Admin Office'
@@ -468,46 +497,12 @@ export default function FacilityRequests() {
               ? 'Facility request declined by Admin Office'
               : null);
 
-      const { error: fcErr } = await supabase
-        .from('facility_clearances')
-        .update({
-          clearance_status: targetClearanceStatus,
-          reviewed_by_admin_id: profile?.user_id || null,
-          remarks: combinedRemarks,
-          reviewed_at: new Date().toISOString(),
-        })
-        .eq('clearance_id', reviewingItem.clearance_id);
-
-      if (fcErr) throw fcErr;
-
-      // If this clearance came from a reschedule request, update reschedule status as well
-      if (
-        reviewingItem.latestRescheduleId &&
-        ['Approved', 'Declined'].includes(targetClearanceStatus)
-      ) {
-        await supabase
-          .from('reschedule')
-          .update({
-            reschedule_status:
-              targetClearanceStatus === 'Approved' ? 'Approved' : 'Cancelled',
-          })
-          .eq('reschedule_id', reviewingItem.latestRescheduleId);
-      }
-
-      // When facility clearance is Approved, also mark parent event as Approved
-      if (targetClearanceStatus === 'Approved') {
-        await supabase
-          .from('events')
-          .update({ approval_status: 'Approved' })
-          .eq('event_id', reviewingItem.event_id);
-      }
-
-      // Record audit log entry
-      await supabase.from('audit_logs').insert({
-        user_id: profile?.user_id || null,
-        action_performed: `FACILITY_CLEARANCE_${targetClearanceStatus.toUpperCase()}|${
-          reviewingItem.event_id
-        }|Clearance #${reviewingItem.clearance_id}`,
+      await callProxy('reviewAdminFacilityClearance', {
+        clearanceId: reviewingItem.clearance_id,
+        eventId: reviewingItem.event_id,
+        latestRescheduleId: reviewingItem.latestRescheduleId || null,
+        targetClearanceStatus,
+        remarks: combinedRemarks,
       });
 
       setFeedbackBanner({
@@ -519,7 +514,7 @@ export default function FacilityRequests() {
     } catch (err) {
       setFeedbackBanner({
         type: 'error',
-        text: `Failed to update facility clearance: ${err.message}`,
+        text: `Failed to update facility clearance: ${err?.message || 'Unknown error'}`,
       });
     } finally {
       setSavingReview(false);
@@ -566,8 +561,12 @@ export default function FacilityRequests() {
           onChange={(e) => setSchoolYear(e.target.value)}
           className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
         >
-          <option value="2026-2027">2026 – 2027</option>
-          <option value="2025-2026">2025 – 2026</option>
+          <option value="">All School Years</option>
+          {schoolYearOptions.map((sy) => (
+            <option key={sy} value={sy}>
+              {formatDisplaySY(sy)}
+            </option>
+          ))}
         </select>
       </div>
 
@@ -582,9 +581,12 @@ export default function FacilityRequests() {
           onChange={(e) => setSemester(e.target.value)}
           className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
         >
-          <option value="1st Semester">1st Semester</option>
-          <option value="2nd Semester">2nd Semester</option>
-          <option value="Summer">Summer</option>
+          <option value="">All Semesters</option>
+          {semesterOptions.map((sem) => (
+            <option key={sem} value={sem}>
+              {sem}
+            </option>
+          ))}
         </select>
       </div>
 
@@ -638,7 +640,9 @@ export default function FacilityRequests() {
         {/* BOTTOM REVIEW REMINDER & FOOTER */}
         <div className="space-y-3">
           <div className="px-4 py-2.5 rounded-xl bg-amber-50/90 border border-amber-200/70 flex flex-wrap items-center gap-3 text-xs">
-            <span className="font-bold text-amber-900">{awaitingReviewList.length} Pending facility approval(s)</span>
+            <span className="font-bold text-amber-900">
+              {awaitingReviewList.length} Pending facility approval(s)
+            </span>
             <span className="text-amber-800/85">
               Resolve flagged overlaps and verify clearance requirements before approving a facility booking.
             </span>
@@ -646,8 +650,7 @@ export default function FacilityRequests() {
 
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-gray-400 px-1">
             <span>
-              Campus-wide facility review · School year{' '}
-              {normalizeSchoolYear(schoolYear)} · {semester}
+              Campus-wide facility review · {activeTermLabel}
             </span>
             <span>
               {lastUpdatedAt
@@ -655,7 +658,7 @@ export default function FacilityRequests() {
                     hour: 'numeric',
                     minute: '2-digit',
                   })}`
-                : 'Syncing with Supabase...'}
+                : 'Syncing...'}
             </span>
           </div>
         </div>
@@ -686,7 +689,9 @@ export default function FacilityRequests() {
           <button
             type="button"
             onClick={() =>
-              setQueueFilter((prev) => (prev === 'AWAITING' ? 'ALL' : 'AWAITING'))
+              setQueueFilter((prev) =>
+                prev === 'AWAITING' ? 'ALL' : 'AWAITING'
+              )
             }
             className={`text-left rounded-2xl border p-5 flex items-center gap-4 transition-colors shadow-2xs ${
               queueFilter === 'AWAITING'
@@ -986,7 +991,8 @@ export default function FacilityRequests() {
             <div className="px-6 py-4 border-b border-gray-100 flex items-center justify-between">
               <div>
                 <p className="text-[11px] font-mono font-bold text-[#1D4B2C]">
-                  {reviewingItem.event_id} · Clearance #{reviewingItem.clearance_id}
+                  {reviewingItem.event_id} · Clearance #
+                  {reviewingItem.clearance_id}
                 </p>
                 <h3 className="text-base font-bold text-gray-900">
                   Review Facility Clearance
@@ -1040,8 +1046,9 @@ export default function FacilityRequests() {
                     <div>
                       <p className="font-bold">Scheduling Conflict Detected</p>
                       <p>
-                        Overlaps with <strong>{reviewingItem.conflictTitle}</strong>{' '}
-                        ({reviewingItem.conflictTimeRange}) in{' '}
+                        Overlaps with{' '}
+                        <strong>{reviewingItem.conflictTitle}</strong> (
+                        {reviewingItem.conflictTimeRange}) in{' '}
                         {reviewingItem.venueName}.
                       </p>
                     </div>

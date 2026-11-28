@@ -3,21 +3,42 @@ import { useAuth } from '../context/AuthContext';
 
 export function getDefaultRouteForRole(role) {
   if (!role) return null;
-  const normalized = role.toLowerCase();
+  const normalized = String(role).trim().toLowerCase();
 
   if (normalized.includes('student')) return '/students/events';
-  if (normalized.includes('officer')) return '/officers/Overview';
-  if (normalized.includes('adviser')) return '/advisers/officers';
-  if (normalized.includes('isso') || normalized.includes('system')) return '/isso/accounts';
   if (
-    normalized.includes('admin') ||
-    normalized.includes('office') ||
-    normalized.includes('personnel')
+    normalized.includes('department officer') ||
+    normalized.includes('officer')
+  ) {
+    return '/officers/overview';
+  }
+  if (normalized.includes('department adviser')) return '/adviser/overview';
+  if (normalized.includes('isso') || normalized.includes('system')) {
+    return '/isso/overview';
+  }
+  if (
+    normalized.includes('admin personnel') ||
+    normalized.includes('admin office') ||
+    normalized.includes('admin')
   ) {
     return '/admin-office/overview';
   }
 
   return null;
+}
+
+function resolveEffectiveRole(role, profile) {
+  const candidate =
+    role ||
+    profile?.role_name ||
+    (Array.isArray(profile?.roles)
+      ? profile.roles[0]?.role_name
+      : profile?.roles?.role_name) ||
+    null;
+
+  return typeof candidate === 'string' && candidate.trim()
+    ? candidate.trim()
+    : null;
 }
 
 export default function PageGuard({ allowedRoles = [], children }) {
@@ -36,14 +57,21 @@ export default function PageGuard({ allowedRoles = [], children }) {
     return <Navigate to="/login" replace />;
   }
 
+  const effectiveRole = resolveEffectiveRole(role, profile);
+  const defaultRoute = getDefaultRouteForRole(effectiveRole);
+
   // 2. Profile or role failed to resolve -> show clean recovery UI instead of looping
-  const defaultRoute = getDefaultRouteForRole(role);
-  if (!profile || !role || !defaultRoute || profileError) {
+  if (!profile || !effectiveRole || !defaultRoute || profileError) {
+    const detailMessage = profileError
+      ? profileError
+      : !effectiveRole
+      ? 'No role assigned'
+      : `Unmapped role: "${effectiveRole}"`;
+
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-[#f4f9f6] p-6 text-center space-y-3">
         <p className="text-xs font-semibold text-red-700">
-          Signed in, but your DWCC profile could not be resolved (
-          {role || profileError || 'No role assigned'}).
+          Signed in, but your DWCC profile could not be resolved ({detailMessage}).
         </p>
         <button
           type="button"
@@ -87,23 +115,28 @@ export default function PageGuard({ allowedRoles = [], children }) {
 
   // 4. Role-Based Access Control (BP-07) with normalized matching
   if (allowedRoles.length > 0) {
-    const userRoleLower = role.toLowerCase();
+    const userRoleLower = effectiveRole.toLowerCase();
     const isAllowed = allowedRoles.some((allowed) => {
-      const allowedLower = allowed.toLowerCase();
-      if (allowedLower.includes('officer') && userRoleLower.includes('officer')) return true;
+      const allowedLower = String(allowed || '').trim().toLowerCase();
+      if (!allowedLower) return false;
       if (
-        (allowedLower.includes('isso') || allowedLower.includes('system')) &&
-        (userRoleLower.includes('isso') || userRoleLower.includes('system'))
+        allowedLower.includes('department officer') &&
+        userRoleLower.includes('department officer')
       ) {
         return true;
       }
       if (
-        (allowedLower.includes('admin') ||
-          allowedLower.includes('office') ||
-          allowedLower.includes('personnel')) &&
-        (userRoleLower.includes('admin') ||
-          userRoleLower.includes('office') ||
-          userRoleLower.includes('personnel'))
+        allowedLower.includes('isso system admin') &&
+        (userRoleLower.includes('isso system admin'))
+      ) {
+        return true;
+      }
+      if (
+        (allowedLower.includes('admin personnel') ||
+          allowedLower.includes('admin office')) &&
+        (userRoleLower.includes('admin personnel') ||
+          userRoleLower.includes('admin office') ||
+          userRoleLower.includes('admin'))
       ) {
         return true;
       }

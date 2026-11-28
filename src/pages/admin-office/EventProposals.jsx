@@ -12,13 +12,18 @@ import {
   Users,
   Clock,
 } from 'lucide-react';
-import { supabase } from '../../lib/supabaseClient';
+import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 import { ADMIN_NAV_ITEMS } from './Overview';
 
 const normalizeSchoolYear = (sy) =>
   String(sy || '').replace(/\s*[–—-]\s*/g, '-').trim();
+
+const formatDisplaySY = (sy = '') => {
+  const clean = normalizeSchoolYear(sy);
+  return clean.includes('-') ? clean.replace('-', ' – ') : clean;
+};
 
 function parseLocalDate(dateStr) {
   if (!dateStr) return null;
@@ -56,21 +61,30 @@ function matchesSemesterWindow(dateStr, schoolYear, semester) {
   const dt = parseLocalDate(dateStr);
   if (!dt) return true;
 
-  const [startYearStr, endYearStr] = normalizeSchoolYear(schoolYear).split('-');
+  const targetSY = normalizeSchoolYear(schoolYear);
+  const targetSem = String(semester || '').trim();
+
+  if (!targetSY && !targetSem) return true;
+
+  const [startYearStr, endYearStr] = targetSY.split('-');
   const startYear = Number(startYearStr);
   const endYear = Number(endYearStr);
   if (!startYear || !endYear) return true;
 
   const year = dt.getFullYear();
   const month = dt.getMonth() + 1;
+  const semLower = targetSem.toLowerCase();
 
-  if (semester === '1st Semester') {
+  if (!semLower) {
+    return year === startYear || year === endYear;
+  }
+  if (semLower.includes('1st')) {
     return year === startYear && month >= 7 && month <= 12;
   }
-  if (semester === '2nd Semester') {
+  if (semLower.includes('2nd')) {
     return year === endYear && month >= 1 && month <= 5;
   }
-  if (semester === 'Summer') {
+  if (semLower.includes('summer')) {
     return year === endYear && month >= 6 && month <= 7;
   }
   return true;
@@ -93,11 +107,14 @@ export default function EventProposals() {
   const { profile } = useAuth();
   const navigate = useNavigate();
 
-  // Header Academic Period State
-  const [schoolYear, setSchoolYear] = useState('2026-2027');
-  const [semester, setSemester] = useState('1st Semester');
+  // Academic term options and active top selection loaded from masterlists via getAcademicTerms
+  const [schoolYear, setSchoolYear] = useState('');
+  const [semester, setSemester] = useState('');
+  const [schoolYearOptions, setSchoolYearOptions] = useState([]);
+  const [semesterOptions, setSemesterOptions] = useState([]);
+  const [termsLoaded, setTermsLoaded] = useState(false);
 
-  // Live Supabase Data States
+  // Live Data States via Worker Proxy
   const [loading, setLoading] = useState(true);
   const [events, setEvents] = useState([]);
   const [departments, setDepartments] = useState([]);
@@ -120,163 +137,174 @@ export default function EventProposals() {
   const [savingStatus, setSavingStatus] = useState(false);
   const [feedbackBanner, setFeedbackBanner] = useState(null);
 
+  useEffect(() => {
+    let active = true;
+
+    async function loadAcademicTerms() {
+      try {
+        const res = await callProxy('getAcademicTerms', {
+          departmentId: profile?.department_id ?? 0,
+        });
+        const termData = res?.data || res || {};
+        const years = Array.isArray(termData.schoolYears)
+          ? termData.schoolYears
+          : [];
+        const sems = Array.isArray(termData.semesters)
+          ? termData.semesters
+          : [];
+
+        if (!active) return;
+        setSchoolYearOptions(years);
+        setSemesterOptions(sems);
+        setSchoolYear(
+          normalizeSchoolYear(termData.activeSchoolYear || years[0] || '')
+        );
+        setSemester(String(termData.activeSemester || sems[0] || '').trim());
+      } catch {
+        if (!active) return;
+        setSchoolYearOptions([]);
+        setSemesterOptions([]);
+      } finally {
+        if (active) setTermsLoaded(true);
+      }
+    }
+
+    loadAcademicTerms();
+    return () => {
+      active = false;
+    };
+  }, [profile?.department_id]);
+
   const fetchProposalsData = useCallback(async () => {
     setLoading(true);
 
-    const [
-      { data: eventsData },
-      { data: deptsData },
-      { data: clearancesData },
-      { data: auditLogsData },
-    ] = await Promise.all([
-      supabase
-        .from('events')
-        .select(`
-          event_id,
-          title,
-          description,
-          organizing_department_id,
-          audience_scope,
-          max_registration_limit,
-          registration_deadline,
-          approval_status,
-          evaluation_unlocked,
-          created_at,
-          departments:organizing_department_id ( department_id, department_name, department_code ),
-          facility_clearances (
-            clearance_id,
-            venue_id,
-            event_date,
-            start_time,
-            end_time,
-            clearance_status,
-            remarks,
-            venues ( venue_name )
-          )
-        `)
-        .order('created_at', { ascending: false }),
-      supabase
-        .from('departments')
-        .select('department_id, department_name, department_code')
-        .order('department_name', { ascending: true }),
-      supabase
-        .from('facility_clearances')
-        .select('clearance_id, event_date, clearance_status'),
-      supabase
-        .from('audit_logs')
-        .select('action_performed')
-        .or(
-          'action_performed.ilike.EVENT_PUBLISHED|%,action_performed.ilike.EVENT_PROPOSAL_APPROVED|%'
-        ),
-    ]);
+    try {
+      const payload = await callProxy('getAdminEventProposals', {
+        schoolYear: normalizeSchoolYear(schoolYear),
+        semester,
+      });
 
-    const publishedIds = new Set();
-    const proposalApprovedIds = new Set();
-    (auditLogsData || []).forEach((log) => {
-      const parts = String(log.action_performed || '').split('|');
-      if (parts[0] === 'EVENT_PUBLISHED' && parts[1]) {
-        publishedIds.add(parts[1]);
-      }
-      if (parts[0] === 'EVENT_PROPOSAL_APPROVED' && parts[1]) {
-        proposalApprovedIds.add(parts[1]);
-      }
-    });
-
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    const normalizedEvents = (eventsData || []).map((ev) => {
-      const deptObj = Array.isArray(ev.departments)
-        ? ev.departments[0]
-        : ev.departments;
-      const clearances = Array.isArray(ev.facility_clearances)
-        ? ev.facility_clearances
-        : ev.facility_clearances
-        ? [ev.facility_clearances]
+      const eventsData = Array.isArray(payload?.events) ? payload.events : [];
+      const deptsData = Array.isArray(payload?.departments)
+        ? payload.departments
         : [];
-      const primaryFc =
-        clearances.find((c) => c.clearance_status === 'Approved') ||
-        clearances[0] ||
-        null;
-      const venueObj = Array.isArray(primaryFc?.venues)
-        ? primaryFc.venues[0]
-        : primaryFc?.venues;
+      const clearancesData = Array.isArray(payload?.clearances)
+        ? payload.clearances
+        : [];
+      const auditLogsData = Array.isArray(payload?.auditLogs)
+        ? payload.auditLogs
+        : [];
 
-      const isPublished = publishedIds.has(String(ev.event_id));
-      const isProposalApproved = proposalApprovedIds.has(String(ev.event_id));
-      const anchorDate = primaryFc?.event_date || ev.created_at;
+      const publishedIds = new Set();
+      const proposalApprovedIds = new Set();
+      auditLogsData.forEach((log) => {
+        const parts = String(log.action_performed || '').split('|');
+        if (parts[0] === 'EVENT_PUBLISHED' && parts[1]) {
+          publishedIds.add(parts[1]);
+        }
+        if (parts[0] === 'EVENT_PROPOSAL_APPROVED' && parts[1]) {
+          proposalApprovedIds.add(parts[1]);
+        }
+      });
 
-      const eventDt = parseLocalDate(primaryFc?.event_date);
-      const isPastEvent =
-        isPublished && eventDt && eventDt.getTime() < today.getTime();
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
 
-      let displayStatus = ev.approval_status;
-      if (isPastEvent) {
-        displayStatus = 'Completed';
-      } else if (isPublished) {
-        displayStatus = 'Published';
-      } else if (
-        ['Pending Queue', 'Pending Review'].includes(ev.approval_status) &&
-        isProposalApproved
-      ) {
-        displayStatus = 'Project Proposal Approved';
-      } else if (
-        ['Pending Queue', 'Pending Review', 'Pending'].includes(
-          ev.approval_status
-        )
-      ) {
-        displayStatus = 'Pending';
-      } else if (
-        ['Declined', 'Rejected'].includes(ev.approval_status)
-      ) {
-        displayStatus = 'Declined';
-      }
+      const normalizedEvents = eventsData.map((ev) => {
+        const deptObj = Array.isArray(ev.departments)
+          ? ev.departments[0]
+          : ev.departments;
+        const clearances = Array.isArray(ev.facility_clearances)
+          ? ev.facility_clearances
+          : ev.facility_clearances
+          ? [ev.facility_clearances]
+          : [];
+        const primaryFc =
+          clearances.find((c) => c.clearance_status === 'Approved') ||
+          clearances[0] ||
+          null;
+        const venueObj = Array.isArray(primaryFc?.venues)
+          ? primaryFc.venues[0]
+          : primaryFc?.venues;
 
-      return {
-        ...ev,
-        departmentName: deptObj?.department_name || 'Campus Organization',
-        departmentCode: deptObj?.department_code || '',
-        venueName: venueObj?.venue_name || 'Online / No Facility Required',
-        eventDate: primaryFc?.event_date || null,
-        startTime: primaryFc?.start_time || null,
-        endTime: primaryFc?.end_time || null,
-        hasFacilityRequest: clearances.length > 0,
-        facilityStatus: primaryFc?.clearance_status || null,
-        anchorDate,
-        isPublished,
-        displayStatus,
-      };
-    });
+        const isPublished = publishedIds.has(String(ev.event_id));
+        const isProposalApproved = proposalApprovedIds.has(String(ev.event_id));
+        const anchorDate = primaryFc?.event_date || ev.created_at;
 
-    // Count pending facility clearances for the active semester (for sidebar badges)
-    const pendingFacCount = (clearancesData || []).filter(
-      (fc) =>
-        fc.clearance_status === 'Pending Queue' &&
-        matchesSemesterWindow(fc.event_date, schoolYear, semester)
-    ).length;
+        const eventDt = parseLocalDate(primaryFc?.event_date);
+        const isPastEvent =
+          isPublished && eventDt && eventDt.getTime() < today.getTime();
 
-    setEvents(normalizedEvents);
-    setDepartments(deptsData || []);
-    setPendingFacilitiesCount(pendingFacCount);
-    setLastUpdatedAt(new Date());
-    setLoading(false);
+        let displayStatus = ev.approval_status;
+        if (isPastEvent) {
+          displayStatus = 'Completed';
+        } else if (isPublished) {
+          displayStatus = 'Published';
+        } else if (
+          ['Pending Queue', 'Pending Review'].includes(ev.approval_status) &&
+          isProposalApproved
+        ) {
+          displayStatus = 'Project Proposal Approved';
+        } else if (
+          ['Pending Queue', 'Pending Review', 'Pending'].includes(
+            ev.approval_status
+          )
+        ) {
+          displayStatus = 'Pending';
+        } else if (['Declined', 'Rejected'].includes(ev.approval_status)) {
+          displayStatus = 'Declined';
+        }
+
+        return {
+          ...ev,
+          departmentName: deptObj?.department_name || 'Campus Organization',
+          departmentCode: deptObj?.department_code || '',
+          venueName: venueObj?.venue_name || 'Online / No Facility Required',
+          eventDate: primaryFc?.event_date || null,
+          startTime: primaryFc?.start_time || null,
+          endTime: primaryFc?.end_time || null,
+          hasFacilityRequest: clearances.length > 0,
+          facilityStatus: primaryFc?.clearance_status || null,
+          anchorDate,
+          isPublished,
+          displayStatus,
+        };
+      });
+
+      const pendingFacCount = clearancesData.filter(
+        (fc) =>
+          fc.clearance_status === 'Pending Queue' &&
+          matchesSemesterWindow(fc.event_date, schoolYear, semester)
+      ).length;
+
+      setEvents(normalizedEvents);
+      setDepartments(deptsData);
+      setPendingFacilitiesCount(pendingFacCount);
+      setLastUpdatedAt(new Date());
+    } catch (err) {
+      setFeedbackBanner({
+        type: 'error',
+        text: `Failed to load event proposals: ${err?.message || 'Unknown error'}`,
+      });
+    } finally {
+      setLoading(false);
+    }
   }, [schoolYear, semester]);
 
   useEffect(() => {
+    if (!termsLoaded) return;
     fetchProposalsData();
-  }, [fetchProposalsData]);
+  }, [termsLoaded, fetchProposalsData]);
 
   // Reset pagination when filters change
   useEffect(() => {
     setCurrentPage(1);
   }, [searchQuery, selectedDeptId, selectedStatus, schoolYear, semester, pageSize]);
 
-// Semester-scoped Events: store all events throughout the selected semester
+  // Semester-scoped Events: store all events throughout the selected semester
   const semesterEvents = useMemo(
     () =>
       events.filter((ev) => {
-        // Always include events whose scheduled date falls in the active semester,
-        // or newly submitted proposals without a scheduled facility date yet
         if (!ev.eventDate) return true;
         return matchesSemesterWindow(ev.eventDate, schoolYear, semester);
       }),
@@ -349,6 +377,12 @@ export default function EventProposals() {
     [unapprovedEventsCount, pendingFacilitiesCount]
   );
 
+  const activeTermLabel = useMemo(() => {
+    const syLabel = schoolYear ? formatDisplaySY(schoolYear) : 'All School Years';
+    const semLabel = semester || 'All Semesters';
+    return `${syLabel} · ${semLabel}`;
+  }, [schoolYear, semester]);
+
   const openEditModal = (ev) => {
     setEditingEvent(ev);
     setNextStatusValue(
@@ -365,33 +399,16 @@ export default function EventProposals() {
 
   const handleSaveStatusUpdate = async (e) => {
     e.preventDefault();
-    if (!editingEvent) return;
+    if (!editingEvent || !profile?.user_id) return;
     setSavingStatus(true);
     setFeedbackBanner(null);
 
     try {
-      const dbApprovalStatus = nextStatusValue;
-      const { error: updErr } = await supabase
-        .from('events')
-        .update({ approval_status: dbApprovalStatus })
-        .eq('event_id', editingEvent.event_id);
-
-      if (updErr) throw updErr;
-
-      // Record stage transition in `audit_logs`
-      const logCode =
-        nextStatusValue === 'Project Proposal Approved'
-          ? 'EVENT_PROPOSAL_APPROVED'
-          : 'EVENT_STATUS_UPDATED';
-
-      if (profile?.user_id) {
-        await supabase.from('audit_logs').insert({
-          user_id: profile.user_id,
-          action_performed: `${logCode}|${editingEvent.event_id}|${nextStatusValue}${
-            adminNotes.trim() ? `|${adminNotes.trim()}` : ''
-          }`,
-        });
-      }
+      await callProxy('updateAdminEventProposalStatus', {
+        eventId: editingEvent.event_id,
+        nextStatus: nextStatusValue,
+        adminNotes: adminNotes.trim(),
+      });
 
       setFeedbackBanner({
         type: 'success',
@@ -404,7 +421,7 @@ export default function EventProposals() {
     } catch (err) {
       setFeedbackBanner({
         type: 'error',
-        text: `Failed to update status: ${err.message}`,
+        text: `Failed to update status: ${err?.message || 'Unknown error'}`,
       });
     } finally {
       setSavingStatus(false);
@@ -455,8 +472,12 @@ export default function EventProposals() {
           onChange={(e) => setSchoolYear(e.target.value)}
           className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
         >
-          <option value="2026-2027">2026 – 2027</option>
-          <option value="2025-2026">2025 – 2026</option>
+          <option value="">All School Years</option>
+          {schoolYearOptions.map((sy) => (
+            <option key={sy} value={sy}>
+              {formatDisplaySY(sy)}
+            </option>
+          ))}
         </select>
       </div>
 
@@ -471,9 +492,12 @@ export default function EventProposals() {
           onChange={(e) => setSemester(e.target.value)}
           className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
         >
-          <option value="1st Semester">1st Semester</option>
-          <option value="2nd Semester">2nd Semester</option>
-          <option value="Summer">Summer</option>
+          <option value="">All Semesters</option>
+          {semesterOptions.map((sem) => (
+            <option key={sem} value={sem}>
+              {sem}
+            </option>
+          ))}
         </select>
       </div>
       <button
@@ -501,7 +525,7 @@ export default function EventProposals() {
       footerTagline="DWCC · Campus-wide administration"
       queueSummary={{
         total: totalPendingApprovals,
-        eventsCount: unapprovedEventsCount
+        eventsCount: unapprovedEventsCount,
       }}
     >
       <div className="space-y-6">
@@ -539,7 +563,7 @@ export default function EventProposals() {
                   hour: 'numeric',
                   minute: '2-digit',
                 })}`
-              : 'Syncing with Supabase...'}
+              : 'Syncing...'}
           </span>
         </div>
 
@@ -642,7 +666,7 @@ export default function EventProposals() {
               </p>
             </div>
             <span className="text-[11px] font-medium text-gray-400">
-              All {semester} ({normalizeSchoolYear(schoolYear)}) events · Sorted by approval stage
+              {activeTermLabel} events · Sorted by approval stage
             </span>
           </div>
 
@@ -662,7 +686,7 @@ export default function EventProposals() {
                 {loading ? (
                   <tr>
                     <td colSpan="6" className="py-10 text-center text-gray-400">
-                      Loading event proposals from Supabase...
+                      Loading event proposals...
                     </td>
                   </tr>
                 ) : paginatedEvents.length === 0 ? (
@@ -814,8 +838,7 @@ export default function EventProposals() {
 
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-gray-400 px-1">
             <span>
-              Campus-wide review · School year {normalizeSchoolYear(schoolYear)} ·{' '}
-              {semester}
+              Campus-wide review · {activeTermLabel}
             </span>
             <span>
               {lastUpdatedAt
@@ -823,7 +846,7 @@ export default function EventProposals() {
                     hour: 'numeric',
                     minute: '2-digit',
                   })}`
-                : 'Syncing with Supabase...'}
+                : 'Syncing...'}
             </span>
           </div>
         </div>
@@ -904,7 +927,7 @@ export default function EventProposals() {
                     Project Proposal Approved (Proceed to Facility Clearance)
                   </option>
                   <option value="Approved">
-                    Approved (Unlock Event Setup & Publishing)
+                    Approved (Unlock Event Setup &amp; Publishing)
                   </option>
                   <option value="Rejected">Rejected</option>
                 </select>

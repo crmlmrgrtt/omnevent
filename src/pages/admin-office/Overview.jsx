@@ -9,7 +9,7 @@ import {
   Calendar,
   ArrowRight,
 } from 'lucide-react';
-import { supabase } from '../../lib/supabaseClient';
+import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 
@@ -30,6 +30,11 @@ export const ADMIN_NAV_ITEMS = [
 
 const normalizeSchoolYear = (sy) =>
   String(sy || '').replace(/\s*[–—-]\s*/g, '-').trim();
+
+const formatDisplaySY = (sy = '') => {
+  const clean = normalizeSchoolYear(sy);
+  return clean.includes('-') ? clean.replace('-', ' – ') : clean;
+};
 
 function parseLocalDate(dateStr) {
   if (!dateStr) return null;
@@ -81,22 +86,33 @@ function matchesSemesterWindow(dateStr, schoolYear, semester) {
   const dt = parseLocalDate(dateStr);
   if (!dt) return true;
 
-  const [startYearStr, endYearStr] = normalizeSchoolYear(schoolYear).split('-');
+  const targetSY = normalizeSchoolYear(schoolYear);
+  const targetSem = String(semester || '').trim();
+
+  if (!targetSY && !targetSem) return true;
+
+  const [startYearStr, endYearStr] = targetSY.split('-');
   const startYear = Number(startYearStr);
   const endYear = Number(endYearStr);
   if (!startYear || !endYear) return true;
 
   const year = dt.getFullYear();
   const month = dt.getMonth() + 1;
+  const semLower = targetSem.toLowerCase();
 
-  if (semester === '1st Semester') {
-    return year === startYear && month >= 7 && month <= 12;
+  if (!semLower) {
+    return year === startYear || year === endYear;
   }
-  if (semester === '2nd Semester') {
-    return year === endYear && month >= 1 && month <= 5;
+  if (semLower.includes('1st')) {
+    return year === startYear && month >= 6 && month <= 11;
   }
-  if (semester === 'Summer') {
-    return year === endYear && month >= 6 && month <= 7;
+  if (semLower.includes('2nd')) {
+    return (
+      (year === startYear && month === 12) || (year === endYear && month >= 1 && month <= 3)
+    );
+  }
+  if (semLower.includes('summer')) {
+    return year === endYear && month >= 4 && month <= 6;
   }
   return true;
 }
@@ -105,169 +121,178 @@ export default function AdminOverview() {
   const { profile } = useAuth();
   const navigate = useNavigate();
 
-  // Header Academic Period State
-  const [schoolYear, setSchoolYear] = useState('2026-2027');
-  const [semester, setSemester] = useState('1st Semester');
+  // Academic term options and active top selection loaded from masterlists via getAcademicTerms
+  const [schoolYear, setSchoolYear] = useState('');
+  const [semester, setSemester] = useState('');
+  const [schoolYearOptions, setSchoolYearOptions] = useState([]);
+  const [semesterOptions, setSemesterOptions] = useState([]);
+  const [termsLoaded, setTermsLoaded] = useState(false);
 
-  // Live Supabase Data States
+  // Live Data States via Worker Proxy
   const [loading, setLoading] = useState(true);
   const [allEvents, setAllEvents] = useState([]);
   const [allClearances, setAllClearances] = useState([]);
   const [lastUpdatedAt, setLastUpdatedAt] = useState(null);
 
+  useEffect(() => {
+    let active = true;
+
+    async function loadAcademicTerms() {
+      try {
+        const res = await callProxy('getAcademicTerms', {
+          departmentId: profile?.department_id ?? 0,
+        });
+        const termData = res?.data || res || {};
+        const years = Array.isArray(termData.schoolYears)
+          ? termData.schoolYears
+          : [];
+        const sems = Array.isArray(termData.semesters)
+          ? termData.semesters
+          : [];
+
+        if (!active) return;
+        setSchoolYearOptions(years);
+        setSemesterOptions(sems);
+        setSchoolYear(
+          normalizeSchoolYear(termData.activeSchoolYear || years[0] || '')
+        );
+        setSemester(String(termData.activeSemester || sems[0] || '').trim());
+      } catch {
+        if (!active) return;
+        setSchoolYearOptions([]);
+        setSemesterOptions([]);
+      } finally {
+        if (active) setTermsLoaded(true);
+      }
+    }
+
+    loadAcademicTerms();
+    return () => {
+      active = false;
+    };
+  }, [profile?.department_id]);
+
   const fetchAdminOverview = useCallback(async () => {
     setLoading(true);
 
-    const [
-      { data: eventsData },
-      { data: clearancesData },
-      { data: auditLogsData },
-    ] = await Promise.all([
-      supabase
-        .from('events')
-        .select(`
-          event_id,
-          title,
-          audience_scope,
-          approval_status,
-          created_at,
-          departments:organizing_department_id ( department_name ),
-          facility_clearances (
-            clearance_id,
-            event_date,
-            start_time,
-            end_time,
-            clearance_status,
-            venues ( venue_name )
-          )
-        `)
-        .order('created_at', { ascending: false }),
-      supabase
-        .from('facility_clearances')
-        .select(`
-          clearance_id,
-          event_id,
-          venue_id,
-          event_date,
-          start_time,
-          end_time,
-          clearance_status,
-          venues ( venue_name ),
-          events (
-            event_id,
-            title,
-            organizing_department_id,
-            departments:organizing_department_id ( department_name )
-          )
-        `)
-        .order('event_date', { ascending: true }),
-      supabase
-        .from('audit_logs')
-        .select('action_performed')
-        .or(
-          'action_performed.ilike.EVENT_PUBLISHED|%,action_performed.ilike.EVENT_PROPOSAL_APPROVED|%'
-        ),
-    ]);
+    try {
+      const payload = await callProxy('getAdminOverview', {
+        schoolYear: normalizeSchoolYear(schoolYear),
+        semester,
+      });
 
-    const publishedIds = new Set();
-    const proposalApprovedIds = new Set();
-    (auditLogsData || []).forEach((log) => {
-      const parts = String(log.action_performed || '').split('|');
-      if (parts[0] === 'EVENT_PUBLISHED' && parts[1]) {
-        publishedIds.add(parts[1]);
-      }
-      if (parts[0] === 'EVENT_PROPOSAL_APPROVED' && parts[1]) {
-        proposalApprovedIds.add(parts[1]);
-      }
-    });
-
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    const normalizedEvents = (eventsData || []).map((ev) => {
-      const deptObj = Array.isArray(ev.departments)
-        ? ev.departments[0]
-        : ev.departments;
-      const clearances = Array.isArray(ev.facility_clearances)
-        ? ev.facility_clearances
-        : ev.facility_clearances
-        ? [ev.facility_clearances]
+      const eventsData = Array.isArray(payload?.events) ? payload.events : [];
+      const clearancesData = Array.isArray(payload?.clearances)
+        ? payload.clearances
         : [];
-      const primaryFc =
-        clearances.find((c) => c.clearance_status === 'Approved') ||
-        clearances[0] ||
-        null;
+      const auditLogsData = Array.isArray(payload?.auditLogs)
+        ? payload.auditLogs
+        : [];
 
-      const isPublished = publishedIds.has(String(ev.event_id));
-      const isProposalApproved = proposalApprovedIds.has(String(ev.event_id));
-      const anchorDate = primaryFc?.event_date || ev.created_at;
+      const publishedIds = new Set();
+      const proposalApprovedIds = new Set();
+      auditLogsData.forEach((log) => {
+        const parts = String(log.action_performed || '').split('|');
+        if (parts[0] === 'EVENT_PUBLISHED' && parts[1]) {
+          publishedIds.add(parts[1]);
+        }
+        if (parts[0] === 'EVENT_PROPOSAL_APPROVED' && parts[1]) {
+          proposalApprovedIds.add(parts[1]);
+        }
+      });
 
-      const eventDt = parseLocalDate(primaryFc?.event_date);
-      const isPastEvent =
-        isPublished && eventDt && eventDt.getTime() < today.getTime();
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
 
-      let displayStatus = ev.approval_status;
-      if (isPastEvent) {
-        displayStatus = 'Completed';
-      } else if (isPublished) {
-        displayStatus = 'Published';
-      } else if (
-        ev.approval_status === 'Project Proposal Approved' ||
-        (['Pending Queue', 'Pending Review', 'Pending'].includes(
-          ev.approval_status
-        ) &&
-          isProposalApproved)
-      ) {
-        displayStatus = 'Project Proposal Approved';
-      } else if (
-        ['Pending Queue', 'Pending Review', 'Pending'].includes(
-          ev.approval_status
-        )
-      ) {
-        displayStatus = 'Pending';
-      } else if (['Declined', 'Rejected'].includes(ev.approval_status)) {
-        displayStatus = 'Declined';
-      }
+      const normalizedEvents = eventsData.map((ev) => {
+        const deptObj = Array.isArray(ev.departments)
+          ? ev.departments[0]
+          : ev.departments;
+        const clearances = Array.isArray(ev.facility_clearances)
+          ? ev.facility_clearances
+          : ev.facility_clearances
+          ? [ev.facility_clearances]
+          : [];
+        const primaryFc =
+          clearances.find((c) => c.clearance_status === 'Approved') ||
+          clearances[0] ||
+          null;
 
-      return {
-        ...ev,
-        departmentName: deptObj?.department_name || 'Campus Organization',
-        eventDate: primaryFc?.event_date || null,
-        anchorDate,
-        isPublished,
-        displayStatus,
-      };
-    });
+        const isPublished = publishedIds.has(String(ev.event_id));
+        const isProposalApproved = proposalApprovedIds.has(String(ev.event_id));
+        const anchorDate = primaryFc?.event_date || ev.created_at;
 
-    const normalizedClearances = (clearancesData || []).map((fc) => {
-      const venueObj = Array.isArray(fc.venues) ? fc.venues[0] : fc.venues;
-      const evObj = Array.isArray(fc.events) ? fc.events[0] : fc.events;
-      const deptObj = Array.isArray(evObj?.departments)
-        ? evObj.departments[0]
-        : evObj?.departments;
+        const eventDt = parseLocalDate(primaryFc?.event_date);
+        const isPastEvent =
+          isPublished && eventDt && eventDt.getTime() < today.getTime();
 
-      return {
-        ...fc,
-        venueName: venueObj?.venue_name || 'Campus Venue',
-        eventTitle: evObj?.title || 'Department Event',
-        departmentName: deptObj?.department_name || 'Department',
-        timeRange: formatTimeRange(fc.start_time, fc.end_time),
-        displayStatus:
-          fc.clearance_status === 'Pending Queue'
-            ? 'Pending'
-            : fc.clearance_status,
-      };
-    });
+        let displayStatus = ev.approval_status;
+        if (isPastEvent) {
+          displayStatus = 'Completed';
+        } else if (isPublished) {
+          displayStatus = 'Published';
+        } else if (
+          ev.approval_status === 'Project Proposal Approved' ||
+          (['Pending Queue', 'Pending Review', 'Pending'].includes(
+            ev.approval_status
+          ) &&
+            isProposalApproved)
+        ) {
+          displayStatus = 'Project Proposal Approved';
+        } else if (
+          ['Pending Queue', 'Pending Review', 'Pending'].includes(
+            ev.approval_status
+          )
+        ) {
+          displayStatus = 'Pending';
+        } else if (['Declined', 'Rejected'].includes(ev.approval_status)) {
+          displayStatus = 'Declined';
+        }
 
-    setAllEvents(normalizedEvents);
-    setAllClearances(normalizedClearances);
-    setLastUpdatedAt(new Date());
-    setLoading(false);
-  }, []);
+        return {
+          ...ev,
+          departmentName: deptObj?.department_name || 'Campus Organization',
+          eventDate: primaryFc?.event_date || null,
+          anchorDate,
+          isPublished,
+          displayStatus,
+        };
+      });
+
+      const normalizedClearances = clearancesData.map((fc) => {
+        const venueObj = Array.isArray(fc.venues) ? fc.venues[0] : fc.venues;
+        const evObj = Array.isArray(fc.events) ? fc.events[0] : fc.events;
+        const deptObj = Array.isArray(evObj?.departments)
+          ? evObj.departments[0]
+          : evObj?.departments;
+
+        return {
+          ...fc,
+          venueName: venueObj?.venue_name || 'Campus Venue',
+          eventTitle: evObj?.title || 'Department Event',
+          departmentName: deptObj?.department_name || 'Department',
+          timeRange: formatTimeRange(fc.start_time, fc.end_time),
+          displayStatus:
+            fc.clearance_status === 'Pending Queue'
+              ? 'Pending'
+              : fc.clearance_status,
+        };
+      });
+
+      setAllEvents(normalizedEvents);
+      setAllClearances(normalizedClearances);
+      setLastUpdatedAt(new Date());
+    } catch (err) {
+      console.error('Failed to load admin overview:', err);
+    } finally {
+      setLoading(false);
+    }
+  }, [schoolYear, semester]);
 
   useEffect(() => {
+    if (!termsLoaded) return;
     fetchAdminOverview();
-  }, [fetchAdminOverview]);
+  }, [termsLoaded, fetchAdminOverview]);
 
   // Semester-scoped Events & Facility Clearances
   const semesterEvents = useMemo(
@@ -381,6 +406,12 @@ export default function AdminOverview() {
     []
   );
 
+  const activeTermLabel = useMemo(() => {
+    const syLabel = schoolYear ? formatDisplaySY(schoolYear) : 'All School Years';
+    const semLabel = semester || 'All Semesters';
+    return `${semLabel} (${syLabel})`;
+  }, [schoolYear, semester]);
+
   const headerSelectors = (
     <div className="flex items-center gap-5">
       <div>
@@ -392,8 +423,12 @@ export default function AdminOverview() {
           onChange={(e) => setSchoolYear(e.target.value)}
           className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
         >
-          <option value="2026-2027">2026 – 2027</option>
-          <option value="2025-2026">2025 – 2026</option>
+          <option value="">All School Years</option>
+          {schoolYearOptions.map((sy) => (
+            <option key={sy} value={sy}>
+              {formatDisplaySY(sy)}
+            </option>
+          ))}
         </select>
       </div>
 
@@ -408,9 +443,12 @@ export default function AdminOverview() {
           onChange={(e) => setSemester(e.target.value)}
           className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
         >
-          <option value="1st Semester">1st Semester</option>
-          <option value="2nd Semester">2nd Semester</option>
-          <option value="Summer">Summer</option>
+          <option value="">All Semesters</option>
+          {semesterOptions.map((sem) => (
+            <option key={sem} value={sem}>
+              {sem}
+            </option>
+          ))}
         </select>
       </div>
 
@@ -482,7 +520,7 @@ export default function AdminOverview() {
                   hour: 'numeric',
                   minute: '2-digit',
                 })}`
-              : 'Syncing with Supabase...'}
+              : 'Syncing...'}
           </span>
         </div>
 
@@ -611,7 +649,7 @@ export default function AdminOverview() {
                 ) : semesterEvents.length === 0 ? (
                   <tr>
                     <td colSpan="5" className="py-8 text-center text-gray-400">
-                      No events submitted yet for {semester} ({normalizeSchoolYear(schoolYear)}).
+                      No events submitted yet for {activeTermLabel}.
                     </td>
                   </tr>
                 ) : (

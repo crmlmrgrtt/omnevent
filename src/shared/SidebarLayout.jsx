@@ -17,7 +17,7 @@ export default function SidebarLayout({
     navItems.find((item) => location.pathname.startsWith(item.to)) || navItems[0];
 
   const fullName = profile
-    ? `${profile.first_name} ${profile.last_name}`
+    ? `${profile.fullname}`
     : 'DWCC User';
 
   const subtitle = profile?.dwcc_id_number

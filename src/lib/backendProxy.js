@@ -1,0 +1,249 @@
+const DEFAULT_TIMEOUT_MS = 20000;
+
+// ==========================================
+// INTERNAL TRANSPORT & RESPONSE HELPERS
+// ==========================================
+
+async function parseJsonSafe(response) {
+  const text = await response.text();
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { error: text };
+  }
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = DEFAULT_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    return await fetch(url, {
+      ...options,
+      credentials: options.credentials ?? 'same-origin',
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error('Request timed out. Please try again.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ==========================================
+// CORE PROXY & AUTHENTICATION FUNCTIONS
+// ==========================================
+
+export async function callProxy(action, payload = {}, options = {}) {
+  if (!action || typeof action !== 'string') {
+    throw new Error('A valid proxy action name is required.');
+  }
+
+  const response = await fetchWithTimeout(
+    '/api/proxy',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, payload }),
+    },
+    options.timeoutMs
+  );
+
+  const result = await parseJsonSafe(response);
+  if (!response.ok) {
+    const message =
+      result?.error ||
+      result?.message ||
+      (response.status === 401
+        ? 'Your session has expired. Please sign in again.'
+        : 'Proxy request failed.');
+    const error = new Error(message);
+    error.status = response.status;
+    throw error;
+  }
+
+  return result.data;
+}
+
+export async function loginWithProxy(email, password, options = {}) {
+  const response = await fetchWithTimeout(
+    '/api/auth/login',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password }),
+    },
+    options.timeoutMs
+  );
+
+  const result = await parseJsonSafe(response);
+  if (!response.ok) {
+    const error = new Error(result?.error || result?.message || 'Login failed.');
+    error.status = response.status;
+    throw error;
+  }
+
+  return result.profile;
+}
+
+export async function getSessionProfile(options = {}) {
+  try {
+    const response = await fetchWithTimeout(
+      '/api/auth/session',
+      { method: 'GET' },
+      options.timeoutMs
+    );
+    if (!response.ok) return null;
+    const result = await parseJsonSafe(response);
+    return result.profile || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function logoutWithProxy(options = {}) {
+  try {
+    await fetchWithTimeout(
+      '/api/auth/logout',
+      { method: 'POST' },
+      options.timeoutMs
+    );
+  } catch {
+    // Ignore network errors on logout so client session cleanup still proceeds
+  }
+}
+
+// ==========================================
+// LANDING PAGE / PUBLIC PROXY HELPERS
+// ==========================================
+
+export async function getPublicDepartments(options = {}) {
+  const data = await callProxy('getDepartments', {}, options);
+  return Array.isArray(data) ? data : [];
+}
+
+export async function getPublicLandingData(payload = {}, options = {}) {
+  return callProxy('getPublicLandingData', payload, options);
+}
+
+export async function verifyPublicCredential(payload = {}, options = {}) {
+  return callProxy('verifyPublicCredential', payload, options);
+}
+
+export async function signUpWithProxy(payload = {}, options = {}) {
+  return callProxy('signUp', payload, options);
+}
+
+export async function requestPasswordResetWithProxy(email, redirectTo, options = {}) {
+  return callProxy('resetPassword', { email, redirectTo }, options);
+}
+
+export async function submitAccountPetitionWithProxy(payload = {}, options = {}) {
+  return callProxy('submitAccountPetition', payload, options);
+}
+
+// ==========================================
+// OFFICER PORTAL PROXY HELPERS
+// ==========================================
+
+export async function getOfficerOverviewDashboard(payload = {}, options = {}) {
+  return callProxy('getOfficerOverviewDashboard', payload, options);
+}
+
+export async function getOfficerMasterlistRoster(payload = {}, options = {}) {
+  return callProxy('getOfficerMasterlistRoster', payload, options);
+}
+
+export async function getOfficerMasterlistHistory(payload = {}, options = {}) {
+  return callProxy('getOfficerMasterlistHistory', payload, options);
+}
+
+export async function saveOfficerMasterlist(payload = {}, options = {}) {
+  return callProxy('saveOfficerMasterlist', payload, options);
+}
+
+export async function getOfficerEventsDirectory(payload = {}, options = {}) {
+  return callProxy('getOfficerEventsDirectory', payload, options);
+}
+
+export async function getOfficerEventsList(payload = {}, options = {}) {
+  return callProxy('getOfficerEventsList', payload, options);
+}
+
+export async function cancelOfficerEvent(payload = {}, options = {}) {
+  return callProxy('cancelOfficerEvent', payload, options);
+}
+
+export async function getOfficerFacilitiesData(payload = {}, options = {}) {
+  return callProxy('getOfficerFacilitiesData', payload, options);
+}
+
+export async function submitOfficerFacilityRequest(payload = {}, options = {}) {
+  return callProxy('submitFacilityRequest', payload, options);
+}
+
+export async function requestOfficerFacilityReschedule(payload = {}, options = {}) {
+  return callProxy('requestFacilityReschedule', payload, options);
+}
+
+export async function getOfficerPublishEvents(payload = {}, options = {}) {
+  return callProxy('getOfficerPublishEvents', payload, options);
+}
+
+export async function getOfficerEventPublishSetup(payload = {}, options = {}) {
+  return callProxy('getEventPublishSetup', payload, options);
+}
+
+export async function saveOfficerEventPublishSetup(payload = {}, options = {}) {
+  return callProxy('saveEventPublishSetup', payload, options);
+}
+
+export async function getOfficerAttendanceEvents(payload = {}, options = {}) {
+  return callProxy('getOfficerAttendanceEvents', payload, options);
+}
+
+export async function getEventAttendanceConsole(payload = {}, options = {}) {
+  return callProxy('getEventAttendanceConsole', payload, options);
+}
+
+export async function checkInOfficerStudentAttendance(payload = {}, options = {}) {
+  return callProxy('checkInStudentAttendance', payload, options);
+}
+
+export async function unlockOfficerEventEvaluations(payload = {}, options = {}) {
+  return callProxy('unlockEventEvaluations', payload, options);
+}
+//======================================================
+// ISSO (Super Admin) — Overview & Alumni Petitions
+//======================================================  
+export function getIssoOverviewData(payload = {}, options = {}) {
+  return callProxy('getIssoOverviewData', payload, options);
+}
+
+export function getIssoAccountsDirectory(payload = {}, options = {}) {
+  return callProxy('getIssoAccountsDirectory', payload, options);
+}
+
+export function createIssoAccount(payload = {}, options = {}) {
+  return callProxy('createIssoAccount', payload, options);
+}
+
+export function updateIssoAccount(payload = {}, options = {}) {
+  return callProxy('updateIssoAccount', payload, options);
+}
+
+export function toggleIssoAccountStatus(payload = {}, option = {}) {
+  return callProxy('toggleIssoAccountStatus', payload, options);
+}
+
+export function getIssoPetitionsData(payload = {}, options = {}) {
+  return callProxy('getIssoPetitionsData', payload, options);
+}
+
+export function reviewIssoAccountPetition(payload = {}, options = {}) {
+  return callProxy('reviewIssoAccountPetition', payload, options);
+}

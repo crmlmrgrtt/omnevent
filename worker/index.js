@@ -1,0 +1,8054 @@
+import { createClient } from '@supabase/supabase-js';
+
+// ==========================================================
+// Constants & Configuration
+// ==========================================================
+const SESSION_COOKIE_NAME = 'omnevent_session';
+
+// Proxy actions allowed without an active authenticated session
+const PUBLIC_PROXY_ACTIONS = new Set([
+  'getDepartments',
+  'getPublicLandingData',
+  'verifyPublicCredential',
+  'signUp',
+  'verifySignUpOtp',
+  'resendSignUpOtp',
+  'resetPassword',
+  'submitAccountPetition',
+]);
+// Allowed campus facility operating window: 07:00 AM (420m) to 10:00 PM (1320m)
+const MIN_FACILITY_MINUTES = 7 * 60;  // 07:00 (7:00 AM)
+const MAX_FACILITY_MINUTES = 22 * 60; // 22:00 (10:00 PM)
+
+// Event statuses that permit live attendance check-ins and evaluation unlocks
+const ACTIVE_ATTENDANCE_STATUSES = new Set(['approved', 'published']);
+
+// ==========================================================
+// Helper Functions
+// (Internal utility functions — not HTTP routes or proxy actions)
+// ==========================================================
+
+// [HELPER] Formats a JSON Response with standard headers.
+function jsonResponse(body, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'Content-Type': 'application/json',
+      ...extraHeaders,
+    },
+  });
+}
+
+// [HELPER] Parses a Cookie header string into a key-value map.
+function parseCookies(cookieHeader = '') {
+  return cookieHeader
+    .split(';')
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .reduce((acc, pair) => {
+      const idx = pair.indexOf('=');
+      if (idx > -1) {
+        const rawVal = pair.slice(idx + 1).trim();
+        try {
+          acc[pair.slice(0, idx).trim()] = decodeURIComponent(rawVal);
+        } catch {
+          acc[pair.slice(0, idx).trim()] = rawVal;
+        }
+      }
+      return acc;
+    }, {});
+}
+
+// [HELPER] Builds the Set-Cookie header for an active session token.
+function buildSessionCookie(token, maxAgeSeconds = 60 * 60 * 24, isHttps = true) {
+  const securePart = isHttps ? '; Secure' : '';
+  return `${SESSION_COOKIE_NAME}=${encodeURIComponent(
+    token
+  )}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${maxAgeSeconds}${securePart}`;
+}
+
+// [HELPER] Builds a Set-Cookie header that clears/expires the session cookie.
+function clearSessionCookie(isHttps = true) {
+  const securePart = isHttps ? '; Secure' : '';
+  return `${SESSION_COOKIE_NAME}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0${securePart}`;
+}
+
+// [HELPER] Sanitizes user input for PostgREST .or() / .ilike() filter expressions.
+function sanitizeFilterValue(val = '') {
+  return String(val).replace(/[,%()*]/g, '').trim();
+}
+
+// [HELPER] Creates database (service role) and auth Supabase clients from env vars.
+function getSupabaseClients(env) {
+  const url = env.SUPABASE_URL;
+  const serviceKey = env.SUPABASE_SERVICE_ROLE_KEY;
+  const anonKey = env.SUPABASE_ANON_KEY;
+
+  const dbClient =
+    url && serviceKey
+      ? createClient(url, serviceKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      })
+      : null;
+
+  const authClient =
+    url && (anonKey || serviceKey)
+      ? createClient(url, anonKey || serviceKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      })
+      : null;
+
+  return { dbClient, authClient };
+}
+
+// [HELPER] Loads the public.users profile along with role and department metadata.
+async function resolveProfileByAuthUser(dbClient, authUser) {
+  if (!dbClient || !authUser) {
+    return {
+      profile: null,
+      debugError: 'Missing dbClient or authUser.',
+    };
+  }
+
+  let query = dbClient.from('users').select('*');
+  query = authUser.email
+    ? query.or(
+      `auth_user_id.eq.${sanitizeFilterValue(authUser.id)},email.ilike.${sanitizeFilterValue(authUser.email)}`
+    )
+    : query.eq('auth_user_id', authUser.id);
+
+  const { data: userRow, error } = await query.maybeSingle();
+  if (error) {
+    return {
+      profile: null,
+      debugError: `users query error: ${error.message}`,
+    };
+  }
+  if (!userRow) {
+    return {
+      profile: null,
+      debugError: `No row in public.users for auth_user_id=${authUser.id} or email=${authUser.email}`,
+    };
+  }
+
+  const [roleRes, deptRes] = await Promise.all([
+    userRow.role_id
+      ? dbClient
+        .from('roles')
+        .select('role_id, role_name')
+        .eq('role_id', userRow.role_id)
+        .maybeSingle()
+      : Promise.resolve({ data: null, error: null }),
+    userRow.department_id
+      ? dbClient
+        .from('departments')
+        .select('department_id, department_code, department_name')
+        .eq('department_id', userRow.department_id)
+        .maybeSingle()
+      : Promise.resolve({ data: null, error: null }),
+  ]);
+
+  const queryErrors = [
+    roleRes?.error ? `roles: ${roleRes.error.message}` : null,
+    deptRes?.error ? `departments: ${deptRes.error.message}` : null,
+  ].filter(Boolean);
+
+  const roleObj = roleRes?.data || null;
+  const deptObj = deptRes?.data || null;
+
+  return {
+    profile: {
+      ...userRow,
+      roles: roleObj,
+      departments: deptObj,
+      role_name: roleObj?.role_name || null,
+      department_code: deptObj?.department_code || null,
+    },
+    debugError: queryErrors.length ? queryErrors.join(' | ') : null,
+  };
+}
+
+// [HELPER] Extracts the session token from Bearer header or session cookie.
+function extractSessionToken(request) {
+  const authHeader = request.headers.get('Authorization') || '';
+  const cookies = parseCookies(request.headers.get('Cookie') || '');
+  return authHeader.startsWith('Bearer ')
+    ? authHeader.slice('Bearer '.length).trim()
+    : cookies[SESSION_COOKIE_NAME] || '';
+}
+
+// [HELPER] Verifies the request's Bearer/cookie token and returns the authenticated profile.
+async function getAuthenticatedSession(request, env) {
+  const { dbClient, authClient } = getSupabaseClients(env);
+  if (!dbClient || !authClient) {
+    return { error: 'Server Supabase configuration is missing.', status: 500 };
+  }
+
+  const token = extractSessionToken(request);
+  if (!token) {
+    return { error: 'Unauthorized or missing session.', status: 401 };
+  }
+
+  const { data: authData, error: authErr } = await authClient.auth.getUser(token);
+  if (authErr || !authData?.user) {
+    return { error: 'Invalid or expired session.', status: 401 };
+  }
+
+  const { profile, debugError } = await resolveProfileByAuthUser(
+    dbClient,
+    authData.user
+  );
+  if (!profile) {
+    return { error: debugError || 'User profile not found.', status: 404 };
+  }
+
+  if (profile.account_status === 'Suspended') {
+    return { error: 'Account is suspended.', status: 403 };
+  }
+
+  return { profile, user: authData.user, dbClient, authClient, status: 200 };
+}
+
+// [HELPER] Checks whether a profile's role matches any allowed role keyword.
+function hasAllowedRole(profile, allowedKeywords = []) {
+  const roleLower = String(profile?.role_name || '').trim().toLowerCase();
+  if (!roleLower) return false;
+  return allowedKeywords.some((kw) => roleLower.includes(kw.toLowerCase()));
+}
+
+// [HELPER] Checks whether a profile belongs to ISSO / Super Admin governance.
+function isIssoSuperAdmin(profile) {
+  const roleObj = Array.isArray(profile?.roles) ? profile.roles[0] : profile?.roles;
+  const roleName = String(profile?.role_name || roleObj?.role_name || '')
+    .trim()
+    .toLowerCase();
+  return [
+    'isso system admin',
+    'isso admin',
+    'isso',
+    'super admin',
+    'system admin',
+  ].includes(roleName);
+}
+
+// [HELPER] Counts total rows and rows older than the 5-year DPA cutoff for a table.
+async function countRetentionTableRows(dbClient, table, timestampColumn, cutoffIso) {
+  const [
+    { count: totalCount, error: totalErr },
+    { count: expiredCount, error: expiredErr },
+  ] = await Promise.all([
+    dbClient.from(table).select('*', { count: 'exact', head: true }),
+    dbClient
+      .from(table)
+      .select('*', { count: 'exact', head: true })
+      .lt(timestampColumn, cutoffIso),
+  ]);
+
+  if (totalErr) throw totalErr;
+  if (expiredErr) throw expiredErr;
+
+  return {
+    totalCount: Number(totalCount ?? 0),
+    expiredCount: Number(expiredCount ?? 0),
+  };
+}
+
+// [HELPER] Computes 5-year retention age metadata for a record timestamp.
+function buildRetentionMeta(dateValue, nowMs = Date.now()) {
+  const parsedMs = dateValue ? new Date(dateValue).getTime() : 0;
+  const fiveYearsMs = 5 * 365.25 * 24 * 60 * 60 * 1000;
+  const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
+
+  if (!parsedMs || Number.isNaN(parsedMs)) {
+    return {
+      age_label: '—',
+      retention_status: 'Within 5 years',
+      is_expired: false,
+      is_expiring_soon: false,
+      age_ms: 0,
+    };
+  }
+
+  const ageMs = Math.max(0, nowMs - parsedMs);
+  const totalMonths = Math.floor(ageMs / (30.4375 * 24 * 60 * 60 * 1000));
+  const years = Math.floor(totalMonths / 12);
+  const months = totalMonths % 12;
+  const ageLabel = years > 0 ? `${years}y ${months}m` : `${months}m`;
+
+  const cutoffMs = nowMs - fiveYearsMs;
+  const soonCutoffMs = cutoffMs + thirtyDaysMs;
+  const daysUntilExpiry = Math.max(
+    1,
+    Math.ceil((parsedMs + fiveYearsMs - nowMs) / (24 * 60 * 60 * 1000))
+  );
+
+  if (parsedMs <= cutoffMs) {
+    return {
+      age_label: ageLabel,
+      retention_status: 'Over 5 years',
+      is_expired: true,
+      is_expiring_soon: false,
+      age_ms: ageMs,
+    };
+  }
+
+  if (parsedMs <= soonCutoffMs) {
+    return {
+      age_label: ageLabel,
+      retention_status: `Expires in ${daysUntilExpiry}d`,
+      is_expired: false,
+      is_expiring_soon: true,
+      age_ms: ageMs,
+    };
+  }
+
+  return {
+    age_label: ageLabel,
+    retention_status: 'Within 5 years',
+    is_expired: false,
+    is_expiring_soon: false,
+    age_ms: ageMs,
+  };
+}
+
+// [HELPER] Normalizes school year strings (e.g., "2026 – 2027" -> "2026-2027").
+function normalizeSchoolYear(sy) {
+  return String(sy || '')
+    .replace(/\s*[–—-]\s*/g, '-')
+    .trim();
+}
+
+// [HELPER] Extracts and normalizes schoolYear and semester filter values from payload.
+function parseTermFilter(payload = {}) {
+  const rawSY = String(payload.schoolYear || payload.academicYear || '').trim();
+  const rawSem = String(payload.semester || '').trim();
+
+  return {
+    schoolYear: rawSY.toLowerCase() === 'all' ? '' : normalizeSchoolYear(rawSY),
+    semester: rawSem.toLowerCase() === 'all' ? '' : rawSem,
+  };
+}
+
+// [HELPER] Checks whether a masterlist row matches the target school year and semester.
+function matchesTerm(row, schoolYear, semester) {
+  const syOk = !schoolYear || normalizeSchoolYear(row?.school_year) === schoolYear;
+  const semOk =
+    !semester ||
+    String(row?.semester || '').trim().toLowerCase() === semester.toLowerCase();
+  return syOk && semOk;
+}
+
+// [HELPER] Resolves active masterlist metadata and available terms for a department or globally.
+async function resolveMasterlistTermContext(dbClient, departmentId = 0) {
+  const cleanDeptId = Number(departmentId || 0);
+  let deptRows = [];
+
+  if (cleanDeptId) {
+    const { data: dRows, error: dErr } = await dbClient
+      .from('masterlists')
+      .select('masterlist_id, department_id, school_year, semester, is_active, uploaded_at')
+      .eq('department_id', cleanDeptId)
+      .order('is_active', { ascending: false })
+      .order('uploaded_at', { ascending: false });
+
+    if (dErr) {
+      return { error: dErr.message, activeMasterlist: null, masterlists: [], availableSchoolYears: [], availableSemesters: [] };
+    }
+    deptRows = dRows ?? [];
+  }
+
+  const { data: globalRows, error: gErr } = await dbClient
+    .from('masterlists')
+    .select('masterlist_id, department_id, school_year, semester, is_active, uploaded_at')
+    .order('is_active', { ascending: false })
+    .order('uploaded_at', { ascending: false })
+    .limit(50);
+
+  if (gErr) {
+    return { error: gErr.message, activeMasterlist: null, masterlists: [], availableSchoolYears: [], availableSemesters: [] };
+  }
+
+  const activeDeptRow = deptRows.find((row) => Boolean(row.is_active)) || null;
+  const activeGlobalRow =
+    (globalRows || []).find((row) => Boolean(row.is_active)) ||
+    globalRows?.[0] ||
+    null;
+
+  const activeMasterlist =
+    activeDeptRow || activeGlobalRow || deptRows?.[0] || null;
+  const masterlists = deptRows.length > 0 ? deptRows : (globalRows ?? []);
+
+  const sourceForOptions = deptRows.length > 0 ? deptRows : (globalRows ?? []);
+  const availableSchoolYears = Array.from(
+    new Set(
+      sourceForOptions
+        .map((row) => normalizeSchoolYear(row?.school_year))
+        .filter(Boolean)
+    )
+  );
+  const availableSemesters = Array.from(
+    new Set(
+      sourceForOptions
+        .map((row) => String(row?.semester || '').trim())
+        .filter(Boolean)
+    )
+  );
+
+  return {
+    error: null,
+    activeMasterlist,
+    masterlists,
+    availableSchoolYears,
+    availableSemesters,
+  };
+}
+
+// [HELPER] Computes the immediately preceding academic semester/school year.
+function getPreviousTerm(schoolYear, semester) {
+  const cleanSY = normalizeSchoolYear(schoolYear);
+  const match = cleanSY.match(/^(\d{4})-(\d{4})$/);
+  const startYear = match ? Number(match[1]) : null;
+  const endYear = match ? Number(match[2]) : null;
+
+  if (semester === '2nd Semester') {
+    return { schoolYear: cleanSY, semester: '1st Semester' };
+  }
+  if (semester === 'Summer') {
+    return { schoolYear: cleanSY, semester: '2nd Semester' };
+  }
+  if (startYear && endYear) {
+    return {
+      schoolYear: `${startYear - 1}-${endYear - 1}`,
+      semester: '2nd Semester',
+    };
+  }
+  return { schoolYear: cleanSY, semester: '2nd Semester' };
+}
+
+// [HELPER] Returns an approximate start/end date range for a given school year and semester.
+function getTermDateRange(schoolYear, semester = '') {
+  const match = normalizeSchoolYear(schoolYear).match(/^(\d{4})-(\d{4})$/);
+  if (!match) return null;
+
+  const startYear = Number(match[1]);
+  const endYear = Number(match[2]);
+  const semLower = String(semester || '').trim().toLowerCase();
+
+  if (semLower.includes('1st')) {
+    return { startDate: `${startYear}-06-01`, endDate: `${startYear}-11-30` };
+  }
+  if (semLower.includes('2nd')) {
+    return { startDate: `${startYear}-12-01`, endDate: `${endYear}-03-31` };
+  }
+  if (semLower.includes('summer')) {
+    return { startDate: `${endYear}-04-01`, endDate: `${endYear}-06-30` };
+  }
+  return { startDate: `${startYear}-06-01`, endDate: `${endYear}-05-31` };
+}
+
+// [HELPER] Returns numeric semester rank (1st=1, 2nd=2, Summer=3).
+function getSemesterOrdinal(semester = '') {
+  const s = String(semester || '').trim().toLowerCase();
+  if (s.includes('1st')) return 1;
+  if (s.includes('2nd')) return 2;
+  if (s.includes('summer')) return 3;
+  return 0;
+}
+
+// [HELPER] Computes ordinal (startYear * 10 + semOrd) for the current calendar date.
+function getCurrentAcademicTermOrdinal(now = new Date()) {
+  const year = now.getFullYear();
+  const month = now.getMonth() + 1;
+  if (month >= 6 && month <= 11) return year * 10 + 1;
+  if (month === 12) return year * 10 + 2;
+  if (month >= 1 && month <= 3) return (year - 1) * 10 + 2;
+  return (year - 1) * 10 + 3;
+}
+
+// [HELPER] Returns true if the given schoolYear and semester have already passed.
+function isPastTerm(schoolYear = '', semester = '', now = new Date()) {
+  const cleanSY = normalizeSchoolYear(schoolYear);
+  const match = cleanSY.match(/^(\d{4})-(\d{4})$/);
+  const semOrd = getSemesterOrdinal(semester);
+  if (!match || !semOrd) return false;
+  const targetOrd = Number(match[1]) * 10 + semOrd;
+  return targetOrd < getCurrentAcademicTermOrdinal(now);
+}
+
+// [HELPER] Checks whether an event matches a school year and semester (explicit columns first, date range fallback).
+function eventMatchesTerm(ev, schoolYear, semester) {
+  const cleanSY = normalizeSchoolYear(schoolYear);
+  const cleanSem = String(semester || '').trim();
+
+  if (ev?.school_year || ev?.semester) {
+    const syMatch =
+      !cleanSY || normalizeSchoolYear(ev?.school_year) === cleanSY;
+    const semMatch =
+      !cleanSem ||
+      String(ev?.semester || '').trim().toLowerCase() === cleanSem.toLowerCase();
+    return syMatch && semMatch;
+  }
+
+  if (!cleanSY) return true;
+  const range = getTermDateRange(cleanSY, cleanSem);
+  if (!range) return true;
+
+  const clearances = Array.isArray(ev?.facility_clearances)
+    ? ev.facility_clearances
+    : ev?.facility_clearances
+      ? [ev.facility_clearances]
+      : [];
+
+  const candidateDates = [
+    ...clearances.map((fc) => String(fc?.event_date || '').slice(0, 10)),
+    String(ev?.created_at || '').slice(0, 10),
+  ].filter(Boolean);
+
+  if (candidateDates.length === 0) return false;
+  return candidateDates.some(
+    (dateStr) => dateStr >= range.startDate && dateStr <= range.endDate
+  );
+}
+
+// [HELPER] Splits department users into student records and excluded non-student IDs.
+function partitionDepartmentUsers(usersData = []) {
+  const students = [];
+  const excludedIds = [];
+
+  usersData.forEach((u) => {
+    const roleObj = Array.isArray(u.roles) ? u.roles[0] : u.roles;
+    const deptObj = Array.isArray(u.departments)
+      ? u.departments[0]
+      : u.departments;
+    const roleName = String(roleObj?.role_name || '').toLowerCase();
+    const isNonStudent =
+      roleName.includes('adviser') || roleName.includes('admin');
+
+    if (isNonStudent) {
+      if (u.dwcc_id_number) {
+        excludedIds.push(String(u.dwcc_id_number).trim().toLowerCase());
+      }
+      return;
+    }
+
+    students.push({
+      ...u,
+      departments: deptObj || null,
+      roles: roleObj || null,
+    });
+  });
+
+  return { students, excludedIds };
+}
+
+// [HELPER] Queries department masterlists filtered by optional term and entry inclusion.
+async function fetchDepartmentMasterlists(
+  dbClient,
+  { departmentId, schoolYear = '', semester = '', includeEntries = false }
+) {
+  const selectCols = includeEntries
+    ? `
+      masterlist_id,
+      department_id,
+      uploaded_by_officer_id,
+      school_year,
+      semester,
+      file_name,
+      is_active,
+      uploaded_at,
+      masterlist_entries ( entry_id, dwcc_id_number )
+    `
+    : `
+      masterlist_id,
+      department_id,
+      uploaded_by_officer_id,
+      school_year,
+      semester,
+      file_name,
+      is_active,
+      uploaded_at
+    `;
+
+  let query = dbClient
+    .from('masterlists')
+    .select(selectCols)
+    .eq('department_id', departmentId);
+
+  if (semester) {
+    query = query.eq('semester', semester);
+  }
+
+  const { data, error } = await query.order('uploaded_at', {
+    ascending: false,
+  });
+
+  if (error) {
+    return { error, masterlists: [] };
+  }
+
+  const filtered = (data || []).filter((row) =>
+    matchesTerm(row, schoolYear, semester)
+  );
+  return { error: null, masterlists: filtered };
+}
+
+// [HELPER] Resolves active or previous-term masterlists for a department roster query.
+async function resolveMasterlistsForScope(
+  dbClient,
+  { departmentId, schoolYear, semester, rosterScope = 'active' }
+) {
+  const scope = rosterScope === 'previous' ? 'previous' : 'active';
+  const targetTerm =
+    scope === 'previous'
+      ? getPreviousTerm(schoolYear, semester)
+      : {
+        schoolYear: normalizeSchoolYear(schoolYear),
+        semester: String(semester || '').trim(),
+      };
+
+  const { error, masterlists } = await fetchDepartmentMasterlists(dbClient, {
+    departmentId,
+    schoolYear: targetTerm.schoolYear,
+    semester: targetTerm.semester,
+  });
+
+  if (error) {
+    return { error, masterlists: [], targetTerm, scope };
+  }
+
+  const hasExplicitTerm = Boolean(targetTerm.schoolYear || targetTerm.semester);
+  const scopedMasterlists =
+    scope === 'previous'
+      ? masterlists.filter((m) => m.is_active === false)
+      : hasExplicitTerm
+        ? masterlists.filter((m) => m.is_active === true).slice(0, 1)
+        : masterlists.filter((m) => m.is_active === true);
+
+  return { error: null, masterlists: scopedMasterlists, targetTerm, scope };
+}
+
+// [HELPER] Formats separate first, middle, and last names into "Last Name, First Name Middle Name".
+function formatLastFirstMiddle({ firstName = '', middleName = '', lastName = '' } = {}) {
+  const first = String(firstName || '').trim().replace(/\s+/g, ' ');
+  const middle = String(middleName || '').trim().replace(/\s+/g, ' ');
+  const last = String(lastName || '').trim().replace(/\s+/g, ' ');
+
+  const givenAndMiddle = [first, middle].filter(Boolean).join(' ');
+  if (last && givenAndMiddle) {
+    return `${last}, ${givenAndMiddle}`;
+  }
+  return [last, givenAndMiddle].filter(Boolean).join(' ');
+}
+
+// [HELPER] Normalizes a person's name for case-, punctuation-, and comma-order-insensitive matching.
+function normalizePersonName(name = '') {
+  const cleaned = String(name)
+    .toLowerCase()
+    .replace(/\./g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleaned) return '';
+
+  const parts = cleaned.includes(',')
+    ? cleaned
+      .split(',')
+      .map((p) => p.trim())
+      .filter(Boolean)
+      .reverse()
+      .join(' ')
+      .split(' ')
+    : cleaned.split(' ');
+
+  return parts.filter(Boolean).sort().join(' ');
+}
+
+// [HELPER] Normalizes email addresses by trimming whitespace and lowercasing.
+function normalizeEmailValue(email = '') {
+  return String(email).trim().toLowerCase();
+}
+
+// [HELPER] Returns today's date in YYYY-MM-DD format using server local time.
+function getTodayDateStr() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+// [HELPER] Converts an HH:MM (or HH:MM:SS) string to minutes since midnight.
+function parseTimeMinutes(timeStr = '') {
+  const match = String(timeStr || '').trim().match(/^(\d{2}):(\d{2})(?::\d{2})?$/);
+  if (!match) return null;
+  const hours = Number(match[1]);
+  const mins = Number(match[2]);
+  if (hours < 0 || hours > 23 || mins < 0 || mins > 59) return null;
+  return hours * 60 + mins;
+}
+
+// [HELPER] Validates event creation payload, academic term, registration fee, and facility clearance payload.
+function validateEventCreationPayload(
+  payload = {},
+  venueRecord = null,
+  onlineVenueRecord = null
+) {
+  const ev = payload?.event || {};
+  const fr = payload?.facilityRequest || null;
+
+  const eventId = String(ev.event_id || '').trim();
+  const title = String(ev.title || '').trim();
+  const description = String(ev.description || '').trim();
+  const schoolYear = normalizeSchoolYear(ev.school_year || '');
+  const semester = String(ev.semester || '').trim();
+  const audienceScope = String(ev.audience_scope || '').trim();
+  const maxLimit = Number(ev.max_registration_limit);
+  const regDeadline = String(ev.registration_deadline || '').trim();
+
+  const isPaidEvent = Boolean(ev.is_paid_event);
+  const rawFee = ev.registration_fee;
+  let cleanFee = 0;
+
+  const isOnlineEvent =
+    String(fr?.clearance_status || '').trim() === 'No Approval Required' ||
+    (String(description).includes('[Modality: Online]') && !Number(fr?.venue_id));
+
+  if (
+    !eventId ||
+    !title ||
+    !description ||
+    !schoolYear ||
+    !semester ||
+    !audienceScope ||
+    !regDeadline
+  ) {
+    return { ok: false, error: 'All required event fields must be provided.' };
+  }
+
+  if (isPastTerm(schoolYear, semester)) {
+    return {
+      ok: false,
+      error: `Cannot create an event for ${semester} (${schoolYear}) because that term has already passed.`,
+    };
+  }
+
+  if (!Number.isInteger(maxLimit) || maxLimit <= 0) {
+    return { ok: false, error: 'Participant limit must be a positive whole number.' };
+  }
+
+  if (isPaidEvent) {
+    const feeNum = Number(rawFee);
+    if (!Number.isFinite(feeNum) || feeNum <= 0) {
+      return {
+        ok: false,
+        error: 'Paid events require a registration fee greater than 0.00.',
+      };
+    }
+    cleanFee = Number(feeNum.toFixed(2));
+  } else if (
+    rawFee !== undefined &&
+    rawFee !== null &&
+    String(rawFee).trim() !== ''
+  ) {
+    const feeNum = Number(rawFee);
+    if (!Number.isFinite(feeNum) || feeNum < 0) {
+      return {
+        ok: false,
+        error: 'Registration fee must be a valid non-negative number.',
+      };
+    }
+    cleanFee = Number(feeNum.toFixed(2));
+  }
+
+  if (Number.isNaN(new Date(regDeadline).getTime())) {
+    return { ok: false, error: 'Registration deadline is invalid.' };
+  }
+
+  const baseEvent = {
+    event_id: eventId,
+    title,
+    description,
+    school_year: schoolYear,
+    semester,
+    audience_scope: audienceScope,
+    max_registration_limit: maxLimit,
+    is_paid_event: isPaidEvent,
+    registration_fee: isPaidEvent ? cleanFee : 0,
+    registration_deadline: new Date(regDeadline).toISOString(),
+    approval_status: ev.approval_status || 'Pending',
+    evaluation_unlocked: Boolean(ev.evaluation_unlocked),
+  };
+
+  if (isOnlineEvent) {
+    const resolvedVenueId =
+      Number(fr?.venue_id) || Number(onlineVenueRecord?.venue_id) || null;
+    const eventDate =
+      String(fr?.event_date || '').trim() || getTodayDateStr();
+
+    return {
+      ok: true,
+      cleanEvent: baseEvent,
+      cleanFacilityRequest: {
+        venue_id: resolvedVenueId,
+        event_date: eventDate,
+        start_time: String(fr?.start_time || '08:00').trim(),
+        end_time: String(fr?.end_time || '17:00').trim(),
+        clearance_status: 'No Approval Required',
+        remarks:
+          String(fr?.remarks || '').trim() ||
+          'Online activity — tracked in schedule; no facility clearance required.',
+      },
+    };
+  }
+
+  const venueId = Number(fr?.venue_id);
+  const eventDate = String(fr?.event_date || '').trim();
+  const startTime = String(fr?.start_time || '').trim();
+  const endTime = String(fr?.end_time || '').trim();
+
+  if (!Number.isInteger(venueId) || venueId <= 0 || !eventDate || !startTime || !endTime) {
+    return {
+      ok: false,
+      error: 'Venue, event date, start time, and end time are required for campus facility events.',
+    };
+  }
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(eventDate)) {
+    return { ok: false, error: 'Event date must be in YYYY-MM-DD format.' };
+  }
+
+  if (eventDate < getTodayDateStr()) {
+    return {
+      ok: false,
+      error: 'Campus facility event date cannot be in the past.',
+    };
+  }
+
+  const startMins = parseTimeMinutes(startTime);
+  const endMins = parseTimeMinutes(endTime);
+  if (startMins === null || endMins === null) {
+    return { ok: false, error: 'Invalid start or end time format.' };
+  }
+
+  if (startMins < MIN_FACILITY_MINUTES || endMins > MAX_FACILITY_MINUTES) {
+    return {
+      ok: false,
+      error: 'Campus facility schedules are only allowed between 7:00 AM and 10:00 PM.',
+    };
+  }
+
+  if (endMins <= startMins) {
+    return { ok: false, error: 'End time must be later than start time.' };
+  }
+
+  if (!venueRecord) {
+    return { ok: false, error: 'Selected campus venue was not found.' };
+  }
+
+  const maxVenueCap = Number(venueRecord.max_capacity ?? venueRecord.capacity);
+  if (Number.isFinite(maxVenueCap) && maxVenueCap > 0 && maxLimit > maxVenueCap) {
+    return {
+      ok: false,
+      error: `Participant limit (${maxLimit}) must be less than or equal to ${venueRecord.venue_name}'s maximum capacity (${maxVenueCap}).`,
+    };
+  }
+
+  return {
+    ok: true,
+    cleanEvent: baseEvent,
+    cleanFacilityRequest: {
+      venue_id: venueId,
+      event_date: eventDate,
+      start_time: startTime,
+      end_time: endTime,
+      clearance_status: 'Draft',
+    },
+  };
+}
+
+// [HELPER] Validates passwords: at least 8 chars, at least 1 number, and at least 1 special character.
+function validateStrongPassword(password = '') {
+  const pwd = String(password || '');
+  if (pwd.length < 8) {
+    return 'Password must be at least 8 characters long.';
+  }
+  if (!/\d/.test(pwd)) {
+    return 'Password must contain at least one number.';
+  }
+  if (!/[^A-Za-z0-9]/.test(pwd)) {
+    return 'Password must contain at least one special character.';
+  }
+  return null;
+}
+
+function resolveResetPasswordRedirect(payload = {}, env = null) {
+  if (typeof payload?.redirectTo === 'string' && payload.redirectTo.trim()) {
+    return payload.redirectTo.trim();
+  }
+
+  if (
+    typeof env?.PASSWORD_RESET_REDIRECT_URL === 'string' &&
+    env.PASSWORD_RESET_REDIRECT_URL.trim()
+  ) {
+    return env.PASSWORD_RESET_REDIRECT_URL.trim();
+  }
+
+  const rawBase =
+    (typeof payload?.origin === 'string' && payload.origin.trim()) ||
+    (typeof env?.APP_URL === 'string' && env.APP_URL.trim()) ||
+    '';
+
+  if (rawBase) {
+    const cleanBase = rawBase.replace(/\/+$/, '');
+    return cleanBase.endsWith('/reset-password')
+      ? cleanBase
+      : `${cleanBase}/reset-password`;
+  }
+
+  return undefined;
+}
+
+// [HELPER] Creates a non-ISSO campus account via ISSO Admin API and logs the audit trail.
+async function createIssoAccount(
+  dbClient,
+  actorUser,
+  payload,
+  _ipAddress = null,
+  env = null
+) {
+  const dwccIdNumber = String(payload?.dwcc_id_number || '').trim();
+  const fullname = String(payload?.fullname || '').trim();
+  const email = String(payload?.email || '').trim().toLowerCase();
+  const roleId = Number(payload?.role_id);
+  const departmentId =
+    payload?.department_id === null ||
+      payload?.department_id === undefined ||
+      payload?.department_id === ''
+      ? null
+      : Number(payload.department_id);
+  const accountStatus =
+    payload?.account_status === 'Inactive' ? 'Inactive' : 'Active';
+  const rfidTagUid = payload?.rfid_tag_uid
+    ? String(payload.rfid_tag_uid).trim()
+    : null;
+  const rawPassword =
+    typeof payload?.password === 'string' ? payload.password : '';
+
+  if (!dwccIdNumber || !fullname || !email || !roleId) {
+    return jsonResponse(
+      { error: 'ID, full name, email, and role are required.' },
+      400
+    );
+  }
+
+  if (rawPassword) {
+    const pwdError = validateStrongPassword(rawPassword);
+    if (pwdError) {
+      return jsonResponse({ error: pwdError }, 400);
+    }
+  }
+
+  const { data: roleRow, error: roleErr } = await dbClient
+    .from('roles')
+    .select('role_id, role_name')
+    .eq('role_id', roleId)
+    .maybeSingle();
+
+  if (roleErr) throw roleErr;
+  if (!roleRow) {
+    return jsonResponse({ error: 'Selected role does not exist.' }, 400);
+  }
+
+  const normalizedRole = String(roleRow.role_name || '').trim().toLowerCase();
+  if (
+    normalizedRole === 'isso' ||
+    normalizedRole === 'admin' ||
+    normalizedRole === 'system admin' ||
+    normalizedRole === 'super admin' ||
+    normalizedRole.includes('isso')
+  ) {
+    return jsonResponse(
+      { error: 'Cannot create another ISSO System Admin account.' },
+      400
+    );
+  }
+
+  // Always create a Supabase Auth user so auth_user_id is populated and recovery links work
+  const authPasswordToUse = rawPassword || `${crypto.randomUUID()}!Aa1`;
+
+  const { data: authCreated, error: authCreateErr } =
+    await dbClient.auth.admin.createUser({
+      email,
+      password: authPasswordToUse,
+      email_confirm: true,
+      user_metadata: {
+        dwcc_id_number: dwccIdNumber,
+        fullname,
+        department_id: departmentId,
+        role_id: roleId,
+      },
+    });
+
+  if (authCreateErr) {
+    return jsonResponse({ error: authCreateErr.message }, 400);
+  }
+
+  const authUserId = authCreated?.user?.id || null;
+
+  const { data: insertedUser, error: insertErr } = await dbClient
+    .from('users')
+    .upsert(
+      {
+        auth_user_id: authUserId,
+        dwcc_id_number: dwccIdNumber,
+        fullname,
+        email,
+        department_id: departmentId,
+        role_id: roleId,
+        account_status: accountStatus,
+        rfid_tag_uid: rfidTagUid,
+      },
+      { onConflict: 'auth_user_id' }
+    )
+    .select(
+      'user_id, auth_user_id, dwcc_id_number, fullname, email, role_id, department_id, account_status, rfid_tag_uid'
+    )
+    .single();
+
+  if (insertErr) {
+    if (authUserId) {
+      await dbClient.auth.admin.deleteUser(authUserId).catch(() => null);
+    }
+    throw insertErr;
+  }
+
+  const isTargetRoleForPasswordPrompt =
+    !isIssoSuperAdmin(roleRow.role_name) &&
+    (normalizedRole.includes('adviser') ||
+      normalizedRole.includes('advisor') ||
+      normalizedRole.includes('officer') ||
+      normalizedRole.includes('student'));
+
+  let passwordPromptEmailSent = false;
+  let passwordPromptEmailError = null;
+
+  if (authUserId && isTargetRoleForPasswordPrompt) {
+    const mailResult = await sendPasswordRecoveryViaGmail(dbClient, {
+      email,
+      fullname,
+      redirectTo: resolveResetPasswordRedirect(payload, env),
+      isNewAccount: true,
+    });
+    passwordPromptEmailSent = mailResult.sent;
+    passwordPromptEmailError = mailResult.error;
+  }
+
+  await dbClient.from('audit_logs').insert({
+    user_id: actorUser?.user_id ?? null,
+    action_performed: `ISSO_ACCOUNT_CREATED|${insertedUser.user_id}|${dwccIdNumber}|${email}|PWD_${rawPassword ? 'SET' : 'TEMP_GENERATED'
+      }|MAIL_${passwordPromptEmailSent ? 'SENT' : 'SKIPPED_OR_FAILED'}`.slice(
+        0,
+        255
+      ),
+  });
+
+  return jsonResponse({
+    data: {
+      ...insertedUser,
+      password_prompt_email_sent: passwordPromptEmailSent,
+      password_prompt_email_error: passwordPromptEmailError,
+    },
+  });
+}
+
+// [HELPER] Updates a campus account (self-edit or other account) and syncs password/email in Auth.
+async function updateIssoAccount(dbClient, actorUser, payload) {
+  const targetUserId = Number(payload?.user_id);
+  if (!targetUserId) {
+    return jsonResponse({ error: 'user_id is required.' }, 400);
+  }
+
+  const { data: existingUser, error: fetchErr } = await dbClient
+    .from('users')
+    .select(
+      'user_id, auth_user_id, dwcc_id_number, fullname, email, role_id, department_id, account_status, rfid_tag_uid'
+    )
+    .eq('user_id', targetUserId)
+    .maybeSingle();
+
+  if (fetchErr) throw fetchErr;
+  if (!existingUser) {
+    return jsonResponse({ error: 'Target account not found.' }, 404);
+  }
+
+  const isSelfEdit = Number(actorUser?.user_id) === Number(existingUser.user_id);
+  const fullname = String(payload?.fullname ?? '').trim();
+  const email = String(payload?.email ?? '').trim().toLowerCase();
+  const rawPassword =
+    typeof payload?.password === 'string' ? payload.password : '';
+
+  if (!fullname || !email) {
+    return jsonResponse(
+      { error: 'Full name and email are required.' },
+      400
+    );
+  }
+
+  if (rawPassword) {
+    const pwdError = validateStrongPassword(rawPassword);
+    if (pwdError) {
+      return jsonResponse({ error: pwdError }, 400);
+    }
+    if (!existingUser.auth_user_id) {
+      return jsonResponse(
+        {
+          error:
+            'This account does not have a linked Supabase Auth user yet, so its password cannot be updated automatically.',
+        },
+        400
+      );
+    }
+  }
+
+  const dwccIdNumber = isSelfEdit
+    ? existingUser.dwcc_id_number
+    : String(
+      payload?.dwcc_id_number ?? existingUser.dwcc_id_number ?? ''
+    ).trim();
+  const roleId = isSelfEdit
+    ? Number(existingUser.role_id)
+    : Number(payload?.role_id ?? existingUser.role_id);
+  const departmentId = isSelfEdit
+    ? existingUser.department_id
+    : payload?.department_id === null ||
+      payload?.department_id === undefined ||
+      payload?.department_id === ''
+      ? null
+      : Number(payload.department_id);
+  const accountStatus = isSelfEdit
+    ? existingUser.account_status
+    : payload?.account_status === 'Inactive'
+      ? 'Inactive'
+      : 'Active';
+  const rfidTagUid = isSelfEdit
+    ? existingUser.rfid_tag_uid
+    : payload?.rfid_tag_uid
+      ? String(payload.rfid_tag_uid).trim()
+      : null;
+
+  if (!isSelfEdit && (!dwccIdNumber || !roleId)) {
+    return jsonResponse({ error: 'ID and role are required.' }, 400);
+  }
+
+  if (existingUser.auth_user_id) {
+    const authUpdatePayload = {
+      email,
+      email_confirm: true,
+      user_metadata: {
+        dwcc_id_number: dwccIdNumber,
+        fullname,
+        department_id: departmentId,
+        role_id: roleId,
+      },
+    };
+
+    if (rawPassword) {
+      authUpdatePayload.password = rawPassword;
+    }
+
+    const { error: authUpdateErr } =
+      await dbClient.auth.admin.updateUserById(
+        existingUser.auth_user_id,
+        authUpdatePayload
+      );
+
+    if (authUpdateErr) {
+      return jsonResponse({ error: authUpdateErr.message }, 400);
+    }
+  }
+
+  const { data: updatedUser, error: updateErr } = await dbClient
+    .from('users')
+    .update({
+      dwcc_id_number: dwccIdNumber,
+      fullname,
+      email,
+      role_id: roleId,
+      department_id: departmentId,
+      account_status: accountStatus,
+      rfid_tag_uid: rfidTagUid,
+    })
+    .eq('user_id', targetUserId)
+    .select(
+      'user_id, auth_user_id, dwcc_id_number, fullname, email, role_id, department_id, account_status, rfid_tag_uid'
+    )
+    .single();
+
+  if (updateErr) throw updateErr;
+
+  const actionCode = rawPassword
+    ? 'ISSO_ACCOUNT_PASSWORD_RESET'
+    : 'ISSO_ACCOUNT_UPDATED';
+
+  await dbClient.from('audit_logs').insert({
+    user_id: actorUser?.user_id ?? null,
+    action_performed: `${actionCode}|${targetUserId}|${dwccIdNumber}|${isSelfEdit ? 'SELF' : 'ADMIN_ASSISTED'
+      }|PWD_${rawPassword ? 'UPDATED' : 'UNCHANGED'}`.slice(0, 255),
+  });
+
+  return jsonResponse({ data: updatedUser });
+}
+
+// [HELPER] Creates a new campus department via ISSO Admin API and logs the audit trail.
+async function createIssoDepartment(dbClient, actorUser, payload) {
+  const departmentCode = String(payload?.department_code || '')
+    .trim()
+    .toUpperCase();
+  const departmentName = String(payload?.department_name || '').trim();
+
+  if (!departmentCode || !departmentName) {
+    return jsonResponse(
+      { error: 'Department code and department name are required.' },
+      400
+    );
+  }
+
+  const { data: existingDept, error: lookupErr } = await dbClient
+    .from('departments')
+    .select('department_id, department_code, department_name')
+    .ilike('department_code', departmentCode)
+    .maybeSingle();
+
+  if (lookupErr) throw lookupErr;
+  if (existingDept) {
+    return jsonResponse(
+      { error: `Department code "${departmentCode}" already exists.` },
+      409
+    );
+  }
+
+  const { data: insertedDept, error: insertErr } = await dbClient
+    .from('departments')
+    .insert({
+      department_code: departmentCode,
+      department_name: departmentName,
+    })
+    .select('department_id, department_code, department_name')
+    .single();
+
+  if (insertErr) throw insertErr;
+
+  await dbClient.from('audit_logs').insert({
+    user_id: actorUser?.user_id ?? null,
+    action_performed: `ISSO_DEPARTMENT_CREATED|${insertedDept.department_id}|${departmentCode}|${departmentName}`.slice(
+      0,
+      255
+    ),
+  });
+
+  return jsonResponse({ data: insertedDept });
+}
+
+async function sendPasswordRecoveryViaGmail(dbClient, { email, fullname, redirectTo, isNewAccount = false }) {
+  const { data: linkData, error: linkErr } = await dbClient.auth.admin.generateLink({
+    type: 'recovery',
+    email,
+    options: redirectTo ? { redirectTo } : undefined,
+  });
+
+  if (linkErr) {
+    return { sent: false, error: linkErr.message };
+  }
+
+  const actionLink = linkData?.properties?.action_link;
+  if (!actionLink) {
+    return { sent: false, error: 'Failed to generate recovery link.' };
+  }
+
+  const { error: fnErr } = await dbClient.functions.invoke('send-reset-password', {
+    body: {
+      recipientEmail: email,
+      fullname,
+      resetLink: actionLink,
+      isNewAccount,
+    },
+  });
+
+  if (fnErr) {
+    return { sent: false, error: fnErr.message };
+  }
+
+  return { sent: true, error: null };
+}
+
+const ALLOWED_ACADEMIC_SEMESTERS = new Set([
+  '1st Semester',
+  '2nd Semester',
+  'Summer',
+]);
+
+// [HELPER] Normalizes and validates a YYYY-YYYY school year with consecutive years.
+function normalizeAcademicYearRange(raw) {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/[–—]/g, '-')
+    .replace(/\s+/g, '');
+
+  const match = cleaned.match(/^(\d{4})-(\d{4})$/);
+  if (!match) return null;
+
+  const startYear = Number(match[1]);
+  const endYear = Number(match[2]);
+  if (startYear < 2000 || startYear > 2100 || endYear !== startYear + 1) {
+    return null;
+  }
+
+  return `${startYear}-${endYear}`;
+}
+
+// [HELPER] Validates optional YYYY-MM-DD date values.
+function isValidAcademicDate(val) {
+  if (val === null || val === undefined || String(val).trim() === '') {
+    return true;
+  }
+  const str = String(val).trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(str)) return false;
+  const parsed = new Date(`${str}T00:00:00Z`);
+  return !Number.isNaN(parsed.getTime());
+}
+
+// [HELPER] Creates a new academic year row in public.academic_years and logs an audit trail.
+async function createAcademicYear(dbClient, actorUser, payload = {}) {
+  const schoolYear = normalizeAcademicYearRange(
+    payload?.school_year ??
+      payload?.schoolYear ??
+      (payload?.from_year && payload?.to_year
+        ? `${payload.from_year}-${payload.to_year}`
+        : '')
+  );
+
+  if (!schoolYear) {
+    return jsonResponse(
+      {
+        error:
+          'Valid school_year is required (e.g., "2026-2027" with consecutive start and end years).',
+      },
+      400
+    );
+  }
+
+  const rawSemester = String(
+    payload?.active_semester ?? payload?.activeSemester ?? '1st Semester'
+  ).trim();
+  const activeSemester = ALLOWED_ACADEMIC_SEMESTERS.has(rawSemester)
+    ? rawSemester
+    : null;
+
+  if (!activeSemester) {
+    return jsonResponse(
+      {
+        error:
+          'Invalid active_semester. Use "1st Semester", "2nd Semester", or "Summer".',
+      },
+      400
+    );
+  }
+
+  const startDate =
+    payload?.start_date && String(payload.start_date).trim()
+      ? String(payload.start_date).trim()
+      : null;
+  const endDate =
+    payload?.end_date && String(payload.end_date).trim()
+      ? String(payload.end_date).trim()
+      : null;
+
+  if (!isValidAcademicDate(startDate) || !isValidAcademicDate(endDate)) {
+    return jsonResponse(
+      { error: 'start_date and end_date must be valid YYYY-MM-DD dates.' },
+      400
+    );
+  }
+
+  if (startDate && endDate && startDate > endDate) {
+    return jsonResponse(
+      { error: 'start_date cannot be later than end_date.' },
+      400
+    );
+  }
+
+  const setActive = Boolean(payload?.is_active ?? payload?.isActive ?? true);
+
+  const { data: existingYear, error: lookupErr } = await dbClient
+    .from('academic_years')
+    .select('academic_year_id, school_year')
+    .eq('school_year', schoolYear)
+    .maybeSingle();
+
+  if (lookupErr) throw lookupErr;
+  if (existingYear) {
+    return jsonResponse(
+      { error: `Academic year "${schoolYear}" already exists.` },
+      409
+    );
+  }
+
+  if (setActive) {
+    const { error: deactivateErr } = await dbClient
+      .from('academic_years')
+      .update({ is_active: false })
+      .eq('is_active', true);
+
+    if (deactivateErr) throw deactivateErr;
+  }
+
+  const { data: insertedYear, error: insertErr } = await dbClient
+    .from('academic_years')
+    .insert({
+      school_year: schoolYear,
+      active_semester: activeSemester,
+      start_date: startDate,
+      end_date: endDate,
+      is_active: setActive,
+      created_by: actorUser?.user_id ?? null,
+    })
+    .select(
+      'academic_year_id, school_year, active_semester, start_date, end_date, is_active, created_by, created_at'
+    )
+    .single();
+
+  if (insertErr) throw insertErr;
+
+  await dbClient.from('audit_logs').insert({
+    user_id: actorUser?.user_id ?? null,
+    action_performed:
+      `ISSO_ACADEMIC_YEAR_CREATED|${insertedYear.academic_year_id}|${schoolYear}|${activeSemester}|ACTIVE_${
+        setActive ? 'YES' : 'NO'
+      }`.slice(0, 255),
+  });
+
+  return jsonResponse({ data: insertedYear });
+}
+
+/**
+- Ensures the caller is an authenticated adviser and resolves the department_id
+- they are allowed to access. Any adviser belonging to `targetDeptId` can access
+- all department data for that department.
+ */
+function resolveAdviserDepartmentScope(profile, payload, options = {}) {
+  const { requireDeptId = true } = options;
+
+  if (!hasAllowedRole(profile, ['adviser'])) {
+    return {
+      ok: false,
+      response: jsonResponse(
+        { error: 'Forbidden: Department Adviser access required.' },
+        403
+      ),
+    };
+  }
+
+  const adviserDeptId = Number(profile?.department_id || 0);
+  const requestedDeptId = Number(
+    payload?.department_id ?? payload?.departmentId ?? 0
+  );
+
+  // If the adviser has an assigned department, they can only access that department's data
+  if (adviserDeptId && requestedDeptId && requestedDeptId !== adviserDeptId) {
+    return {
+      ok: false,
+      response: jsonResponse(
+        {
+          error:
+            'Forbidden: Advisers can only access data for their own department.',
+        },
+        403
+      ),
+    };
+  }
+
+  const resolvedDeptId = adviserDeptId || requestedDeptId || 0;
+
+  if (requireDeptId && !resolvedDeptId) {
+    return {
+      ok: false,
+      response: jsonResponse(
+        { error: 'Adviser department is not assigned.' },
+        400
+      ),
+    };
+  }
+
+  return {
+    ok: true,
+    deptId: resolvedDeptId,
+    adviserDeptId,
+  };
+}
+
+function generateSixDigitOtp() {
+  const arr = new Uint32Array(1);
+  crypto.getRandomValues(arr);
+  return String(100000 + (arr[0] % 900000));
+}
+
+async function hashOtpValue(otp = '') {
+  const bytes = new TextEncoder().encode(String(otp).trim());
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+async function issueAndSendSignUpOtp(
+  dbClient,
+  { email, dwccIdNumber = '', fullname = '' }
+) {
+  const cleanEmail = normalizeEmailValue(email);
+  const otp = generateSixDigitOtp();
+  const otpHash = await hashOtpValue(otp);
+  const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+
+  await dbClient
+    .from('signup_otps')
+    .update({ used_at: new Date().toISOString() })
+    .eq('email', cleanEmail)
+    .is('used_at', null);
+
+  const { error: insertErr } = await dbClient.from('signup_otps').insert({
+    email: cleanEmail,
+    dwcc_id_number: dwccIdNumber || null,
+    otp_hash: otpHash,
+    expires_at: expiresAt,
+  });
+
+  if (insertErr) {
+    return { sent: false, error: `Failed to store OTP: ${insertErr.message}` };
+  }
+
+  const { error: fnErr } = await dbClient.functions.invoke('send-signup-otp', {
+    body: {
+      recipientEmail: cleanEmail,
+      fullname: fullname || 'DWCC Student',
+      otp,
+      expiresInMinutes: 15,
+    },
+  });
+
+  if (fnErr) {
+    return { sent: false, error: `Failed to send OTP email: ${fnErr.message}` };
+  }
+
+  return { sent: true, error: null };
+}
+
+// ==========================================================
+// Public Proxy Action Handler (No Session Required)
+// ==========================================================
+async function handlePublicAction(
+  action,
+  payload,
+  { dbClient, authClient, env = null }
+) {
+  if (!dbClient) {
+    return jsonResponse({ error: 'Database client is not configured.' }, 500);
+  }
+
+  if (action === 'getDepartments') {
+    const { data, error } = await dbClient
+      .from('departments')
+      .select('department_id, department_code, department_name')
+      .order('department_code', { ascending: true });
+
+    if (error) {
+      return jsonResponse(
+        { error: `Failed to load departments: ${error.message}` },
+        500
+      );
+    }
+    return jsonResponse({ data: data ?? [] });
+  }
+
+  if (action === 'getPublicLandingData') {
+    const { data: departments, error: deptErr } = await dbClient
+      .from('departments')
+      .select('department_id, department_code, department_name')
+      .order('department_name', { ascending: true });
+
+    if (deptErr) {
+      return jsonResponse(
+        { error: `Failed to load landing data: ${deptErr.message}` },
+        500
+      );
+    }
+    return jsonResponse({ data: { departments: departments ?? [] } });
+  }
+
+  if (action === 'verifyPublicCredential') {
+    const code = String(payload?.code || payload?.query || '').trim();
+    if (!code) {
+      return jsonResponse(
+        { error: 'A certificate code or event ID is required.' },
+        400
+      );
+    }
+
+    const { data: cert } = await dbClient
+      .from('issued_certificates')
+      .select(
+        `
+        certificate_id,
+        certificate_code,
+        issued_at,
+        users ( fullname, dwcc_id_number ),
+        events (
+          event_id,
+          title,
+          departments:organizing_department_id ( department_name, department_code )
+        )
+      `
+      )
+      .ilike('certificate_code', code)
+      .maybeSingle();
+
+    if (cert) {
+      return jsonResponse({
+        data: { kind: 'certificate', type: 'certificate', valid: true, record: cert },
+      });
+    }
+
+    const { data: ev } = await dbClient
+      .from('events')
+      .select(
+        `
+        event_id,
+        title,
+        approval_status,
+        audience_scope,
+        departments:organizing_department_id ( department_name, department_code )
+      `
+      )
+      .ilike('event_id', code)
+      .maybeSingle();
+
+    if (ev) {
+      return jsonResponse({
+        data: { kind: 'event', type: 'event', valid: true, record: ev },
+      });
+    }
+
+    return jsonResponse(
+      { error: 'No matching certificate or event record found.' },
+      404
+    );
+  }
+
+  if (action === 'signUp') {
+    if (!authClient || !dbClient) {
+      return jsonResponse(
+        { error: 'Auth or database client is not configured.' },
+        500
+      );
+    }
+
+    const dwccIdNumber = String(
+      payload?.dwcc_id_number ?? payload?.dwccId ?? ''
+    ).trim();
+    const firstName = String(
+      payload?.first_name ?? payload?.firstName ?? ''
+    ).trim();
+    const middleName = String(
+      payload?.middle_name ?? payload?.middleName ?? ''
+    ).trim();
+    const lastName = String(
+      payload?.last_name ?? payload?.lastName ?? ''
+    ).trim();
+    const rawFullname = String(
+      payload?.fullname ?? payload?.fullName ?? ''
+    ).trim();
+    const fullname =
+      rawFullname ||
+      formatLastFirstMiddle({ firstName, middleName, lastName });
+
+    const email = normalizeEmailValue(payload?.email || '');
+    const password = String(payload?.password || '');
+    const rawDeptId = payload?.department_id ?? payload?.departmentId ?? null;
+    const departmentId =
+      rawDeptId !== null && rawDeptId !== '' ? Number(rawDeptId) : null;
+
+    if (!email || !password || !dwccIdNumber || !fullname) {
+      return jsonResponse(
+        { error: 'Full name, DWCC ID, email, and password are required.' },
+        400
+      );
+    }
+
+    if (!email.endsWith('@dwcc.edu.ph')) {
+      return jsonResponse(
+        { error: 'Registration requires an official @dwcc.edu.ph email address.' },
+        400
+      );
+    }
+
+    const { data: entries, error: entryErr } = await dbClient
+      .from('masterlist_entries')
+      .select(
+        'entry_id, masterlist_id, dwcc_id_number, full_name, email, verification_status'
+      )
+      .ilike('dwcc_id_number', dwccIdNumber);
+
+    if (entryErr) {
+      return jsonResponse(
+        { error: `Failed to verify masterlist record: ${entryErr.message}` },
+        500
+      );
+    }
+
+    if (!entries || entries.length === 0) {
+      return jsonResponse(
+        {
+          error:
+            'Your DWCC ID was not found in any student masterlist. Please contact your department officer.',
+        },
+        403
+      );
+    }
+
+    const masterlistIds = Array.from(
+      new Set(entries.map((e) => e.masterlist_id).filter(Boolean))
+    );
+
+    const { data: lists, error: listErr } = await dbClient
+      .from('masterlists')
+      .select('masterlist_id, department_id, is_active, uploaded_at')
+      .in('masterlist_id', masterlistIds)
+      .order('is_active', { ascending: false })
+      .order('uploaded_at', { ascending: false });
+
+    if (listErr) {
+      return jsonResponse(
+        { error: `Failed to verify masterlist department: ${listErr.message}` },
+        500
+      );
+    }
+
+    const listById = new Map((lists || []).map((m) => [m.masterlist_id, m]));
+
+    const deptFilteredEntries = departmentId
+      ? entries.filter(
+        (e) => Number(listById.get(e.masterlist_id)?.department_id) === departmentId
+      )
+      : entries;
+
+    if (deptFilteredEntries.length === 0) {
+      return jsonResponse(
+        {
+          error:
+            'Your DWCC ID and selected department do not match any masterlist entry.',
+        },
+        403
+      );
+    }
+
+    const inputNameNorm = normalizePersonName(fullname);
+    const nameMatchedEntries = deptFilteredEntries.filter(
+      (e) => normalizePersonName(e.full_name) === inputNameNorm
+    );
+
+    if (nameMatchedEntries.length === 0) {
+      return jsonResponse(
+        {
+          error:
+            'Your full name does not match the masterlist record for this DWCC ID.',
+        },
+        403
+      );
+    }
+
+    const finalMatchedEntries = nameMatchedEntries.filter((e) => {
+      const entryEmail = normalizeEmailValue(e.email || '');
+      return !entryEmail || entryEmail === email;
+    });
+
+    if (finalMatchedEntries.length === 0) {
+      return jsonResponse(
+        {
+          error:
+            'Your email address does not match the email recorded on the masterlist.',
+        },
+        403
+      );
+    }
+
+    finalMatchedEntries.sort((a, b) => {
+      const aActive = listById.get(a.masterlist_id)?.is_active ? 1 : 0;
+      const bActive = listById.get(b.masterlist_id)?.is_active ? 1 : 0;
+      return bActive - aActive;
+    });
+    const matchedEntry = finalMatchedEntries[0];
+
+    const resolvedDepartmentId =
+      departmentId ?? listById.get(matchedEntry.masterlist_id)?.department_id ?? null;
+
+    const { data: signUpData, error: signUpErr } = await authClient.auth.signUp({
+      email,
+      password,
+      options: {
+        data: {
+          dwcc_id_number: dwccIdNumber,
+          fullname,
+          first_name: firstName || null,
+          middle_name: middleName || null,
+          last_name: lastName || null,
+          department_id: resolvedDepartmentId,
+          account_status: 'Pending',
+        },
+      },
+    });
+
+    if (signUpErr) {
+      return jsonResponse({ error: signUpErr.message }, 400);
+    }
+
+    if (matchedEntry?.entry_id) {
+      const updateFields = { verification_status: 'Matched' };
+      if (!normalizeEmailValue(matchedEntry.email || '')) {
+        updateFields.email = email;
+      }
+      await dbClient
+        .from('masterlist_entries')
+        .update(updateFields)
+        .eq('entry_id', matchedEntry.entry_id);
+    }
+
+    const otpResult = await issueAndSendSignUpOtp(dbClient, {
+      email,
+      dwccIdNumber,
+      fullname,
+    });
+
+    if (!otpResult.sent) {
+      return jsonResponse(
+        {
+          error:
+            otpResult.error ||
+            'Account registered, but failed to send OTP email. Please try resending.',
+        },
+        500
+      );
+    }
+
+    return jsonResponse({
+      data: {
+        registered: true,
+        requiresOtp: true,
+        email,
+        fullname,
+        user: signUpData?.user || null,
+      },
+    });
+  }
+
+  if (action === 'verifySignUpOtp') {
+    if (!dbClient) {
+      return jsonResponse(
+        { error: 'Database client is not configured.' },
+        500
+      );
+    }
+
+    const email = normalizeEmailValue(payload?.email || '');
+    const otp = String(payload?.otp || '').trim();
+
+    if (!email || !otp) {
+      return jsonResponse({ error: 'Email and OTP are required.' }, 400);
+    }
+
+    const { data: otpRow, error: otpErr } = await dbClient
+      .from('signup_otps')
+      .select('otp_id, email, otp_hash, expires_at, used_at')
+      .eq('email', email)
+      .is('used_at', null)
+      .order('otp_id', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (otpErr) {
+      return jsonResponse(
+        { error: `Failed to verify OTP: ${otpErr.message}` },
+        500
+      );
+    }
+
+    if (!otpRow) {
+      return jsonResponse(
+        { error: 'No active OTP found for this email. Please request a new OTP.' },
+        400
+      );
+    }
+
+    if (new Date(otpRow.expires_at).getTime() < Date.now()) {
+      return jsonResponse(
+        { error: 'This OTP has expired. Please click Resend OTP for a new code.' },
+        400
+      );
+    }
+
+    const incomingHash = await hashOtpValue(otp);
+    if (incomingHash !== otpRow.otp_hash) {
+      return jsonResponse({ error: 'Invalid OTP code. Please try again.' }, 400);
+    }
+
+    await dbClient
+      .from('signup_otps')
+      .update({ used_at: new Date().toISOString() })
+      .eq('otp_id', otpRow.otp_id);
+
+    const { data: userRow } = await dbClient
+      .from('users')
+      .select('user_id, auth_user_id, email')
+      .ilike('email', email)
+      .maybeSingle();
+
+    if (userRow?.user_id) {
+      await dbClient
+        .from('users')
+        .update({ account_status: 'Active' })
+        .eq('user_id', userRow.user_id);
+    }
+
+    let authUserId = userRow?.auth_user_id || null;
+    if (!authUserId && dbClient.auth.admin?.listUsers) {
+      const { data: authList } = await dbClient.auth.admin.listUsers({
+        page: 1,
+        perPage: 1000,
+      });
+      const matchedAuthUser = authList?.users?.find(
+        (u) => normalizeEmailValue(u.email || '') === email
+      );
+      authUserId = matchedAuthUser?.id || null;
+    }
+
+    if (authUserId) {
+      const { error: confirmErr } = await dbClient.auth.admin.updateUserById(
+        authUserId,
+        { email_confirm: true }
+      );
+      if (confirmErr) {
+        return jsonResponse(
+          { error: `Failed to activate auth account: ${confirmErr.message}` },
+          400
+        );
+      }
+    }
+
+    await dbClient.from('audit_logs').insert({
+      user_id: userRow?.user_id ?? null,
+      action_performed: `SIGNUP_OTP_VERIFIED|${email}`.slice(0, 255),
+    });
+
+    return jsonResponse({
+      data: {
+        activated: true,
+        email,
+      },
+    });
+  }
+
+  if (action === 'resendSignUpOtp') {
+    if (!dbClient) {
+      return jsonResponse(
+        { error: 'Database client is not configured.' },
+        500
+      );
+    }
+
+    const email = normalizeEmailValue(payload?.email || '');
+    const dwccIdNumber = String(
+      payload?.dwcc_id_number ?? payload?.dwccId ?? ''
+    ).trim();
+
+    if (!email) {
+      return jsonResponse({ error: 'Email is required to resend OTP.' }, 400);
+    }
+
+    const otpResult = await issueAndSendSignUpOtp(dbClient, {
+      email,
+      dwccIdNumber,
+    });
+
+    if (!otpResult.sent) {
+      return jsonResponse(
+        { error: otpResult.error || 'Unable to resend OTP.' },
+        500
+      );
+    }
+
+    return jsonResponse({
+      data: {
+        sent: true,
+        email,
+      },
+    });
+  }
+  
+  if (action === 'resetPassword') {
+    const newPassword =
+      typeof payload?.password === 'string' ? payload.password : '';
+    const accessToken = String(payload?.accessToken || '').trim();
+    const authCode = String(payload?.code || '').trim();
+
+    // 1. Complete password reset using recovery token or PKCE code
+    if (newPassword || accessToken || authCode) {
+      if (!newPassword) {
+        return jsonResponse({ error: 'New password is required.' }, 400);
+      }
+
+      if (typeof validateStrongPassword === 'function') {
+        const pwdError = validateStrongPassword(newPassword);
+        if (pwdError) {
+          return jsonResponse({ error: pwdError }, 400);
+        }
+      }
+
+      let authUser = null;
+
+      if (accessToken) {
+        const { data: userData, error: userErr } =
+          await authClient.auth.getUser(accessToken);
+        if (userErr || !userData?.user) {
+          return jsonResponse(
+            { error: 'Invalid or expired recovery link. Please request a new one.' },
+            400
+          );
+        }
+        authUser = userData.user;
+      } else if (authCode && authClient?.auth?.exchangeCodeForSession) {
+        const { data: sessionData, error: codeErr } =
+          await authClient.auth.exchangeCodeForSession(authCode);
+        if (codeErr || !sessionData?.user) {
+          return jsonResponse(
+            { error: 'Invalid or expired recovery code. Please request a new one.' },
+            400
+          );
+        }
+        authUser = sessionData.user;
+      } else {
+        return jsonResponse(
+          { error: 'Missing recovery token. Please open the link from your email again.' },
+          400
+        );
+      }
+
+      const { error: updateErr } = await dbClient.auth.admin.updateUserById(
+        authUser.id,
+        {
+          password: newPassword,
+          email_confirm: true,
+        }
+      );
+
+      if (updateErr) {
+        return jsonResponse({ error: updateErr.message }, 400);
+      }
+
+      return jsonResponse({ data: { updated: true } });
+    }
+
+    // 2. Otherwise, send the password recovery email via Gmail SMTP
+    const email = String(payload?.email || '').trim().toLowerCase();
+    if (!email) {
+      return jsonResponse({ error: 'Email is required.' }, 400);
+    }
+
+    const { data: userRow, error: userErr } = await dbClient
+      .from('users')
+      .select('fullname, account_status')
+      .ilike('email', email)
+      .maybeSingle();
+
+    if (userErr) {
+      return jsonResponse({ error: userErr.message }, 500);
+    }
+
+    if (!userRow) {
+      return jsonResponse(
+        { error: 'No account found with that email address.' },
+        404
+      );
+    }
+
+    if (userRow.account_status === 'Inactive') {
+      return jsonResponse(
+        { error: 'This account is inactive. Submit an account reactivation petition first.' },
+        403
+      );
+    }
+
+    const redirectTo = resolveResetPasswordRedirect(payload, env);
+
+    const mailResult = await sendPasswordRecoveryViaGmail(dbClient, {
+      email,
+      fullname: userRow.fullname || 'DWCC User',
+      redirectTo,
+      isNewAccount: false,
+    });
+
+    if (!mailResult.sent) {
+      return jsonResponse(
+        { error: mailResult.error || 'Failed to send reset email.' },
+        400
+      );
+    }
+
+    return jsonResponse({ data: { sent: true } });
+  }
+
+  if (action === 'submitAccountPetition') {
+    const dwccIdNumber = String(
+      payload?.dwcc_id_number ?? payload?.dwccId ?? ''
+    ).trim();
+    const email = String(payload?.email || '').trim().toLowerCase();
+    const reason = String(payload?.reason || '').trim();
+
+    if (!dwccIdNumber || !email || !reason) {
+      return jsonResponse(
+        { error: 'DWCC ID, email, and reason are required.' },
+        400
+      );
+    }
+
+    const { data: userRow, error: userErr } = await dbClient
+      .from('users')
+      .select('user_id')
+      .eq('dwcc_id_number', dwccIdNumber)
+      .ilike('email', email)
+      .maybeSingle();
+
+    if (userErr) {
+      return jsonResponse({ error: userErr.message }, 500);
+    }
+
+    if (!userRow) {
+      return jsonResponse(
+        { error: 'No matching account found for that DWCC ID and email.' },
+        404
+      );
+    }
+
+    const { data: petition, error: petErr } = await dbClient
+      .from('account_petitions')
+      .insert({
+        user_id: userRow.user_id,
+        reason,
+        status: 'Pending',
+      })
+      .select()
+      .single();
+
+    if (petErr) {
+      return jsonResponse({ error: petErr.message }, 500);
+    }
+
+    return jsonResponse({ data: petition });
+  }
+
+  return jsonResponse({ error: `Unsupported public action: ${action}` }, 400);
+}
+
+// ==========================================================
+// Protected Proxy Action Handler (Session Required)
+// Order per role: ISSO -> Adviser -> Officers -> Students
+// ==========================================================
+async function handleProtectedAction(
+  action,
+  payload,
+  { dbClient, profile, user = null, request = null, env = null }
+) {
+  // Returns the currently authenticated user's profile
+  if (action === 'getMyProfile') {
+    return jsonResponse({ data: profile });
+  }
+
+  // Returns available school years and semesters from masterlists with the top item as active
+  if (action === 'getAcademicTerms') {
+    const requestedDeptId = Number(
+      payload?.departmentId ?? payload?.department_id ?? 0
+    );
+
+    let query = dbClient
+      .from('masterlists')
+      .select('school_year, semester, is_active, uploaded_at, masterlist_id')
+      .order('is_active', { ascending: false })
+      .order('uploaded_at', { ascending: false })
+      .order('masterlist_id', { ascending: false });
+
+    if (requestedDeptId > 0) {
+      query = query.eq('department_id', requestedDeptId);
+    }
+
+    const { data: rows, error: termErr } = await query;
+
+    if (termErr) {
+      return jsonResponse(
+        { error: `Failed to load academic terms: ${termErr.message}` },
+        500
+      );
+    }
+
+    const schoolYears = Array.from(
+      new Set(
+        (rows ?? [])
+          .map((r) => normalizeSchoolYear(r?.school_year))
+          .filter(Boolean)
+      )
+    );
+
+    const semesters = Array.from(
+      new Set(
+        (rows ?? [])
+          .map((r) => String(r?.semester || '').trim())
+          .filter(Boolean)
+      )
+    );
+
+    const safeSchoolYears =
+      schoolYears.length > 0 ? schoolYears : ['2026-2027', '2025-2026'];
+    const safeSemesters =
+      semesters.length > 0
+        ? semesters
+        : ['1st Semester', '2nd Semester', 'Summer'];
+
+    return jsonResponse({
+      data: {
+        schoolYears: safeSchoolYears,
+        semesters: safeSemesters,
+        activeSchoolYear: safeSchoolYears[0],
+        activeSemester: safeSemesters[0],
+      },
+    });
+  }
+
+  // Resolves active masterlist metadata and available terms
+  if (action === 'getActiveMasterlistTerm') {
+    const requestedDeptId = Number(payload?.departmentId ?? profile?.department_id ?? 0);
+    const termCtx = await resolveMasterlistTermContext(dbClient, requestedDeptId);
+
+    if (termCtx.error) {
+      return jsonResponse(
+        { error: `Failed to query masterlists: ${termCtx.error}` },
+        500
+      );
+    }
+
+    return jsonResponse({
+      data: {
+        activeMasterlist: termCtx.activeMasterlist,
+        masterlists: termCtx.masterlists,
+        availableSchoolYears: termCtx.availableSchoolYears,
+        availableSemesters: termCtx.availableSemesters,
+      },
+    });
+  }
+
+  // ==========================================================
+  // 1. ISSO (Super Admin) Functions
+  // ==========================================================
+
+  if (action === 'getSystemHealth') {
+    if (!isIssoSuperAdmin(profile)) {
+      return jsonResponse(
+        {
+          error:
+            'Forbidden: System health checks are restricted to ISSO System Admin.',
+        },
+        403
+      );
+    }
+
+    if (!dbClient) {
+      return jsonResponse(
+        { error: 'Server Supabase database client is not configured.' },
+        500
+      );
+    }
+
+    const startedAt = Date.now();
+    const checks = [];
+
+    const [usersCountRes, eventsCountRes, logsCountRes] = await Promise.all([
+      dbClient.from('users').select('*', { count: 'exact', head: true }),
+      dbClient.from('events').select('*', { count: 'exact', head: true }),
+      dbClient.from('audit_logs').select('*', { count: 'exact', head: true }),
+    ]);
+
+    const dbError =
+      usersCountRes.error || eventsCountRes.error || logsCountRes.error;
+    const dbLatencyMs = Date.now() - startedAt;
+
+    if (dbError) {
+      checks.push({
+        name: 'Proxy & Database',
+        status: 'Error',
+        detail: dbError.message || 'Database health probe failed.',
+      });
+    } else {
+      checks.push({
+        name: 'Proxy & Database',
+        status: 'Healthy',
+        detail: `${dbLatencyMs} ms · ${Number(
+          usersCountRes.count ?? 0
+        ).toLocaleString()} users · ${Number(
+          eventsCountRes.count ?? 0
+        ).toLocaleString()} events`,
+      });
+    }
+
+    if (logsCountRes.error) {
+      checks.push({
+        name: 'Audit Trail',
+        status: 'Error',
+        detail: logsCountRes.error.message || 'Unable to query audit_logs.',
+      });
+    } else {
+      checks.push({
+        name: 'Audit Trail',
+        status: 'Healthy',
+        detail: `${Number(
+          logsCountRes.count ?? 0
+        ).toLocaleString()} recorded audit entries`,
+      });
+    }
+
+    try {
+      const { data: buckets, error: bucketErr } =
+        await dbClient.storage.listBuckets();
+      if (bucketErr) {
+        checks.push({
+          name: 'Storage Buckets',
+          status: 'Warning',
+          detail: bucketErr.message || 'Could not list storage buckets.',
+        });
+      } else {
+        const count = Array.isArray(buckets) ? buckets.length : 0;
+        checks.push({
+          name: 'Storage Buckets',
+          status: 'Healthy',
+          detail: `${count} bucket${count === 1 ? '' : 's'} reachable`,
+        });
+      }
+    } catch (storageErr) {
+      checks.push({
+        name: 'Storage Buckets',
+        status: 'Warning',
+        detail:
+          storageErr instanceof Error
+            ? storageErr.message
+            : 'Storage check skipped',
+      });
+    }
+
+    try {
+      await dbClient.from('audit_logs').insert({
+        user_id: profile.user_id,
+        action_performed: `SYSTEM_HEALTH_CHECK|${profile.dwcc_id_number || profile.user_id
+          }|${Date.now() - startedAt}ms`.slice(0, 255),
+        logged_at: new Date().toISOString(),
+      });
+    } catch (auditInsertErr) {
+      console.warn(
+        '[worker] Failed to write SYSTEM_HEALTH_CHECK audit log:',
+        auditInsertErr
+      );
+    }
+
+    const totalLatencyMs = Date.now() - startedAt;
+    const hasError = checks.some((c) => c.status === 'Error');
+    const hasWarning = checks.some((c) => c.status === 'Warning');
+    const overallStatus = hasError
+      ? 'Degraded'
+      : hasWarning
+        ? 'Attention Needed'
+        : 'Healthy';
+
+    return jsonResponse({
+      data: {
+        overallStatus,
+        latencyMs: totalLatencyMs,
+        checkedAt: new Date().toISOString(),
+        checkedBy: {
+          user_id: profile.user_id,
+          dwcc_id_number: profile.dwcc_id_number,
+          role_name: profile.role_name,
+        },
+        checks,
+      },
+    });
+  }
+
+  // Loads KPI counts, pending alumni petitions, 5-year DPA retention summary, and recent audit logs
+  if (action === 'getIssoOverviewData') {
+    if (!isIssoSuperAdmin(profile)) {
+      return jsonResponse(
+        { error: 'Forbidden: ISSO Super Admin access required.' },
+        403
+      );
+    }
+
+    const fiveYearsAgo = new Date();
+    fiveYearsAgo.setFullYear(fiveYearsAgo.getFullYear() - 5);
+    const cutoffIso = fiveYearsAgo.toISOString();
+
+    const [
+      { count: activeAccountsCount, error: activeUsersErr },
+      { count: totalAccountsCount, error: totalUsersErr },
+      {
+        data: pendingPetitionRows,
+        count: pendingPetitionsCount,
+        error: petitionsErr,
+      },
+      { count: auditEventsCount, error: auditCountErr },
+      { data: recentAuditLogs, error: auditLogsErr },
+      eventsRet,
+      regsRet,
+      attRet,
+      evalsRet,
+      certsRet,
+    ] = await Promise.all([
+      dbClient
+        .from('users')
+        .select('*', { count: 'exact', head: true })
+        .eq('account_status', 'Active'),
+      dbClient.from('users').select('*', { count: 'exact', head: true }),
+      dbClient
+        .from('account_petitions')
+        .select('petition_id, user_id, reason, status, reviewed_by_admin_id, submitted_at', {
+          count: 'exact',
+        })
+        .eq('status', 'Pending')
+        .order('submitted_at', { ascending: false })
+        .limit(10),
+      dbClient.from('audit_logs').select('*', { count: 'exact', head: true }),
+      dbClient
+        .from('audit_logs')
+        .select(
+          `
+          log_id,
+          user_id,
+          action_performed,
+          logged_at,
+          users (
+            user_id,
+            fullname,
+            dwcc_id_number
+          )
+          `
+        )
+        .order('logged_at', { ascending: false })
+        .limit(14),
+      countRetentionTableRows(dbClient, 'events', 'created_at', cutoffIso),
+      countRetentionTableRows(
+        dbClient,
+        'event_registrations',
+        'registration_timestamp',
+        cutoffIso
+      ),
+      countRetentionTableRows(
+        dbClient,
+        'attendance_logs',
+        'check_in_timestamp',
+        cutoffIso
+      ),
+      countRetentionTableRows(
+        dbClient,
+        'evaluation_responses',
+        'submitted_at',
+        cutoffIso
+      ),
+      countRetentionTableRows(
+        dbClient,
+        'issued_certificates',
+        'issued_at',
+        cutoffIso
+      ),
+    ]);
+
+    if (activeUsersErr || totalUsersErr || petitionsErr || auditCountErr || auditLogsErr) {
+      return jsonResponse(
+        {
+          error:
+            activeUsersErr?.message ||
+            totalUsersErr?.message ||
+            petitionsErr?.message ||
+            auditCountErr?.message ||
+            auditLogsErr?.message ||
+            'Failed to load ISSO overview data.',
+        },
+        500
+      );
+    }
+
+    const petitionUserIds = Array.from(
+      new Set(
+        (pendingPetitionRows || [])
+          .map((row) => row.user_id)
+          .filter((id) => id !== null && id !== undefined)
+      )
+    );
+
+    let petitionUsersById = new Map();
+    if (petitionUserIds.length > 0) {
+      const { data: petUsers, error: petUsersErr } = await dbClient
+        .from('users')
+        .select('user_id, fullname, dwcc_id_number, email, account_status')
+        .in('user_id', petitionUserIds);
+
+      if (petUsersErr) {
+        return jsonResponse({ error: petUsersErr.message }, 500);
+      }
+
+      petitionUsersById = new Map(
+        (petUsers || []).map((u) => [Number(u.user_id), u])
+      );
+    }
+
+    const pendingPetitions = (pendingPetitionRows || []).map((row) => ({
+      ...row,
+      users: petitionUsersById.get(Number(row.user_id)) || null,
+    }));
+
+    const retentionSummary = [
+      {
+        key: 'events',
+        label: 'Events & Proposals',
+        totalCount: eventsRet.totalCount,
+        expiredCount: eventsRet.expiredCount,
+      },
+      {
+        key: 'registrations',
+        label: 'Event Registrations',
+        totalCount: regsRet.totalCount,
+        expiredCount: regsRet.expiredCount,
+      },
+      {
+        key: 'attendance',
+        label: 'Attendance Logs',
+        totalCount: attRet.totalCount,
+        expiredCount: attRet.expiredCount,
+      },
+      {
+        key: 'evaluations',
+        label: 'Evaluation Responses',
+        totalCount: evalsRet.totalCount,
+        expiredCount: evalsRet.expiredCount,
+      },
+      {
+        key: 'certificates',
+        label: 'Issued Certificates',
+        totalCount: certsRet.totalCount,
+        expiredCount: certsRet.expiredCount,
+      },
+    ];
+
+    const expiredRecordsCount = retentionSummary.reduce(
+      (sum, row) => sum + Number(row.expiredCount || 0),
+      0
+    );
+
+    return jsonResponse({
+      data: {
+        activeAccountsCount: Number(activeAccountsCount ?? 0),
+        totalAccountsCount: Number(totalAccountsCount ?? 0),
+        pendingPetitionsCount: Number(
+          pendingPetitionsCount ?? pendingPetitions.length
+        ),
+        expiredRecordsCount,
+        auditEventsCount: Number(auditEventsCount ?? 0),
+        pendingPetitions,
+        retentionSummary,
+        recentAuditLogs: recentAuditLogs ?? [],
+      },
+    });
+  }
+
+  // Loads all accounts, roles, and departments for ISSO Account Management
+  if (action === 'getIssoAccountsDirectory') {
+    if (!isIssoSuperAdmin(profile)) {
+      return jsonResponse(
+        { error: 'Forbidden: ISSO Super Admin access required.' },
+        403
+      );
+    }
+
+    const [
+      { data: usersRows, error: usersErr },
+      { data: rolesRows, error: rolesErr },
+      { data: departmentsRows, error: deptsErr },
+    ] = await Promise.all([
+      dbClient
+        .from('users')
+        .select(
+          `
+          user_id,
+          dwcc_id_number,
+          fullname,
+          email,
+          department_id,
+          role_id,
+          account_status,
+          rfid_tag_uid,
+          created_at,
+          roles (
+            role_id,
+            role_name
+          ),
+          departments (
+            department_id,
+            department_code,
+            department_name
+          )
+          `
+        )
+        .order('created_at', { ascending: false }),
+      dbClient.from('roles').select('role_id, role_name').order('role_id', { ascending: true }),
+      dbClient
+        .from('departments')
+        .select('department_id, department_code, department_name')
+        .order('department_code', { ascending: true }),
+    ]);
+
+    if (usersErr || rolesErr || deptsErr) {
+      return jsonResponse(
+        {
+          error:
+            usersErr?.message ||
+            rolesErr?.message ||
+            deptsErr?.message ||
+            'Failed to load accounts directory.',
+        },
+        500
+      );
+    }
+
+    const normalizedUsers = (usersRows || []).map((row) => {
+      const roleObj = Array.isArray(row.roles) ? row.roles[0] : row.roles;
+      const deptObj = Array.isArray(row.departments)
+        ? row.departments[0]
+        : row.departments;
+
+      return {
+        user_id: row.user_id,
+        dwcc_id_number: row.dwcc_id_number || '',
+        fullname: row.fullname || '',
+        email: row.email || '',
+        department_id: row.department_id ?? null,
+        role_id: row.role_id ?? null,
+        account_status: row.account_status || 'Active',
+        rfid_tag_uid: row.rfid_tag_uid || '',
+        created_at: row.created_at || null,
+        role_name: roleObj?.role_name || 'User',
+        department_code: deptObj?.department_code || '—',
+        department_name: deptObj?.department_name || 'Campus-Wide',
+      };
+    });
+
+    return jsonResponse({
+      data: {
+        users: normalizedUsers,
+        roles: rolesRows || [],
+        departments: departmentsRows || [],
+      },
+    });
+  }
+
+  if (action === 'createIssoAccount') {
+    if (!isIssoSuperAdmin(profile)) {
+      return jsonResponse(
+        { error: 'Forbidden: ISSO Super Admin access required.' },
+        403
+      );
+    }
+    return createIssoAccount(
+      dbClient,
+      profile,
+      payload,
+      request?.headers?.get('cf-connecting-ip') || null,
+      env
+    );
+  }
+
+  if (action === 'updateIssoAccount') {
+    if (!isIssoSuperAdmin(profile)) {
+      return jsonResponse(
+        { error: 'Forbidden: ISSO Super Admin access required.' },
+        403
+      );
+    }
+    return updateIssoAccount(
+      dbClient,
+      profile,
+      payload,
+      request?.headers?.get('cf-connecting-ip') || null
+    );
+  }
+
+  // Closes ('Inactive') or reopens ('Active') an account while preventing self-closure or closing Advisers/Officers with ongoing events.
+  if (action === 'toggleIssoAccountStatus') {
+    if (!isIssoSuperAdmin(profile)) {
+      return jsonResponse(
+        { error: 'Forbidden: ISSO Super Admin access required.' },
+        403
+      );
+    }
+
+    const targetUserId = Number(payload?.user_id);
+    const nextStatus =
+      payload?.next_status === 'Inactive' ? 'Inactive' : 'Active';
+
+    if (!targetUserId) {
+      return jsonResponse({ error: 'user_id is required.' }, 400);
+    }
+
+    if (Number(profile?.user_id) === targetUserId) {
+      return jsonResponse(
+        { error: 'You cannot close or deactivate your own ISSO account.' },
+        400
+      );
+    }
+
+    const { data: targetUser, error: fetchErr } = await dbClient
+      .from('users')
+      .select('user_id, fullname, email, department_id, role_id, account_status, roles(role_name)')
+      .eq('user_id', targetUserId)
+      .maybeSingle();
+
+    if (fetchErr) throw fetchErr;
+    if (!targetUser) {
+      return jsonResponse({ error: 'Target account not found.' }, 404);
+    }
+
+    // Block closing Adviser or Officer accounts if they still have ongoing events
+    if (nextStatus === 'Inactive') {
+      const targetRoleName = Array.isArray(targetUser.roles)
+        ? targetUser.roles[0]?.role_name
+        : targetUser.roles?.role_name;
+
+      const normalizedRole = String(targetRoleName || '').trim().toLowerCase();
+      const isOfficer = normalizedRole.includes('officer');
+      const isAdviser =
+        normalizedRole.includes('adviser') || normalizedRole.includes('advisor');
+
+      if (isOfficer || isAdviser) {
+        const ONGOING_EVENT_STATUSES = [
+          'Pending',
+          'Project Proposal Approved',
+          'Approved',
+          'Published',
+        ];
+
+        let eventsQuery = dbClient
+          .from('events')
+          .select('event_id, title, approval_status')
+          .in('approval_status', ONGOING_EVENT_STATUSES);
+
+        if (isOfficer && isAdviser) {
+          eventsQuery = eventsQuery.or(
+            `created_by_officer_id.eq.${targetUser.user_id},approved_by_adviser_id.eq.${targetUser.user_id}`
+          );
+        } else if (isOfficer) {
+          eventsQuery = eventsQuery.eq('created_by_officer_id', targetUser.user_id);
+        } else if (isAdviser) {
+          eventsQuery = eventsQuery.eq('approved_by_adviser_id', targetUser.user_id);
+        }
+
+        const { data: ongoingEvents, error: eventsErr } = await eventsQuery;
+        if (eventsErr) throw eventsErr;
+
+        if (ongoingEvents && ongoingEvents.length > 0) {
+          const sampleList = ongoingEvents
+            .slice(0, 3)
+            .map((ev) => `${ev.event_id} (${ev.approval_status})`)
+            .join(', ');
+
+          return jsonResponse(
+            {
+              error: `Cannot close account while there are ongoing events (${ongoingEvents.length}): ${sampleList}. Complete, reject, or cancel them first.`,
+            },
+            400
+          );
+        }
+      }
+    }
+
+    const { data: updatedUser, error: updateErr } = await dbClient
+      .from('users')
+      .update({ account_status: nextStatus })
+      .eq('user_id', targetUserId)
+      .select('user_id, fullname, email, account_status')
+      .single();
+
+    if (updateErr) throw updateErr;
+
+    await dbClient.from('audit_logs').insert({
+      user_id: profile?.user_id ?? null,
+      action_performed: `${nextStatus === 'Inactive' ? 'ISSO_ACCOUNT_CLOSED' : 'ISSO_ACCOUNT_REOPENED'
+        }|${targetUserId}|${targetUser.email}`.slice(0, 255),
+    });
+
+    return jsonResponse({ data: updatedUser });
+  }
+
+  // Loads all alumni reactivation petitions with user & department details
+  if (action === 'getIssoPetitionsData') {
+    if (!isIssoSuperAdmin(profile)) {
+      return jsonResponse(
+        { error: 'Forbidden: ISSO Super Admin access required.' },
+        403
+      );
+    }
+
+    const { data: petitionRows, error: petErr } = await dbClient
+      .from('account_petitions')
+      .select('petition_id, user_id, reason, status, reviewed_by_admin_id, submitted_at')
+      .order('submitted_at', { ascending: false });
+
+    if (petErr) {
+      return jsonResponse({ error: petErr.message }, 500);
+    }
+
+    const userIds = Array.from(
+      new Set(
+        (petitionRows || [])
+          .map((row) => row.user_id)
+          .filter((id) => id !== null && id !== undefined)
+      )
+    );
+
+    let usersById = new Map();
+    let deptsById = new Map();
+
+    if (userIds.length > 0) {
+      const { data: userRows, error: usersErr } = await dbClient
+        .from('users')
+        .select('user_id, dwcc_id_number, fullname, email, account_status, department_id, created_at')
+        .in('user_id', userIds);
+
+      if (usersErr) {
+        return jsonResponse({ error: usersErr.message }, 500);
+      }
+
+      usersById = new Map((userRows || []).map((u) => [Number(u.user_id), u]));
+
+      const deptIds = Array.from(
+        new Set(
+          (userRows || [])
+            .map((u) => u.department_id)
+            .filter((id) => id !== null && id !== undefined)
+        )
+      );
+
+      if (deptIds.length > 0) {
+        const { data: deptRows, error: deptErr } = await dbClient
+          .from('departments')
+          .select('department_id, department_code, department_name')
+          .in('department_id', deptIds);
+
+        if (deptErr) {
+          return jsonResponse({ error: deptErr.message }, 500);
+        }
+
+        deptsById = new Map(
+          (deptRows || []).map((d) => [Number(d.department_id), d])
+        );
+      }
+    }
+
+    const normalizedPetitions = (petitionRows || []).map((row) => {
+      const userObj = usersById.get(Number(row.user_id)) || null;
+      const deptObj =
+        userObj?.department_id !== null && userObj?.department_id !== undefined
+          ? deptsById.get(Number(userObj.department_id)) || null
+          : null;
+
+      const petitionStatus = row.status || 'Pending';
+      const submittedAt = row.submitted_at || null;
+      const submittedAtMs = submittedAt ? new Date(submittedAt).getTime() : 0;
+      const accessExpiresAt =
+        petitionStatus === 'Approved' && submittedAtMs
+          ? new Date(submittedAtMs + 7 * 24 * 60 * 60 * 1000).toISOString()
+          : null;
+
+      return {
+        petition_id: row.petition_id,
+        user_id: row.user_id,
+        reason: row.reason || 'Alumni certificate access request',
+        petition_status: petitionStatus,
+        reviewed_by_admin_id: row.reviewed_by_admin_id ?? null,
+        submitted_at: submittedAt,
+        created_at: submittedAt,
+        user_created_at: userObj?.created_at || null,
+        access_expires_at: accessExpiresAt,
+        fullname: userObj?.fullname || 'Unknown Alumnus',
+        dwcc_id_number: userObj?.dwcc_id_number || '—',
+        email: userObj?.email || '—',
+        account_status: userObj?.account_status || 'Inactive',
+        department_code: deptObj?.department_code || 'DWCC',
+        department_name: deptObj?.department_name || 'Campus',
+        identity_verified: Boolean(userObj?.dwcc_id_number && userObj?.email),
+      };
+    });
+
+    return jsonResponse({
+      data: {
+        petitions: normalizedPetitions,
+      },
+    });
+  }
+
+  // Approves or rejects an alumni reactivation petition and records an audit log
+  if (action === 'reviewIssoAccountPetition') {
+    if (!isIssoSuperAdmin(profile)) {
+      return jsonResponse(
+        { error: 'Forbidden: ISSO Super Admin access required.' },
+        403
+      );
+    }
+
+    const petitionId = Number(payload?.petition_id);
+    const decision = String(payload?.decision || '').trim(); // 'Approved' | 'Rejected'
+
+    if (!petitionId || !['Approved', 'Rejected'].includes(decision)) {
+      return jsonResponse(
+        { error: 'Valid petition_id and decision (Approved or Rejected) are required.' },
+        400
+      );
+    }
+
+    const { data: existingPetition, error: fetchErr } = await dbClient
+      .from('account_petitions')
+      .select('petition_id, user_id, status, submitted_at')
+      .eq('petition_id', petitionId)
+      .single();
+
+    if (fetchErr || !existingPetition) {
+      return jsonResponse(
+        { error: fetchErr?.message || 'Petition not found.' },
+        404
+      );
+    }
+
+    const { data: updatedPetition, error: updateErr } = await dbClient
+      .from('account_petitions')
+      .update({
+        status: decision,
+        reviewed_by_admin_id: profile?.user_id ?? null,
+      })
+      .eq('petition_id', petitionId)
+      .select('petition_id, user_id, status, reviewed_by_admin_id, submitted_at')
+      .single();
+
+    if (updateErr) {
+      return jsonResponse({ error: updateErr.message }, 400);
+    }
+
+    let alumnusLabel = `User #${existingPetition.user_id}`;
+    let idLabel = String(existingPetition.user_id);
+
+    if (existingPetition.user_id) {
+      const { data: targetUser } = await dbClient
+        .from('users')
+        .select('user_id, dwcc_id_number, fullname')
+        .eq('user_id', existingPetition.user_id)
+        .maybeSingle();
+
+      if (targetUser) {
+        alumnusLabel = targetUser.fullname || alumnusLabel;
+        idLabel = targetUser.dwcc_id_number || idLabel;
+      }
+    }
+
+    const logPrefix =
+      decision === 'Approved' ? 'ISSO_PETITION_APPROVED' : 'ISSO_PETITION_REJECTED';
+
+    await dbClient.from('audit_logs').insert({
+      user_id: profile?.user_id ?? null,
+      action_performed: `${logPrefix}|${idLabel}|${alumnusLabel}|7_DAYS_READ_ONLY`,
+    });
+
+    const baseMs = updatedPetition?.submitted_at
+      ? new Date(updatedPetition.submitted_at).getTime()
+      : Date.now();
+
+    return jsonResponse({
+      data: {
+        ...updatedPetition,
+        petition_status: updatedPetition.status,
+        access_expires_at:
+          decision === 'Approved'
+            ? new Date(baseMs + 7 * 24 * 60 * 60 * 1000).toISOString()
+            : null,
+      },
+    });
+  }
+
+  // Loads 5-year retention datasets across Events, Registrations, Attendance, Evaluations, and Certificates
+  if (action === 'getIssoRetentionData') {
+    if (!isIssoSuperAdmin(profile)) {
+      return jsonResponse(
+        { error: 'Forbidden: ISSO Super Admin access required.' },
+        403
+      );
+    }
+
+    const nowMs = Date.now();
+    const cutoffIso = new Date(nowMs - 5 * 365.25 * 24 * 60 * 60 * 1000).toISOString();
+
+    const [
+      { data: eventRows, error: evtErr },
+      { data: regRows, error: regErr },
+      { data: attRows, error: attErr },
+      { data: evalRows, error: evalErr },
+      { data: certRows, error: certErr },
+      { data: deptRows, error: deptErr },
+      { data: userRows, error: userErr },
+    ] = await Promise.all([
+      dbClient
+        .from('events')
+        .select('event_id, title, audience_scope, organizing_department_id, created_at')
+        .order('created_at', { ascending: false }),
+      dbClient
+        .from('event_registrations')
+        .select('registration_id, event_id, student_id, registration_status, registration_timestamp')
+        .order('registration_timestamp', { ascending: false }),
+      dbClient
+        .from('attendance_logs')
+        .select('attendance_id, event_id, student_id, participant_type, check_in_timestamp')
+        .order('check_in_timestamp', { ascending: false }),
+      dbClient
+        .from('evaluation_responses')
+        .select('response_id, event_id, student_id, answer_text, submitted_at')
+        .order('submitted_at', { ascending: false }),
+      dbClient
+        .from('issued_certificates')
+        .select('certificate_id, certificate_code, event_id, student_id, issued_student_fullname, issued_at')
+        .order('issued_at', { ascending: false }),
+      dbClient.from('departments').select('department_id, department_code, department_name'),
+      dbClient.from('users').select('user_id, dwcc_id_number, fullname, department_id'),
+    ]);
+
+    const firstErr = evtErr || regErr || attErr || evalErr || certErr || deptErr || userErr;
+    if (firstErr) {
+      return jsonResponse({ error: firstErr.message }, 500);
+    }
+
+    const deptMap = new Map(
+      (deptRows || []).map((d) => [Number(d.department_id), d.department_code || d.department_name])
+    );
+    const userMap = new Map((userRows || []).map((u) => [Number(u.user_id), u]));
+    const eventMap = new Map((eventRows || []).map((e) => [String(e.event_id), e]));
+
+    const eventsDataset = (eventRows || []).map((e) => {
+      const deptCode = deptMap.get(Number(e.organizing_department_id)) || e.audience_scope || 'Campus';
+      const meta = buildRetentionMeta(e.created_at, nowMs);
+      return {
+        record_key: `events:${e.event_id}`,
+        id: e.event_id,
+        title: e.title || e.event_id,
+        code: e.event_id,
+        category: deptCode,
+        record_date: e.created_at,
+        ...meta,
+      };
+    });
+
+    const registrationsDataset = (regRows || []).map((r) => {
+      const student = userMap.get(Number(r.student_id));
+      const evt = eventMap.get(String(r.event_id));
+      const deptCode = deptMap.get(Number(student?.department_id)) || 'Student';
+      const meta = buildRetentionMeta(r.registration_timestamp, nowMs);
+      return {
+        record_key: `registrations:${r.registration_id}`,
+        id: `REG-${r.registration_id}`,
+        title: student?.fullname || `Student #${r.student_id}`,
+        code: r.event_id || `REG-${r.registration_id}`,
+        category: deptCode,
+        record_date: r.registration_timestamp,
+        subtitle: evt?.title || r.registration_status || 'Registered',
+        ...meta,
+      };
+    });
+
+    const attendanceDataset = (attRows || []).map((a) => {
+      const student = userMap.get(Number(a.student_id));
+      const deptCode = deptMap.get(Number(student?.department_id)) || a.participant_type || 'Attendee';
+      const meta = buildRetentionMeta(a.check_in_timestamp, nowMs);
+      return {
+        record_key: `attendance:${a.attendance_id}`,
+        id: `ATT-${a.attendance_id}`,
+        title: student?.fullname || `Attendee #${a.student_id}`,
+        code: a.event_id || `ATT-${a.attendance_id}`,
+        category: deptCode,
+        record_date: a.check_in_timestamp,
+        subtitle: a.participant_type || 'Check-in',
+        ...meta,
+      };
+    });
+
+    const evaluationsDataset = (evalRows || []).map((ev) => {
+      const student = userMap.get(Number(ev.student_id));
+      const deptCode = deptMap.get(Number(student?.department_id)) || 'Evaluation';
+      const meta = buildRetentionMeta(ev.submitted_at, nowMs);
+      return {
+        record_key: `evaluations:${ev.response_id}`,
+        id: `EVAL-${ev.response_id}`,
+        title: student?.fullname || `Respondent #${ev.student_id}`,
+        code: ev.event_id || `EVAL-${ev.response_id}`,
+        category: deptCode,
+        record_date: ev.submitted_at,
+        subtitle: ev.answer_text || 'Submitted response',
+        ...meta,
+      };
+    });
+
+    const certificatesDataset = (certRows || []).map((c) => {
+      const student = userMap.get(Number(c.student_id));
+      const deptCode = deptMap.get(Number(student?.department_id)) || 'Certificate';
+      const meta = buildRetentionMeta(c.issued_at, nowMs);
+      return {
+        record_key: `certificates:${c.certificate_id}`,
+        id: c.certificate_code || `CERT-${c.certificate_id}`,
+        title: c.issued_student_fullname || student?.fullname || `Recipient #${c.student_id}`,
+        code: c.event_id || c.certificate_code,
+        category: deptCode,
+        record_date: c.issued_at,
+        ...meta,
+      };
+    });
+
+    const datasets = {
+      events: eventsDataset,
+      registrations: registrationsDataset,
+      attendance: attendanceDataset,
+      evaluations: evaluationsDataset,
+      certificates: certificatesDataset,
+    };
+
+    const allRecords = Object.values(datasets).flat();
+    const expiredTotal = allRecords.filter((r) => r.is_expired).length;
+    const expiringSoonTotal = allRecords.filter((r) => r.is_expiring_soon).length;
+
+    return jsonResponse({
+      data: {
+        cutoff_date: cutoffIso,
+        calculated_at: new Date(nowMs).toISOString(),
+        expired_total: expiredTotal,
+        expiring_soon_total: expiringSoonTotal,
+        counts: {
+          events: eventsDataset.length,
+          registrations: registrationsDataset.length,
+          attendance: attendanceDataset.length,
+          evaluations: evaluationsDataset.length,
+          certificates: certificatesDataset.length,
+        },
+        datasets,
+      },
+    });
+  }
+
+  // Logs an archive export action in audit_logs before purging
+  if (action === 'exportIssoRetentionArchive') {
+    if (!isIssoSuperAdmin(profile)) {
+      return jsonResponse(
+        { error: 'Forbidden: ISSO Super Admin access required.' },
+        403
+      );
+    }
+
+    const tab = String(payload?.tab || 'events').trim();
+    const format = String(payload?.format || 'csv').trim().toUpperCase();
+    const recordCount = Number(payload?.record_count || 0);
+
+    await dbClient.from('audit_logs').insert({
+      user_id: profile?.user_id ?? null,
+      action_performed: `ISSO_RETENTION_EXPORT|${tab.toUpperCase()}|${format}|${recordCount}_RECORDS`,
+    });
+
+    return jsonResponse({ data: { ok: true } });
+  }
+
+  // Permanently purges records older than 5 years for the selected dataset tab
+  if (action === 'purgeIssoExpiredData') {
+    if (!isIssoSuperAdmin(profile)) {
+      return jsonResponse(
+        { error: 'Forbidden: ISSO Super Admin access required.' },
+        403
+      );
+    }
+
+    const tab = String(payload?.tab || '').trim();
+    const fiveYearsAgoIso = new Date(
+      Date.now() - 5 * 365.25 * 24 * 60 * 60 * 1000
+    ).toISOString();
+
+    const tabConfigMap = {
+      events: { table: 'events', dateCol: 'created_at' },
+      registrations: { table: 'event_registrations', dateCol: 'registration_timestamp' },
+      attendance: { table: 'attendance_logs', dateCol: 'check_in_timestamp' },
+      evaluations: { table: 'evaluation_responses', dateCol: 'submitted_at' },
+      certificates: { table: 'issued_certificates', dateCol: 'issued_at' },
+    };
+
+    const cfg = tabConfigMap[tab];
+    if (!cfg) {
+      return jsonResponse({ error: 'Invalid retention dataset tab.' }, 400);
+    }
+
+    const { data: deletedRows, error: delErr } = await dbClient
+      .from(cfg.table)
+      .delete()
+      .lte(cfg.dateCol, fiveYearsAgoIso)
+      .select('*');
+
+    if (delErr) {
+      return jsonResponse({ error: delErr.message }, 400);
+    }
+
+    const purgedCount = Array.isArray(deletedRows) ? deletedRows.length : 0;
+
+    await dbClient.from('audit_logs').insert({
+      user_id: profile?.user_id ?? null,
+      action_performed: `ISSO_RETENTION_PURGE|${cfg.table}|${purgedCount}_DELETED`,
+    });
+
+    return jsonResponse({
+      data: {
+        purged_count: purgedCount,
+        table: cfg.table,
+      },
+    });
+  }
+
+  // Loads immutable system audit logs with user attribution for ISSO System Audit Logs
+  if (action === 'getIssoAuditLogs') {
+    if (!isIssoSuperAdmin(profile)) {
+      return jsonResponse(
+        { error: 'Forbidden: ISSO Super Admin access required.' },
+        403
+      );
+    }
+
+    const limit = Math.min(Math.max(Number(payload?.limit) || 500, 1), 1000);
+
+    const [
+      { data: logsRows, count: totalCount, error: logsErr },
+      { data: usersRows, error: usersErr },
+    ] = await Promise.all([
+      dbClient
+        .from('audit_logs')
+        .select('log_id, user_id, action_performed, logged_at', {
+          count: 'exact',
+        })
+        .order('logged_at', { ascending: false })
+        .limit(limit),
+      dbClient
+        .from('users')
+        .select('user_id, fullname, dwcc_id_number'),
+    ]);
+
+    if (logsErr || usersErr) {
+      return jsonResponse(
+        {
+          error:
+            logsErr?.message ||
+            usersErr?.message ||
+            'Failed to load system audit logs.',
+        },
+        500
+      );
+    }
+
+    const usersById = new Map(
+      (usersRows || []).map((u) => [Number(u.user_id), u])
+    );
+
+    const enrichedLogs = (logsRows || []).map((row) => {
+      const actor =
+        row.user_id !== null && row.user_id !== undefined
+          ? usersById.get(Number(row.user_id)) || null
+          : null;
+
+      return {
+        log_id: row.log_id,
+        user_id: row.user_id ?? null,
+        action_performed: row.action_performed || '',
+        logged_at: row.logged_at,
+        actor_name: actor?.fullname || 'System',
+        actor_dwcc_id: actor?.dwcc_id_number || null,
+      };
+    });
+
+    return jsonResponse({
+      data: {
+        logs: enrichedLogs,
+        total_count: Number(totalCount ?? enrichedLogs.length),
+      },
+    });
+  }
+
+  if (action === 'createIssoDepartment') {
+    if (!isIssoSuperAdmin(profile)) {
+      return jsonResponse(
+        { error: 'Forbidden: ISSO Super Admin access required.' },
+        403
+      );
+    }
+    return await createIssoDepartment(dbClient, profile, payload);
+  }
+
+  if (action === 'createAcademicYear') {
+    if (!isIssoSuperAdmin(profile)) {
+      return jsonResponse(
+        { error: 'Forbidden: ISSO Super Admin access required.' },
+        403
+      );
+    }
+    return await createAcademicYear(dbClient, profile, payload);
+  }
+
+  // ==========================================================
+  // 2. Department Adviser Functions
+  // ==========================================================
+  // Loads department-scoped KPIs, upcoming events, evaluation summary, and audit logs for the selected term
+  if (action === 'getAdviserOverviewData') {
+    const scope = resolveAdviserDepartmentScope(profile, payload);
+    if (!scope.ok) return scope.response;
+    const deptId = scope.deptId;
+
+    const targetSY = normalizeSchoolYear(
+      payload?.school_year ?? payload?.schoolYear ?? ''
+    );
+    const targetSemester = String(payload?.semester ?? '').trim();
+
+    const [
+      { data: deptRow, error: deptErr },
+      { data: deptUsers, error: usersErr },
+      { data: deptEventsData, error: eventsErr },
+      { data: auditLogsData, error: auditErr },
+    ] = await Promise.all([
+      dbClient
+        .from('departments')
+        .select('department_id, department_name, department_code')
+        .eq('department_id', deptId)
+        .maybeSingle(),
+      dbClient
+        .from('users')
+        .select(
+          `
+          user_id,
+          dwcc_id_number,
+          fullname,
+          account_status,
+          role_id,
+          department_id,
+          roles:role_id ( role_name )
+          `
+        )
+        .eq('department_id', deptId),
+      dbClient
+        .from('events')
+        .select(
+          `
+          event_id,
+          title,
+          school_year,
+          semester,
+          organizing_department_id,
+          approved_by_adviser_id,
+          approval_status,
+          evaluation_unlocked,
+          created_at,
+          departments:organizing_department_id ( department_id, department_name, department_code ),
+          facility_clearances (
+            clearance_id,
+            venue_id,
+            event_date,
+            start_time,
+            end_time,
+            clearance_status,
+            venues ( venue_id, venue_name )
+          )
+          `
+        )
+        .eq('organizing_department_id', deptId)
+        .order('created_at', { ascending: false }),
+      dbClient
+        .from('audit_logs')
+        .select('log_id, user_id, action_performed, logged_at')
+        .order('logged_at', { ascending: false })
+        .limit(30),
+    ]);
+
+    if (deptErr || usersErr || eventsErr || auditErr) {
+      return jsonResponse(
+        {
+          error:
+            deptErr?.message ||
+            usersErr?.message ||
+            eventsErr?.message ||
+            auditErr?.message ||
+            'Failed to load department overview data.',
+        },
+        500
+      );
+    }
+
+    const activeOfficers = (deptUsers || []).filter((u) => {
+      const isActive =
+        String(u.account_status || 'Active').trim().toLowerCase() === 'active';
+      const roleObj = Array.isArray(u.roles) ? u.roles[0] : u.roles;
+      const roleName = String(roleObj?.role_name || '').trim().toLowerCase();
+      return (
+        isActive &&
+        (roleName.includes('officer') || roleName.includes('school officer'))
+      );
+    }).length;
+
+    const todayStr = getTodayDateStr();
+
+    const termEvents = (deptEventsData || [])
+      .filter((ev) => eventMatchesTerm(ev, targetSY, targetSemester))
+      .map((ev) => {
+        const clearances = Array.isArray(ev.facility_clearances)
+          ? ev.facility_clearances
+          : ev.facility_clearances
+            ? [ev.facility_clearances]
+            : [];
+        const primaryFc =
+          clearances.find((c) => c.clearance_status === 'Approved') ||
+          clearances[0] ||
+          null;
+        const venueObj = Array.isArray(primaryFc?.venues)
+          ? primaryFc.venues[0]
+          : primaryFc?.venues;
+        const deptObj = Array.isArray(ev.departments)
+          ? ev.departments[0]
+          : ev.departments;
+
+        const eventDateStr = String(primaryFc?.event_date || '').slice(0, 10);
+        const isPast = Boolean(eventDateStr && eventDateStr < todayStr);
+        const rawStatus = String(ev.approval_status || 'Pending').trim();
+        const rawLower = rawStatus.toLowerCase();
+
+        let displayStatus = rawStatus || 'Pending';
+        if (
+          rawLower === 'completed' ||
+          (isPast && ['approved', 'published'].includes(rawLower))
+        ) {
+          displayStatus = 'Completed';
+        } else if (rawLower === 'published') {
+          displayStatus = 'Published';
+        } else if (rawLower === 'approved') {
+          displayStatus = 'Approved';
+        } else if (rawLower === 'project proposal approved') {
+          displayStatus = 'Project Proposal Approved';
+        } else if (['rejected', 'declined'].includes(rawLower)) {
+          displayStatus = 'Rejected';
+        } else if (
+          ['pending', 'pending queue', 'pending review'].includes(rawLower)
+        ) {
+          displayStatus = 'Pending';
+        } else if (!isPast && eventDateStr) {
+          displayStatus = 'Upcoming';
+        }
+
+        return {
+          event_id: ev.event_id,
+          event_title: ev.title,
+          title: ev.title,
+          event_date: primaryFc?.event_date || null,
+          start_time: primaryFc?.start_time || null,
+          venue_name: venueObj?.venue_name || 'Campus Facility',
+          organizer_name:
+            deptObj?.department_name || deptRow?.department_name || 'Department',
+          approved_by_adviser_id: ev.approved_by_adviser_id ?? null,
+          display_status: displayStatus,
+        };
+      });
+
+    const eventIds = termEvents.map((e) => e.event_id).filter(Boolean);
+
+    let responsesCount = 0;
+    let participantsCount = 0;
+    let certificatesDistributed = 0;
+    let averageRating = 0;
+
+    if (eventIds.length > 0) {
+      const [regsRes, evalsRes, certsRes] = await Promise.all([
+        dbClient
+          .from('event_registrations')
+          .select('registration_id, registration_status')
+          .in('event_id', eventIds),
+        dbClient
+          .from('evaluation_responses')
+          .select('response_id, rating_value, rating')
+          .in('event_id', eventIds),
+        dbClient
+          .from('issued_certificates')
+          .select('certificate_id')
+          .in('event_id', eventIds),
+      ]);
+
+      if (!regsRes.error && Array.isArray(regsRes.data)) {
+        participantsCount = regsRes.data.filter(
+          (r) =>
+            String(r.registration_status || '').trim().toLowerCase() !==
+            'cancelled'
+        ).length;
+      }
+
+      if (!evalsRes.error && Array.isArray(evalsRes.data)) {
+        responsesCount = evalsRes.data.length;
+        const ratings = evalsRes.data
+          .map((row) => Number(row.rating_value ?? row.rating ?? 0))
+          .filter((n) => Number.isFinite(n) && n > 0);
+        if (ratings.length > 0) {
+          averageRating =
+            ratings.reduce((sum, val) => sum + val, 0) / ratings.length;
+        }
+      }
+
+      if (!certsRes.error && Array.isArray(certsRes.data)) {
+        certificatesDistributed = certsRes.data.length;
+      }
+    }
+
+    const completedEvents = termEvents.filter(
+      (e) => e.display_status === 'Completed'
+    ).length;
+    const upcomingEventsCount = termEvents.filter((e) =>
+      [
+        'Upcoming',
+        'Pending',
+        'Project Proposal Approved',
+        'Approved',
+        'Published',
+      ].includes(e.display_status)
+    ).length;
+    const evaluationResponsePct =
+      participantsCount > 0
+        ? Math.min(100, Math.round((responsesCount / participantsCount) * 100))
+        : 0;
+
+    const upcomingEvents = termEvents
+      .filter((e) => e.display_status !== 'Rejected')
+      .sort((a, b) =>
+        String(a.event_date || '').localeCompare(String(b.event_date || ''))
+      )
+      .slice(0, 3);
+
+    const deptUserIds = new Set(
+      (deptUsers || []).map((u) => Number(u.user_id)).filter(Boolean)
+    );
+    const deptUsersById = new Map(
+      (deptUsers || []).map((u) => [Number(u.user_id), u])
+    );
+
+    const filteredAuditRows = (auditLogsData || [])
+      .filter((row) => {
+        if (!row.user_id) return false;
+        if (deptUserIds.has(Number(row.user_id))) return true;
+        const actionStr = String(row.action_performed || '');
+        return eventIds.some((id) => actionStr.includes(String(id)));
+      })
+      .slice(0, 4)
+      .map((row) => {
+        const actor = deptUsersById.get(Number(row.user_id)) || null;
+        return {
+          ...row,
+          actor_name: actor?.fullname || 'Department Officer',
+        };
+      });
+
+    return jsonResponse({
+      data: {
+        department: deptRow || {
+          department_id: deptId,
+          department_name:
+            profile?.departments?.department_name ||
+            'School of Information Technology',
+          department_code: profile?.departments?.department_code || 'SIT',
+        },
+        kpis: {
+          active_officers: activeOfficers,
+          student_orgs_count: 1,
+          department_events: termEvents.length,
+          completed_events: completedEvents,
+          upcoming_events: upcomingEventsCount,
+          evaluation_response_pct: evaluationResponsePct,
+          responses_count: responsesCount,
+          participants_count: participantsCount,
+          certificates_distributed: certificatesDistributed,
+          certificates_completed_events: completedEvents,
+        },
+        upcoming_events: upcomingEvents,
+        evaluation_snapshot: {
+          average_rating: averageRating,
+          response_rate_pct: evaluationResponsePct,
+          responses_count: responsesCount,
+          participants_count: participantsCount,
+        },
+        recent_audit_logs: filteredAuditRows,
+        scoped_records_count:
+          termEvents.length + certificatesDistributed + filteredAuditRows.length,
+      },
+    });
+  }
+
+  // Loads department events, registration/attendance counts, and term metadata for Department Adviser
+  if (action === 'getAdviserDepartmentEvents') {
+    const scope = resolveAdviserDepartmentScope(profile, payload);
+    if (!scope.ok) return scope.response;
+    const deptId = scope.deptId;
+
+    const targetSY = normalizeSchoolYear(
+      payload?.school_year ?? payload?.schoolYear ?? ''
+    );
+    const targetSemester = String(payload?.semester ?? '').trim();
+
+    const [
+      { data: deptRow, error: deptErr },
+      { data: eventsData, error: eventsErr },
+      { data: workflowLogs, error: logsErr },
+      termCtx,
+    ] = await Promise.all([
+      dbClient
+        .from('departments')
+        .select('department_id, department_code, department_name')
+        .eq('department_id', deptId)
+        .maybeSingle(),
+      dbClient
+        .from('events')
+        .select(
+          `
+          event_id,
+          title,
+          description,
+          school_year,
+          semester,
+          is_paid_event,
+          registration_fee,
+          audience_scope,
+          max_registration_limit,
+          registration_deadline,
+          approval_status,
+          approved_by_adviser_id,
+          evaluation_unlocked,
+          created_at,
+          organizing_department_id,
+          departments:organizing_department_id (
+            department_id,
+            department_code,
+            department_name
+          ),
+          facility_clearances (
+            clearance_id,
+            venue_id,
+            event_date,
+            start_time,
+            end_time,
+            clearance_status,
+            remarks,
+            venues (
+              venue_id,
+              venue_name,
+              max_capacity
+            )
+          ),
+          event_registrations (
+            registration_id,
+            registration_status
+          ),
+          attendance_logs (
+            attendance_id
+          )
+          `
+        )
+        .eq('organizing_department_id', deptId)
+        .order('created_at', { ascending: false }),
+      dbClient
+        .from('audit_logs')
+        .select('action_performed')
+        .or(
+          'action_performed.ilike.EVENT_PUBLISHED|%,action_performed.ilike.EVENT_CANCELLED_BY_DEPT|%'
+        ),
+      resolveMasterlistTermContext(dbClient, deptId),
+    ]);
+
+    if (deptErr || eventsErr || logsErr || termCtx.error) {
+      return jsonResponse(
+        {
+          error:
+            deptErr?.message ||
+            eventsErr?.message ||
+            logsErr?.message ||
+            termCtx.error ||
+            'Failed to load department events.',
+        },
+        500
+      );
+    }
+
+    const publishedEventIds = new Set();
+    const cancelledByDeptIds = new Set();
+
+    (workflowLogs || []).forEach((row) => {
+      const actionStr = String(row.action_performed || '');
+      const [code, evId] = actionStr.split('|');
+      if (code === 'EVENT_PUBLISHED' && evId) {
+        publishedEventIds.add(String(evId).trim());
+      } else if (code === 'EVENT_CANCELLED_BY_DEPT' && evId) {
+        cancelledByDeptIds.add(String(evId).trim());
+      }
+    });
+
+    const todayStr = getTodayDateStr();
+
+    const mappedEvents = (eventsData || [])
+      .filter((ev) => eventMatchesTerm(ev, targetSY, targetSemester))
+      .map((ev) => {
+        const clearances = Array.isArray(ev.facility_clearances)
+          ? ev.facility_clearances
+          : ev.facility_clearances
+            ? [ev.facility_clearances]
+            : [];
+
+        const primaryFc =
+          clearances.find((c) => c.clearance_status === 'Approved') ||
+          clearances[0] ||
+          null;
+
+        const venueObj = Array.isArray(primaryFc?.venues)
+          ? primaryFc.venues[0]
+          : primaryFc?.venues || null;
+
+        const deptObj = Array.isArray(ev.departments)
+          ? ev.departments[0]
+          : ev.departments || null;
+
+        const isPublished =
+          publishedEventIds.has(String(ev.event_id)) ||
+          String(ev.approval_status || '').trim().toLowerCase() === 'published';
+
+        const isCompletedByFlag =
+          Boolean(ev.evaluation_unlocked) ||
+          String(ev.approval_status || '').trim().toLowerCase() === 'completed';
+
+        const eventDateStr = String(primaryFc?.event_date || '').slice(0, 10);
+        const isPastDate = Boolean(eventDateStr && eventDateStr < todayStr);
+
+        const rawStatus = String(ev.approval_status || 'Pending').trim();
+        const rawStatusLower = rawStatus.toLowerCase();
+
+        let oversightStatus = 'Pending';
+        if (isCompletedByFlag) {
+          oversightStatus = 'Completed';
+        } else if (isPublished) {
+          oversightStatus = isPastDate ? 'Completed' : 'Published';
+        } else if (rawStatusLower === 'approved') {
+          oversightStatus = isPastDate ? 'Completed' : 'Approved';
+        } else if (rawStatusLower === 'project proposal approved') {
+          oversightStatus = 'Project Proposal Approved';
+        } else if (
+          rawStatusLower === 'cancelled' ||
+          cancelledByDeptIds.has(String(ev.event_id))
+        ) {
+          oversightStatus = 'Cancelled';
+        } else if (['rejected', 'declined'].includes(rawStatusLower)) {
+          oversightStatus = 'Rejected';
+        } else {
+          oversightStatus = 'Pending';
+        }
+
+        const registrations = Array.isArray(ev.event_registrations)
+          ? ev.event_registrations
+          : [];
+        const registeredCount = registrations.filter(
+          (r) =>
+            String(r.registration_status || '').trim().toLowerCase() !==
+            'cancelled'
+        ).length;
+        const attendanceCount = Array.isArray(ev.attendance_logs)
+          ? ev.attendance_logs.length
+          : 0;
+        const maxLimit = Number(ev.max_registration_limit) || 0;
+
+        return {
+          event_id: ev.event_id,
+          title: ev.title,
+          description: ev.description || '',
+          school_year: ev.school_year || targetSY || '',
+          semester: ev.semester || targetSemester || '',
+          is_paid_event: Boolean(ev.is_paid_event),
+          registration_fee: Number(ev.registration_fee || 0),
+          audience_scope: ev.audience_scope || 'Department Exclusive',
+          max_registration_limit: maxLimit || null,
+          registration_deadline: ev.registration_deadline || null,
+          approval_status: rawStatus || 'Pending',
+          approved_by_adviser_id: ev.approved_by_adviser_id ?? null,
+          oversight_status: oversightStatus,
+          evaluation_unlocked: Boolean(ev.evaluation_unlocked),
+          created_at: ev.created_at || null,
+          organizing_department_id: ev.organizing_department_id,
+          department_name:
+            deptObj?.department_name ||
+            deptRow?.department_name ||
+            'Department',
+          department_code:
+            deptObj?.department_code || deptRow?.department_code || '',
+          organizer_label:
+            deptObj?.department_code
+              ? `${deptObj.department_code} Student Council`
+              : deptObj?.department_name || 'Department Organization',
+          event_date: primaryFc?.event_date || null,
+          start_time: primaryFc?.start_time || null,
+          end_time: primaryFc?.end_time || null,
+          venue_name: venueObj?.venue_name || 'Online / Campus TBA',
+          clearance_status: primaryFc?.clearance_status || null,
+          clearance_remarks: primaryFc?.remarks || null,
+          registered_count: registeredCount,
+          attendance_count: attendanceCount,
+        };
+      });
+
+    return jsonResponse({
+      data: {
+        department: deptRow || {
+          department_id: deptId,
+          department_name:
+            profile?.departments?.department_name ||
+            'School of Information Technology',
+          department_code: profile?.departments?.department_code || 'SIT',
+        },
+        events: mappedEvents,
+        activeMasterlist: termCtx.activeMasterlist,
+        availableSchoolYears: termCtx.availableSchoolYears,
+        availableSemesters: termCtx.availableSemesters,
+      },
+    });
+  }
+
+  // Updates adviser-controlled event approval status (Pending, Project Proposal Approved, Approved, Rejected)
+  if (action === 'updateAdviserEventStatus') {
+    const scope = resolveAdviserDepartmentScope(profile, payload);
+    if (!scope.ok) return scope.response;
+    const targetDeptId = scope.deptId;
+
+    const eventId = payload?.event_id;
+    const requestedStatus = String(payload?.approval_status || '').trim();
+    const remarks = String(payload?.remarks ?? payload?.reason ?? '').trim();
+
+    const allowedStatuses = new Set([
+      'Pending',
+      'Project Proposal Approved',
+      'Approved',
+      'Rejected',
+    ]);
+
+    if (!eventId || !allowedStatuses.has(requestedStatus)) {
+      return jsonResponse(
+        {
+          error:
+            'Valid event_id and approval_status (Pending, Project Proposal Approved, Approved, or Rejected) are required.',
+        },
+        400
+      );
+    }
+
+    if (requestedStatus === 'Rejected' && !remarks) {
+      return jsonResponse(
+        { error: 'A reason is required when rejecting an event.' },
+        400
+      );
+    }
+
+    const { data: eventRow, error: fetchErr } = await dbClient
+      .from('events')
+      .select('event_id, title, organizing_department_id, approval_status')
+      .eq('event_id', eventId)
+      .maybeSingle();
+
+    if (fetchErr) {
+      return jsonResponse({ error: fetchErr.message }, 500);
+    }
+    if (!eventRow) {
+      return jsonResponse({ error: 'Event not found.' }, 404);
+    }
+
+    const eventDeptId = Number(eventRow.organizing_department_id || 0);
+    if (eventDeptId !== targetDeptId) {
+      return jsonResponse(
+        { error: 'Forbidden: Event belongs to a different department.' },
+        403
+      );
+    }
+
+    const updateFields = {
+      approval_status: requestedStatus,
+    };
+
+    if (
+      requestedStatus === 'Approved' ||
+      requestedStatus === 'Project Proposal Approved'
+    ) {
+      updateFields.approved_by_adviser_id = profile?.user_id ?? null;
+    } else if (requestedStatus === 'Pending' || requestedStatus === 'Rejected') {
+      updateFields.approved_by_adviser_id = null;
+    }
+
+    const { data: updatedEvent, error: updErr } = await dbClient
+      .from('events')
+      .update(updateFields)
+      .eq('event_id', eventId)
+      .select('event_id, title, approval_status, approved_by_adviser_id')
+      .single();
+
+    if (updErr) {
+      return jsonResponse({ error: updErr.message }, 400);
+    }
+
+    let approvedFacilities = [];
+    if (requestedStatus === 'Approved') {
+      const facilityRemarks =
+        remarks || 'Automatically approved upon event approval by Adviser';
+
+      const { data: updatedFacilities, error: facilityErr } = await dbClient
+        .from('facility_clearances')
+        .update({
+          clearance_status: 'Approved',
+          reviewed_at: new Date().toISOString(),
+          remarks: facilityRemarks,
+        })
+        .eq('event_id', eventId)
+        .not('clearance_status', 'in', '("Superseded","No Approval Required")')
+        .select('clearance_id, event_id, venue_id, clearance_status');
+
+      if (facilityErr) {
+        return jsonResponse({ error: facilityErr.message }, 400);
+      }
+
+      approvedFacilities = Array.isArray(updatedFacilities)
+        ? updatedFacilities
+        : [];
+    }
+
+    const facilityAuditSuffix =
+      requestedStatus === 'Approved'
+        ? `|FACILITY_AUTO_APPROVED(${approvedFacilities.length})`
+        : '';
+
+    const auditTag = requestedStatus.toUpperCase().replace(/[^A-Z0-9]+/g, '_');
+    await dbClient.from('audit_logs').insert({
+      user_id: profile?.user_id ?? null,
+      action_performed: `ADVISER_EVENT_${auditTag}|${eventId}${facilityAuditSuffix}|${
+        remarks ? remarks.replace(/\|/g, '/') : eventRow.title
+      }`.slice(0, 255),
+    });
+
+    return jsonResponse({
+      data: {
+        ...updatedEvent,
+        approved_facilities: approvedFacilities,
+      },
+    });
+  }
+
+  // Loads department post-event evaluation analytics & anonymous comments for Department Adviser
+  if (action === 'getAdviserDepartmentEvaluations') {
+  const scope = resolveAdviserDepartmentScope(profile, payload);
+  if (!scope.ok) return scope.response;
+  const deptId = scope.deptId;
+
+  const targetSY = normalizeSchoolYear(
+    payload?.school_year ?? payload?.schoolYear ?? ''
+  );
+  const targetSemester = String(payload?.semester ?? '').trim();
+  const requestedEventId = String(
+    payload?.event_id ?? payload?.eventId ?? ''
+  ).trim();
+  const ratingFilter = String(
+    payload?.rating_filter ?? payload?.ratingFilter ?? 'all'
+  )
+    .trim()
+    .toLowerCase();
+
+  const [
+    { data: deptRow, error: deptErr },
+    { data: eventsData, error: eventsErr },
+    { data: responsesData, error: respErr },
+    termCtx,
+  ] = await Promise.all([
+    dbClient
+      .from('departments')
+      .select('department_id, department_code, department_name')
+      .eq('department_id', deptId)
+      .maybeSingle(),
+    dbClient
+      .from('events')
+      .select(
+        `
+        event_id,
+        title,
+        school_year,
+        semester,
+        template_id,
+        approval_status,
+        evaluation_unlocked,
+        created_at,
+        facility_clearances (
+          event_date,
+          venues ( venue_name )
+        ),
+        event_registrations (
+          registration_id,
+          registration_status
+        ),
+        attendance_logs (
+          attendance_id
+        )
+        `
+      )
+      .eq('organizing_department_id', deptId)
+      .order('created_at', { ascending: false }),
+    dbClient
+      .from('evaluation_responses')
+      .select('*'),
+    resolveMasterlistTermContext(dbClient, deptId),
+  ]);
+
+  if (deptErr || eventsErr || respErr || termCtx.error) {
+    return jsonResponse(
+      {
+        error:
+          deptErr?.message ||
+          eventsErr?.message ||
+          respErr?.message ||
+          termCtx.error ||
+          'Failed to load department evaluations.',
+      },
+      500
+    );
+  }
+
+  const termEvents = (eventsData || []).filter((ev) =>
+    eventMatchesTerm(ev, targetSY, targetSemester)
+  );
+
+  const completedEvents = termEvents
+    .map((ev) => {
+      const clearances = Array.isArray(ev.facility_clearances)
+        ? ev.facility_clearances
+        : ev.facility_clearances
+          ? [ev.facility_clearances]
+          : [];
+      const primaryFc = clearances[0] || null;
+      const venueObj = Array.isArray(primaryFc?.venues)
+        ? primaryFc.venues[0]
+        : primaryFc?.venues || null;
+
+      const statusLower = String(ev.approval_status || '')
+        .trim()
+        .toLowerCase();
+      const isCompleted =
+        Boolean(ev.evaluation_unlocked) || statusLower === 'completed';
+
+      const registeredCount = (ev.event_registrations || []).filter(
+        (r) =>
+          String(r.registration_status || '').trim().toLowerCase() !==
+          'cancelled'
+      ).length;
+      const attendanceCount = Array.isArray(ev.attendance_logs)
+        ? ev.attendance_logs.length
+        : 0;
+
+      return {
+        event_id: ev.event_id,
+        title: ev.title,
+        template_id: ev.template_id || null,
+        event_date: primaryFc?.event_date || null,
+        venue_name: venueObj?.venue_name || 'Online / Campus TBA',
+        status_label: isCompleted ? 'Completed' : ev.approval_status || 'Pending',
+        evaluation_unlocked: Boolean(ev.evaluation_unlocked),
+        is_completed: isCompleted,
+        registered_count: registeredCount,
+        attendance_count: attendanceCount,
+      };
+    })
+    .filter((ev) => ev.is_completed);
+
+  const activeEvent =
+    completedEvents.find((ev) => String(ev.event_id) === requestedEventId) ||
+    completedEvents[0] ||
+    null;
+
+  if (!activeEvent) {
+    return jsonResponse({
+      data: {
+        department: deptRow || null,
+        completedEvents: [],
+        selectedEvent: null,
+        summary: {
+          overallAverage: null,
+          totalResponses: 0,
+          allRatingsCount: 0,
+          eligibleParticipants: 0,
+          responseRate: 0,
+          evaluationClosedLabel: null,
+        },
+        questionAverages: [],
+        comments: [],
+        availableSchoolYears: termCtx.availableSchoolYears,
+        availableSemesters: termCtx.availableSemesters,
+      },
+    });
+  }
+
+  let questionsList = [];
+  if (activeEvent.template_id) {
+    const { data: qRows } = await dbClient
+      .from('evaluation_questions')
+      .select('question_id, question_text, question_type, is_required')
+      .eq('template_id', activeEvent.template_id)
+      .order('question_id', { ascending: true });
+    questionsList = Array.isArray(qRows) ? qRows : [];
+  }
+
+  const questionMap = new Map();
+  questionsList.forEach((q, idx) => {
+    questionMap.set(String(q.question_id), {
+      code: String(idx + 1).padStart(2, '0'),
+      text: q.question_text,
+      type: q.question_type || 'Likert Scale',
+    });
+  });
+
+  const eventResponses = (responsesData || []).filter(
+    (row) => String(row.event_id) === String(activeEvent.event_id)
+  );
+
+  const questionStats = new Map();
+  const ensureQuestionStat = (qId, fallbackLabel, idxNum) => {
+    const key = String(qId || `q-${idxNum}`);
+    if (!questionStats.has(key)) {
+      const meta = questionMap.get(String(qId));
+      questionStats.set(key, {
+        question_id: key,
+        code: meta?.code || String(idxNum).padStart(2, '0'),
+        statement: meta?.text || fallbackLabel || `Question ${idxNum}`,
+        sum: 0,
+        count: 0,
+      });
+    }
+    return questionStats.get(key);
+  };
+
+  questionsList.forEach((q, idx) => {
+    if (
+      String(q.question_type || '').toLowerCase().includes('text') ||
+      String(q.question_type || '').toLowerCase().includes('open')
+    ) {
+      return;
+    }
+    ensureQuestionStat(q.question_id, q.question_text, idx + 1);
+  });
+
+  let allRatingsSum = 0;
+  let allRatingsCount = 0;
+  let latestSubmittedAt = null;
+  const rawComments = [];
+
+  eventResponses.forEach((resp, respIdx) => {
+    const submittedAt = resp.submitted_at || resp.created_at || null;
+    if (
+      submittedAt &&
+      (!latestSubmittedAt || new Date(submittedAt) > new Date(latestSubmittedAt))
+    ) {
+      latestSubmittedAt = submittedAt;
+    }
+
+    const numericRating = Number(
+      resp.likert_rating ?? resp.rating ?? resp.score ?? 0
+    );
+    const commentText = String(
+      resp.text_answer ?? resp.comment ?? resp.feedback_text ?? resp.comments ?? ''
+    ).trim();
+
+    const qKey = String(resp.question_id ?? 'general');
+    if (numericRating >= 1 && numericRating <= 5) {
+      allRatingsSum += numericRating;
+      allRatingsCount += 1;
+      const stat = ensureQuestionStat(
+        qKey,
+        `Survey criterion ${questionStats.size + 1}`,
+        questionStats.size + 1
+      );
+      stat.sum += numericRating;
+      stat.count += 1;
+    }
+
+    if (commentText) {
+      rawComments.push({
+        id: resp.response_id ?? resp.evaluation_id ?? `comment-${respIdx}`,
+        authorLabel: 'Anonymous student',
+        comment: commentText,
+        rating:
+          numericRating >= 1 && numericRating <= 5
+            ? Math.round(numericRating)
+            : null,
+        submitted_at: submittedAt,
+      });
+    }
+  });
+
+  const uniqueRespondents = new Set(
+    eventResponses.map((r) =>
+      r.student_id != null
+        ? `stu-${r.student_id}`
+        : `row-${r.response_id ?? r.evaluation_id ?? Math.random()}`
+    )
+  );
+  const totalResponses = uniqueRespondents.size;
+
+  const eligibleParticipants =
+    activeEvent.registered_count > 0
+      ? activeEvent.registered_count
+      : Math.max(activeEvent.attendance_count, totalResponses);
+
+  const responseRate =
+    eligibleParticipants > 0
+      ? Math.min(100, Math.round((totalResponses / eligibleParticipants) * 100))
+      : 0;
+
+  const filteredNumericSum =
+    ratingFilter !== 'all' && Number(ratingFilter) >= 1 && Number(ratingFilter) <= 5
+      ? eventResponses
+          .map((r) => Number(r.likert_rating ?? r.rating ?? r.score ?? 0))
+          .filter((n) => Math.round(n) === Number(ratingFilter))
+          .reduce((acc, n) => acc + n, 0)
+      : allRatingsSum;
+
+  const filteredNumericCount =
+    ratingFilter !== 'all' && Number(ratingFilter) >= 1 && Number(ratingFilter) <= 5
+      ? eventResponses
+          .map((r) => Number(r.likert_rating ?? r.rating ?? r.score ?? 0))
+          .filter((n) => Math.round(n) === Number(ratingFilter)).length
+      : allRatingsCount;
+
+  const overallAverage =
+    filteredNumericCount > 0
+      ? Number((filteredNumericSum / filteredNumericCount).toFixed(1))
+      : null;
+
+  const questionAverages = Array.from(questionStats.values()).map((q) => ({
+    question_id: q.question_id,
+    code: q.code,
+    statement: q.statement,
+    average: q.count > 0 ? Number((q.sum / q.count).toFixed(1)) : 0,
+    responses_count: q.count,
+  }));
+
+  const filteredComments = rawComments
+    .filter((c) => {
+      if (ratingFilter === 'all') return true;
+      const targetScore = Number(ratingFilter);
+      if (!targetScore) return true;
+      return c.rating === targetScore;
+    })
+    .sort(
+      (a, b) =>
+        new Date(b.submitted_at || 0).getTime() -
+        new Date(a.submitted_at || 0).getTime()
+    );
+
+  return jsonResponse({
+    data: {
+      department: deptRow || null,
+      completedEvents,
+      selectedEvent: activeEvent,
+      summary: {
+        overallAverage,
+        totalResponses,
+        allRatingsCount,
+        eligibleParticipants,
+        responseRate,
+        latestSubmittedAt,
+      },
+      questionAverages,
+      comments: filteredComments,
+      availableSchoolYears: termCtx.availableSchoolYears,
+      availableSemesters: termCtx.availableSemesters,
+    },
+  });
+}
+
+  // Loads distributed certificates & email delivery statuses for Department Adviser
+  if (action === 'getAdviserDepartmentCertificates') {
+    const scope = resolveAdviserDepartmentScope(profile, payload);
+    if (!scope.ok) return scope.response;
+    const deptId = scope.deptId;
+
+    const targetSY = normalizeSchoolYear(
+      payload?.school_year ?? payload?.schoolYear ?? ''
+    );
+    const targetSemester = String(payload?.semester ?? '').trim();
+
+    const [
+      { data: deptRow, error: deptErr },
+      { data: eventsData, error: eventsErr },
+      { data: certsData, error: certsErr },
+      { data: usersData, error: usersErr },
+      termCtx,
+    ] = await Promise.all([
+      dbClient
+        .from('departments')
+        .select('department_id, department_code, department_name')
+        .eq('department_id', deptId)
+        .maybeSingle(),
+      dbClient
+        .from('events')
+        .select(
+          `
+          event_id,
+          title,
+          school_year,
+          semester,
+          approval_status,
+          evaluation_unlocked,
+          created_at,
+          facility_clearances (
+            event_date
+          )
+          `
+        )
+        .eq('organizing_department_id', deptId)
+        .order('created_at', { ascending: false }),
+      dbClient
+        .from('issued_certificates')
+        .select('*')
+        .order('issued_at', { ascending: false }),
+      dbClient
+        .from('users')
+        .select('user_id, dwcc_id_number, fullname, email'),
+      resolveMasterlistTermContext(dbClient, deptId),
+    ]);
+
+    if (deptErr || eventsErr || certsErr || usersErr || termCtx.error) {
+      return jsonResponse(
+        {
+          error:
+            deptErr?.message ||
+            eventsErr?.message ||
+            certsErr?.message ||
+            usersErr?.message ||
+            termCtx.error ||
+            'Failed to load distributed certificates.',
+        },
+        500
+      );
+    }
+
+    const termEvents = (eventsData || []).filter((ev) =>
+      eventMatchesTerm(ev, targetSY, targetSemester)
+    );
+
+    const eventMap = new Map();
+    const eventFilterOptions = [];
+
+    termEvents.forEach((ev) => {
+      const clearances = Array.isArray(ev.facility_clearances)
+        ? ev.facility_clearances
+        : ev.facility_clearances
+          ? [ev.facility_clearances]
+          : [];
+      const primaryFc = clearances[0] || null;
+
+      eventMap.set(String(ev.event_id), ev);
+      eventFilterOptions.push({
+        event_id: ev.event_id,
+        title: ev.title,
+        event_date: primaryFc?.event_date || null,
+      });
+    });
+
+    const userMap = new Map();
+    (usersData || []).forEach((u) => {
+      userMap.set(String(u.user_id), u);
+    });
+
+    const normalizeDeliveryStatus = (rawStatus, pdfPath) => {
+      const val = String(rawStatus || '').trim().toLowerCase();
+      if (['delivered', 'confirmed'].includes(val)) return 'Delivered';
+      if (['sent', 'sent to gmail', 'dispatched'].includes(val)) {
+        return pdfPath ? 'Delivered' : 'Sent to Gmail';
+      }
+      if (['failed', 'error'].includes(val)) return 'Failed';
+      return 'Sent to Gmail';
+    };
+
+    const mappedCertificates = (certsData || [])
+      .filter((cert) => eventMap.has(String(cert.event_id)))
+      .map((cert, idx) => {
+        const ev = eventMap.get(String(cert.event_id));
+        const student = cert.student_id
+          ? userMap.get(String(cert.student_id))
+          : null;
+
+        const fullName =
+          String(cert.issued_student_fullname || '').trim() ||
+          String(student?.fullname || '').trim() ||
+          'DWCC Student';
+
+        const dwccIdNumber =
+          student?.dwcc_id_number ||
+          cert.dwcc_id_number ||
+          'N/A';
+
+        const deliveryStatus = normalizeDeliveryStatus(
+          cert.email_dispatch_status,
+          cert.pdf_file_path
+        );
+
+        return {
+          certificate_id: cert.certificate_id ?? `cert-${idx}`,
+          certificate_code:
+            cert.certificate_code || `DWCC-${cert.event_id}-${idx + 1}`,
+          event_id: cert.event_id,
+          event_title: ev?.title || cert.event_id,
+          student_id: cert.student_id || null,
+          student_name: fullName,
+          dwcc_id_number: dwccIdNumber,
+          pdf_file_path: cert.pdf_file_path || null,
+          email_dispatch_status: cert.email_dispatch_status || 'Sent',
+          delivery_status: deliveryStatus,
+          issued_at: cert.issued_at || cert.created_at || null,
+        };
+      });
+
+    return jsonResponse({
+      data: {
+        department: deptRow || null,
+        certificates: mappedCertificates,
+        eventOptions: eventFilterOptions,
+        availableSchoolYears: termCtx.availableSchoolYears,
+        availableSemesters: termCtx.availableSemesters,
+      },
+    });
+  }
+
+  // Loads department user/officer accounts for Adviser Officer Access Management
+  if (action === 'getAdviserOfficerDirectory') {
+    const scope = resolveAdviserDepartmentScope(profile, payload);
+    if (!scope.ok) return scope.response;
+    const targetDeptId = scope.deptId;
+
+    const { data: rows, error: usersErr } = await dbClient
+      .from('users')
+      .select(
+        `
+        user_id,
+        dwcc_id_number,
+        fullname,
+        email,
+        department_id,
+        account_status,
+        created_at,
+        roles:role_id (
+          role_id,
+          role_name
+        )
+        `
+      )
+      .eq('department_id', targetDeptId)
+      .order('fullname', { ascending: true });
+
+    if (usersErr) {
+      return jsonResponse(
+        { error: `Failed to load officer directory: ${usersErr.message}` },
+        500
+      );
+    }
+
+    const members = (rows || []).map((u) => {
+      const roleObj = Array.isArray(u?.roles) ? u.roles[0] : u?.roles;
+      const resolvedRoleName = roleObj?.role_name || 'Student';
+
+      const computedFullname =
+        String(u?.fullname || '').trim() || 'Unnamed User';
+
+      return {
+        user_id: u.user_id,
+        dwcc_id_number: u.dwcc_id_number || '',
+        fullname: computedFullname,
+        email: u.email || '',
+        department_id: u.department_id,
+        account_status: u.account_status || 'Active',
+        created_at: u.created_at,
+        role_name: resolvedRoleName,
+      };
+    });
+
+    return jsonResponse({ data: { members } });
+  }
+
+  // ==========================================================
+  // 3. Officer Functions
+  // ==========================================================
+
+  if (action === 'getActiveVenues') {
+    const { data, error } = await dbClient
+      .from('venues')
+      .select('*')
+      .eq('is_active', true)
+      .order('venue_name', { ascending: true });
+
+    if (error) {
+      return jsonResponse(
+        { error: `Failed to load active venues: ${error.message}` },
+        500
+      );
+    }
+
+    return jsonResponse({ data: { venues: data ?? [] } });
+  }
+
+  if (action === 'getNextEventId') {
+    if (!hasAllowedRole(profile, ['officer'])) {
+      return jsonResponse(
+        { error: 'Forbidden: Officer access required.' },
+        403
+      );
+    }
+
+    const prefix = String(
+      payload?.prefix || `EVT-${new Date().getFullYear()}-`
+    ).trim();
+
+    const { data, error } = await dbClient
+      .from('events')
+      .select('event_id')
+      .ilike('event_id', `${sanitizeFilterValue(prefix)}%`);
+
+    if (error) {
+      return jsonResponse(
+        { error: `Failed to generate next Event ID: ${error.message}` },
+        500
+      );
+    }
+
+    const eventIds = (data || []).map((row) => row.event_id).filter(Boolean);
+    let maxNum = 0;
+    eventIds.forEach((id) => {
+      const match = String(id).match(/(\d+)$/);
+      if (match) {
+        const num = parseInt(match[1], 10);
+        if (!Number.isNaN(num) && num > maxNum) {
+          maxNum = num;
+        }
+      }
+    });
+
+    const nextEventId = `${prefix}${String(maxNum + 1).padStart(3, '0')}`;
+    return jsonResponse({ data: { nextEventId, eventIds } });
+  }
+
+  if (action === 'createEventRequest') {
+    if (!hasAllowedRole(profile, ['officer'])) {
+      return jsonResponse(
+        { error: 'Forbidden: Officer access required.' },
+        403
+      );
+    }
+
+    const departmentId = Number(
+      payload?.event?.organizing_department_id ?? profile.department_id
+    );
+    const officerId = Number(
+      payload?.event?.created_by_officer_id ?? profile.user_id
+    );
+
+    if (!departmentId || !officerId) {
+      return jsonResponse(
+        { error: 'Officer profile and department are required to create an event.' },
+        400
+      );
+    }
+
+    let venueRecord = null;
+    const requestedVenueId = Number(payload?.facilityRequest?.venue_id);
+    if (requestedVenueId > 0) {
+      const { data: venueData, error: venueErr } = await dbClient
+        .from('venues')
+        .select('*')
+        .eq('venue_id', requestedVenueId)
+        .maybeSingle();
+
+      if (venueErr) {
+        return jsonResponse(
+          { error: `Failed to verify selected venue: ${venueErr.message}` },
+          500
+        );
+      }
+      venueRecord = venueData || null;
+    }
+
+    let onlineVenueRecord = null;
+    const isOnlineRequest =
+      String(payload?.facilityRequest?.clearance_status || '').trim() ===
+      'No Approval Required' ||
+      (String(payload?.event?.description || '').includes('[Modality: Online]') &&
+        !requestedVenueId);
+
+    if (isOnlineRequest && !requestedVenueId) {
+      const { data: onlineRows } = await dbClient
+        .from('venues')
+        .select('*')
+        .ilike('venue_name', '%online%')
+        .limit(1);
+      onlineVenueRecord =
+        Array.isArray(onlineRows) && onlineRows[0] ? onlineRows[0] : null;
+    }
+
+    const validation = validateEventCreationPayload(
+      payload,
+      venueRecord,
+      onlineVenueRecord
+    );
+    if (!validation.ok) {
+      return jsonResponse({ error: validation.error }, 400);
+    }
+
+    const { cleanEvent, cleanFacilityRequest } = validation;
+
+    const { data: createdEvent, error: eventErr } = await dbClient
+      .from('events')
+      .insert({
+        ...cleanEvent,
+        organizing_department_id: departmentId,
+        created_by_officer_id: officerId,
+      })
+      .select()
+      .single();
+
+    if (eventErr || !createdEvent) {
+      return jsonResponse(
+        {
+          error: `Failed to create event request: ${eventErr?.message || 'Unknown error'
+            }`,
+        },
+        500
+      );
+    }
+
+    let createdClearance = null;
+    if (cleanFacilityRequest) {
+      const { data: fcData, error: fcErr } = await dbClient
+        .from('facility_clearances')
+        .insert({
+          event_id: createdEvent.event_id,
+          ...cleanFacilityRequest,
+        })
+        .select()
+        .single();
+
+      if (fcErr) {
+        await dbClient
+          .from('events')
+          .delete()
+          .eq('event_id', createdEvent.event_id);
+
+        return jsonResponse(
+          { error: `Failed to save facility clearance record: ${fcErr.message}` },
+          500
+        );
+      }
+
+      createdClearance = fcData;
+    }
+
+    const auditAction = String(
+      payload?.auditAction ||
+      `EVENT_REQUEST_SUBMITTED|${createdEvent.event_id}|${createdEvent.title}|${createdEvent.school_year}|${createdEvent.semester}`
+    ).trim();
+
+    const { error: auditErr } = await dbClient.from('audit_logs').insert({
+      user_id: profile.user_id,
+      action_performed: auditAction,
+    });
+
+    if (auditErr) {
+      console.warn('Audit log insert skipped/failed:', auditErr.message);
+    }
+
+    return jsonResponse({
+      data: {
+        event_id: createdEvent.event_id,
+        event: createdEvent,
+        facilityClearance: createdClearance,
+      },
+    });
+  }
+
+  if (action === 'getOfficerEventsDirectory') {
+    if (!hasAllowedRole(profile, ['officer'])) {
+      return jsonResponse(
+        { error: 'Forbidden: Officer access required.' },
+        403
+      );
+    }
+
+    const departmentId = Number(payload?.departmentId ?? profile.department_id);
+    if (!departmentId) {
+      return jsonResponse(
+        { error: 'Department ID is required to load department events.' },
+        400
+      );
+    }
+
+    const [
+      { data: eventsData, error: eventsErr },
+      { data: workflowLogs, error: logsErr },
+      termCtx,
+    ] = await Promise.all([
+      dbClient
+        .from('events')
+        .select(
+          `
+          event_id,
+          title,
+          school_year,
+          semester,
+          is_paid_event,
+          registration_fee,
+          audience_scope,
+          max_registration_limit,
+          registration_deadline,
+          approval_status,
+          created_at,
+          organizing_department_id,
+          facility_clearances (
+            clearance_id,
+            event_date,
+            start_time,
+            end_time,
+            clearance_status,
+            venues ( venue_name )
+          ),
+          event_registrations ( registration_id, registration_status ),
+          attendance_logs ( attendance_id )
+        `
+        )
+        .eq('organizing_department_id', departmentId)
+        .order('created_at', { ascending: false }),
+      dbClient
+        .from('audit_logs')
+        .select('action_performed')
+        .or(
+          'action_performed.ilike.EVENT_PUBLISHED|%,action_performed.ilike.EVENT_REJECTED|%,action_performed.ilike.EVENT_PROPOSAL_REJECTED|%,action_performed.ilike.EVENT_CANCELLED_BY_DEPT|%'
+        ),
+      resolveMasterlistTermContext(dbClient, departmentId),
+    ]);
+
+    if (eventsErr || logsErr || termCtx.error) {
+      return jsonResponse(
+        {
+          error:
+            eventsErr?.message ||
+            logsErr?.message ||
+            termCtx.error ||
+            'Failed to load department events directory.',
+        },
+        500
+      );
+    }
+
+    const publishedLogs = (workflowLogs ?? []).filter((row) =>
+      String(row.action_performed || '').startsWith('EVENT_PUBLISHED|')
+    );
+
+    return jsonResponse({
+      data: {
+        events: eventsData ?? [],
+        publishedLogs,
+        auditLogs: workflowLogs ?? [],
+        activeMasterlist: termCtx.activeMasterlist,
+        masterlists: termCtx.masterlists,
+        availableSchoolYears: termCtx.availableSchoolYears,
+        availableSemesters: termCtx.availableSemesters,
+      },
+    });
+  }
+
+  if (action === 'cancelOfficerEvent') {
+    if (!hasAllowedRole(profile, ['officer'])) {
+      return jsonResponse(
+        { error: 'Forbidden: Officer access required.' },
+        403
+      );
+    }
+
+    const eventId = String(payload?.eventId ?? payload?.event_id ?? '').trim();
+    const reason = String(payload?.reason ?? '').trim();
+    const departmentId = Number(payload?.departmentId ?? profile.department_id);
+
+    if (!eventId) {
+      return jsonResponse({ error: 'Event ID is required.' }, 400);
+    }
+
+    const { data: existingEvent, error: fetchErr } = await dbClient
+      .from('events')
+      .select('event_id, title, organizing_department_id, approval_status')
+      .eq('event_id', eventId)
+      .maybeSingle();
+
+    if (fetchErr) {
+      return jsonResponse(
+        { error: `Failed to verify event: ${fetchErr.message}` },
+        500
+      );
+    }
+
+    if (!existingEvent) {
+      return jsonResponse({ error: 'Event not found.' }, 404);
+    }
+
+    if (
+      departmentId &&
+      Number(existingEvent.organizing_department_id) !== departmentId
+    ) {
+      return jsonResponse(
+        { error: 'Forbidden: You can only cancel events for your department.' },
+        403
+      );
+    }
+
+    if (existingEvent.approval_status === 'Rejected') {
+      return jsonResponse(
+        { error: 'Rejected events cannot be marked as department-cancelled.' },
+        400
+      );
+    }
+
+    const { data: updatedEvent, error: updateErr } = await dbClient
+      .from('events')
+      .update({ approval_status: 'Cancelled' })
+      .eq('event_id', eventId)
+      .select()
+      .single();
+
+    if (updateErr) {
+      return jsonResponse(
+        { error: `Failed to cancel event: ${updateErr.message}` },
+        500
+      );
+    }
+
+    const auditEntry = `EVENT_CANCELLED_BY_DEPT|${existingEvent.event_id}|${existingEvent.title
+      }${reason ? `|${reason}` : ''}`;
+
+    const { error: auditErr } = await dbClient.from('audit_logs').insert({
+      user_id: profile.user_id,
+      action_performed: auditEntry,
+    });
+
+    if (auditErr) {
+      console.warn('Audit log insert skipped/failed:', auditErr.message);
+    }
+
+    return jsonResponse({
+      data: {
+        event: updatedEvent,
+        cancelledByDepartment: true,
+        cancellationReason: reason || null,
+      },
+    });
+  }
+
+  if (action === 'getOfficerOverviewDashboard') {
+    if (!hasAllowedRole(profile, ['officer'])) {
+      return jsonResponse(
+        { error: 'Forbidden: Officer access required.' },
+        403
+      );
+    }
+
+    const departmentId = Number(payload?.departmentId ?? profile.department_id);
+    const { schoolYear, semester } = parseTermFilter(payload);
+
+    if (!departmentId) {
+      return jsonResponse(
+        { error: 'Department ID is required for officer overview.' },
+        400
+      );
+    }
+
+    const termCtx = await resolveMasterlistTermContext(dbClient, departmentId);
+    if (termCtx.error) {
+      return jsonResponse(
+        { error: `Failed to load masterlist terms: ${termCtx.error}` },
+        500
+      );
+    }
+
+    const { error: mlErr, masterlists: scopedMasterlists } =
+      await fetchDepartmentMasterlists(dbClient, {
+        departmentId,
+        schoolYear,
+        semester,
+      });
+
+    if (mlErr) {
+      return jsonResponse(
+        { error: `Failed to load department masterlists: ${mlErr.message}` },
+        500
+      );
+    }
+
+    const masterlistIds = scopedMasterlists.map((m) => m.masterlist_id);
+    let masterlistEntries = [];
+    if (masterlistIds.length > 0) {
+      const { data: entriesData, error: entriesErr } = await dbClient
+        .from('masterlist_entries')
+        .select('entry_id, dwcc_id_number, masterlist_id')
+        .in('masterlist_id', masterlistIds);
+
+      if (entriesErr) {
+        return jsonResponse(
+          { error: `Failed to load masterlist entries: ${entriesErr.message}` },
+          500
+        );
+      }
+      masterlistEntries = entriesData ?? [];
+    }
+
+    const [
+      { data: eventsData, error: eventsErr },
+      { data: venuesData, error: venuesErr },
+      { data: auditLogsData, error: logsErr },
+    ] = await Promise.all([
+      dbClient
+        .from('events')
+        .select(
+          `
+          event_id,
+          title,
+          school_year,
+          semester,
+          is_paid_event,
+          registration_fee,
+          audience_scope,
+          approval_status,
+          evaluation_unlocked,
+          created_at,
+          organizing_department_id,
+          facility_clearances (
+            clearance_id,
+            event_date,
+            start_time,
+            end_time,
+            clearance_status,
+            venues ( venue_name )
+          ),
+          event_registrations ( registration_id, registration_status ),
+          attendance_logs ( attendance_id )
+        `
+        )
+        .eq('organizing_department_id', departmentId)
+        .order('created_at', { ascending: false }),
+      dbClient
+        .from('venues')
+        .select('venue_id, venue_name')
+        .order('venue_name', { ascending: true }),
+      dbClient
+        .from('audit_logs')
+        .select('action_performed')
+        .or(
+          'action_performed.ilike.EVENT_PUBLISHED|%,action_performed.ilike.EVENT_DRAFT_CREATED|%,action_performed.ilike.MASTERLIST_ENTRY_EXCLUDED|%'
+        ),
+    ]);
+
+    if (eventsErr || venuesErr || logsErr) {
+      return jsonResponse(
+        {
+          error:
+            eventsErr?.message ||
+            venuesErr?.message ||
+            logsErr?.message ||
+            'Failed to load officer overview data.',
+        },
+        500
+      );
+    }
+
+    const excludedIds = [];
+    (auditLogsData || []).forEach((log) => {
+      const [code, id] = String(log.action_performed || '').split('|');
+      if (code === 'MASTERLIST_ENTRY_EXCLUDED' && id) {
+        excludedIds.push(id);
+      }
+    });
+
+    return jsonResponse({
+      data: {
+        scopedSchoolYear: schoolYear,
+        scopedSemester: semester,
+        activeMasterlist: termCtx.activeMasterlist,
+        availableSchoolYears: termCtx.availableSchoolYears,
+        availableSemesters: termCtx.availableSemesters,
+        masterlists: scopedMasterlists,
+        masterlistEntries,
+        excludedIds,
+        events: (eventsData ?? []).filter((ev) =>
+          eventMatchesTerm(ev, schoolYear, semester)
+        ),
+        venues: venuesData ?? [],
+        auditLogs: auditLogsData ?? [],
+      },
+    });
+  }
+
+  if (action === 'getOfficerMasterlistRoster') {
+    if (!hasAllowedRole(profile, ['officer'])) {
+      return jsonResponse(
+        { error: 'Forbidden: Officer access required.' },
+        403
+      );
+    }
+
+    const departmentId = Number(payload?.departmentId ?? profile.department_id);
+    const { schoolYear, semester } = parseTermFilter(payload);
+    const requestedScope =
+      payload?.rosterScope === 'previous' ? 'previous' : 'active';
+
+    if (!departmentId) {
+      return jsonResponse(
+        { error: 'Department ID is required to load the masterlist roster.' },
+        400
+      );
+    }
+
+    const { data: usersData, error: usersErr } = await dbClient
+      .from('users')
+      .select(
+        `
+        user_id,
+        dwcc_id_number,
+        fullname,
+        email,
+        account_status,
+        rfid_tag_uid,
+        department_id,
+        departments:department_id( department_code, department_name ),
+        roles:role_id ( role_name )
+      `
+      )
+      .eq('department_id', departmentId);
+
+    if (usersErr) {
+      return jsonResponse(
+        { error: `Failed to load department users: ${usersErr.message}` },
+        500
+      );
+    }
+
+    const { students, excludedIds } = partitionDepartmentUsers(usersData || []);
+
+    const {
+      error: mlErr,
+      masterlists: matchingLists,
+      targetTerm,
+      scope,
+    } = await resolveMasterlistsForScope(dbClient, {
+      departmentId,
+      schoolYear,
+      semester,
+      rosterScope: requestedScope,
+    });
+
+    if (mlErr) {
+      return jsonResponse(
+        { error: `Failed to load masterlists: ${mlErr.message}` },
+        500
+      );
+    }
+
+    const activeMasterlist = matchingLists[0] || null;
+    const masterlistIds = matchingLists.map((m) => m.masterlist_id);
+
+    let entries = [];
+    if (masterlistIds.length > 0) {
+      const { data: entriesData, error: entriesErr } = await dbClient
+        .from('masterlist_entries')
+        .select(
+          'entry_id, masterlist_id, dwcc_id_number, full_name, course_and_year, gender, email, verification_status'
+        )
+        .in('masterlist_id', masterlistIds)
+        .order('entry_id', { ascending: true });
+
+      if (entriesErr) {
+        return jsonResponse(
+          { error: `Failed to load masterlist entries: ${entriesErr.message}` },
+          500
+        );
+      }
+
+      const excludedSet = new Set(excludedIds);
+      const userById = new Map();
+      const userByEmail = new Map();
+
+      students.forEach((st) => {
+        if (st.dwcc_id_number) {
+          userById.set(String(st.dwcc_id_number).trim().toLowerCase(), st);
+        }
+        if (st.email) {
+          userByEmail.set(String(st.email).trim().toLowerCase(), st);
+        }
+      });
+
+      entries = (entriesData || [])
+        .filter((entry) => {
+          const idNorm = String(entry.dwcc_id_number || '').trim().toLowerCase();
+          return !idNorm || !excludedSet.has(idNorm);
+        })
+        .map((entry) => {
+          const idNorm = String(entry.dwcc_id_number || '').trim().toLowerCase();
+          const emailNorm = String(entry.email || '').trim().toLowerCase();
+          const matchedUser =
+            (idNorm && userById.get(idNorm)) ||
+            (emailNorm && userByEmail.get(emailNorm)) ||
+            null;
+
+          return {
+            ...entry,
+            has_account: Boolean(matchedUser),
+            account_status: matchedUser?.account_status || null,
+            account_email: matchedUser?.email || entry.email || null,
+            user_id: matchedUser?.user_id || null,
+          };
+        });
+    }
+
+    return jsonResponse({
+      data: {
+        rosterScope: scope,
+        targetTerm: {
+          schoolYear: schoolYear || targetTerm?.schoolYear || '',
+          semester: semester || targetTerm?.semester || '',
+        },
+        masterlist: activeMasterlist,
+        masterlists: matchingLists,
+        entries,
+        students,
+        excludedIds,
+      },
+    });
+  }
+
+  if (action === 'getOfficerMasterlistHistory') {
+    if (!hasAllowedRole(profile, ['officer'])) {
+      return jsonResponse(
+        { error: 'Forbidden: Officer access required.' },
+        403
+      );
+    }
+
+    const departmentId = Number(payload?.departmentId ?? profile.department_id);
+    const { schoolYear, semester } = parseTermFilter(payload);
+
+    if (!departmentId) {
+      return jsonResponse(
+        { error: 'Department ID is required to load masterlist upload history.' },
+        400
+      );
+    }
+
+    const [
+      { data: usersData, error: usersErr },
+      { error: mlErr, masterlists: masterlistsData },
+    ] = await Promise.all([
+      dbClient
+        .from('users')
+        .select('dwcc_id_number, roles ( role_name )')
+        .eq('department_id', departmentId),
+      fetchDepartmentMasterlists(dbClient, {
+        departmentId,
+        schoolYear,
+        semester,
+        includeEntries: true,
+      }),
+    ]);
+
+    if (usersErr || mlErr) {
+      return jsonResponse(
+        {
+          error:
+            usersErr?.message ||
+            mlErr?.message ||
+            'Failed to load masterlist upload history.',
+        },
+        500
+      );
+    }
+
+    const { students, excludedIds } = partitionDepartmentUsers(usersData || []);
+    const registeredStudentIds = new Set(
+      students
+        .map((u) => String(u.dwcc_id_number || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+    const excludedNonStudentIds = new Set(excludedIds);
+
+    const history = masterlistsData.map((row, index) => {
+      const studentEntries = (row.masterlist_entries || []).filter((entry) => {
+        const idNorm = String(entry.dwcc_id_number || '').trim().toLowerCase();
+        return idNorm && !excludedNonStudentIds.has(idNorm);
+      });
+
+      const withoutAccountCount = studentEntries.filter((entry) => {
+        const idNorm = String(entry.dwcc_id_number || '').trim().toLowerCase();
+        return !registeredStudentIds.has(idNorm);
+      }).length;
+
+      const cleanSY = normalizeSchoolYear(row.school_year);
+
+      return {
+        id: row.masterlist_id,
+        masterlist_id: row.masterlist_id,
+        file_name: row.file_name,
+        fileName: row.file_name,
+        school_year: cleanSY,
+        schoolYear: cleanSY,
+        semester: row.semester,
+        is_active: Boolean(row.is_active),
+        uploaded_at: row.uploaded_at,
+        uploaded_by_officer_id: row.uploaded_by_officer_id ?? null,
+        rowsParsed: studentEntries.length,
+        totalEntries: studentEntries.length,
+        matchedCount: studentEntries.length - withoutAccountCount,
+        withoutAccountCount,
+        isWarningSubtitle: withoutAccountCount > 0,
+        subtitle:
+          withoutAccountCount > 0
+            ? `${withoutAccountCount} ${withoutAccountCount === 1 ? 'student has' : 'students have'
+            } not created an account yet`
+            : row.is_active || index === 0
+              ? 'Active roster · All accounts registered'
+              : 'Previous version',
+        status: withoutAccountCount > 0 ? 'Unmatched' : 'Matched',
+        isLatest: index === 0,
+      };
+    });
+
+    return jsonResponse({
+      data: { history, masterlists: masterlistsData },
+    });
+  }
+
+  if (action === 'saveOfficerMasterlist') {
+    if (!hasAllowedRole(profile, ['officer'])) {
+      return jsonResponse(
+        { error: 'Forbidden: Officer access required.' },
+        403
+      );
+    }
+
+    const departmentId = Number(payload?.departmentId ?? profile.department_id);
+    const { schoolYear, semester } = parseTermFilter(payload);
+    const fileName = String(
+      payload?.fileName ?? payload?.file_name ?? 'masterlist.csv'
+    ).trim();
+    const rawEntries = Array.isArray(payload?.entries)
+      ? payload.entries
+      : Array.isArray(payload?.rows)
+        ? payload.rows
+        : Array.isArray(payload?.parsedRows)
+          ? payload.parsedRows
+          : Array.isArray(payload?.students)
+            ? payload.students
+            : [];
+
+    if (!departmentId) {
+      return jsonResponse(
+        { error: 'Department ID is required to save a masterlist.' },
+        400
+      );
+    }
+    if (!schoolYear || !semester) {
+      return jsonResponse(
+        { error: 'School year and semester are required.' },
+        400
+      );
+    }
+    if (!fileName) {
+      return jsonResponse(
+        { error: 'Masterlist file name is required.' },
+        400
+      );
+    }
+    if (rawEntries.length === 0) {
+      return jsonResponse(
+        { error: 'At least one student entry is required to save a masterlist.' },
+        400
+      );
+    }
+
+    const dedupedById = new Map();
+    for (const item of rawEntries) {
+      const dwccId = String(
+        item?.dwcc_id_number ??
+        item?.dwccIdNumber ??
+        item?.dwccId ??
+        item?.student_number ??
+        item?.studentId ??
+        item?.['I.D. No.'] ??
+        item?.i_d_no ??
+        ''
+      ).trim();
+
+      const fullName = String(
+        item?.full_name ??
+        item?.fullName ??
+        item?.fullname ??
+        item?.Name ??
+        item?.name ??
+        ''
+      ).trim();
+
+      if (!dwccId || !fullName) continue;
+
+      const key = dwccId.toLowerCase();
+      if (!dedupedById.has(key)) {
+        const emailRaw = String(item?.email || '').trim().toLowerCase();
+        const course = String(
+          item?.course ?? item?.Course ?? item?.program ?? ''
+        ).trim();
+        const yearLevel = String(
+          item?.year_level ??
+          item?.['Year Level'] ??
+          item?.yearLevel ??
+          item?.year ??
+          ''
+        ).trim();
+        const combinedCourseYear = [course, yearLevel].filter(Boolean).join(' ');
+        const courseAndYear = String(
+          item?.course_and_year ??
+          item?.courseAndYear ??
+          combinedCourseYear
+        ).trim();
+        const gender = String(item?.gender ?? item?.Gender ?? '').trim();
+
+        dedupedById.set(key, {
+          dwcc_id_number: dwccId,
+          full_name: fullName,
+          course_and_year: courseAndYear || null,
+          gender: gender || null,
+          email: emailRaw || null,
+        });
+      }
+    }
+
+    const cleanEntries = Array.from(dedupedById.values());
+    if (cleanEntries.length === 0) {
+      return jsonResponse(
+        { error: 'No valid entries with both DWCC ID and full name were found.' },
+        400
+      );
+    }
+
+    const { data: deptUsers, error: usersErr } = await dbClient
+      .from('users')
+      .select('dwcc_id_number, email')
+      .eq('department_id', departmentId);
+
+    if (usersErr) {
+      return jsonResponse(
+        { error: `Failed to verify existing user accounts: ${usersErr.message}` },
+        500
+      );
+    }
+
+    const matchedIds = new Set();
+    const matchedEmails = new Set();
+    (deptUsers || []).forEach((u) => {
+      if (u.dwcc_id_number) {
+        matchedIds.add(String(u.dwcc_id_number).trim().toLowerCase());
+      }
+      if (u.email) {
+        matchedEmails.add(String(u.email).trim().toLowerCase());
+      }
+    });
+
+    const { data: existingLists, error: existingErr } = await dbClient
+      .from('masterlists')
+      .select('masterlist_id, school_year, semester, is_active')
+      .eq('department_id', departmentId)
+      .eq('is_active', true);
+
+    if (existingErr) {
+      return jsonResponse(
+        { error: `Failed to check existing active masterlists: ${existingErr.message}` },
+        500
+      );
+    }
+
+    const idsToDeactivate = (existingLists || [])
+      .filter((m) => matchesTerm(m, schoolYear, semester))
+      .map((m) => m.masterlist_id);
+
+    if (idsToDeactivate.length > 0) {
+      const { error: deactivateErr } = await dbClient
+        .from('masterlists')
+        .update({ is_active: false })
+        .in('masterlist_id', idsToDeactivate);
+
+      if (deactivateErr) {
+        return jsonResponse(
+          { error: `Failed to deactivate previous masterlist: ${deactivateErr.message}` },
+          500
+        );
+      }
+    }
+
+    const { data: createdMasterlist, error: insertMlErr } = await dbClient
+      .from('masterlists')
+      .insert({
+        department_id: departmentId,
+        uploaded_by_officer_id: profile.user_id,
+        school_year: schoolYear,
+        semester,
+        file_name: fileName,
+        is_active: true,
+      })
+      .select()
+      .single();
+
+    if (insertMlErr || !createdMasterlist) {
+      return jsonResponse(
+        {
+          error: `Failed to create masterlist record: ${insertMlErr?.message || 'Unknown error'
+            }`,
+        },
+        500
+      );
+    }
+
+    const entryRows = cleanEntries.map((entry) => {
+      const idHit = matchedIds.has(entry.dwcc_id_number.toLowerCase());
+      const emailHit = entry.email ? matchedEmails.has(entry.email) : false;
+      return {
+        masterlist_id: createdMasterlist.masterlist_id,
+        dwcc_id_number: entry.dwcc_id_number,
+        full_name: entry.full_name,
+        course_and_year: entry.course_and_year,
+        gender: entry.gender,
+        email: entry.email,
+        verification_status: idHit || emailHit ? 'Matched' : 'Pending',
+      };
+    });
+
+    const { data: insertedEntries, error: insertEntriesErr } = await dbClient
+      .from('masterlist_entries')
+      .insert(entryRows)
+      .select();
+
+    if (insertEntriesErr) {
+      await dbClient
+        .from('masterlists')
+        .delete()
+        .eq('masterlist_id', createdMasterlist.masterlist_id);
+
+      return jsonResponse(
+        { error: `Failed to save masterlist entries: ${insertEntriesErr.message}` },
+        500
+      );
+    }
+
+    const { error: auditErr } = await dbClient.from('audit_logs').insert({
+      user_id: profile.user_id,
+      action_performed: `MASTERLIST_UPLOADED|${createdMasterlist.masterlist_id}|${fileName}|${schoolYear}|${semester}|${insertedEntries?.length || 0
+        }`,
+    });
+
+    if (auditErr) {
+      console.warn('Audit log insert skipped/failed:', auditErr.message);
+    }
+
+    return jsonResponse({
+      data: {
+        masterlist: createdMasterlist,
+        entries: insertedEntries ?? [],
+        savedCount: insertedEntries?.length ?? 0,
+      },
+    });
+  }
+
+  if (action === 'getFacilityScheduleAndRequests') {
+    if (!hasAllowedRole(profile, ['officer'])) {
+      return jsonResponse(
+        { error: 'Forbidden: Officer access required.' },
+        403
+      );
+    }
+
+    const departmentId = Number(payload?.departmentId ?? profile.department_id);
+    if (!departmentId) {
+      return jsonResponse(
+        { error: 'Department ID is required to load facility schedules.' },
+        400
+      );
+    }
+
+    const [
+      { data: venuesData, error: venuesErr },
+      { data: deptEventsData, error: eventsErr },
+      { data: clearancesData, error: clearErr },
+    ] = await Promise.all([
+      dbClient
+        .from('venues')
+        .select('*')
+        .order('venue_name', { ascending: true }),
+      dbClient
+        .from('events')
+        .select('event_id, title, approval_status, organizing_department_id, created_at')
+        .eq('organizing_department_id', departmentId)
+        .neq('approval_status', 'Cancelled')
+        .neq('approval_status', 'Rejected')
+        .order('created_at', { ascending: false }),
+      dbClient
+        .from('facility_clearances')
+        .select(
+          `
+          clearance_id,
+          event_id,
+          venue_id,
+          event_date,
+          start_time,
+          end_time,
+          clearance_status,
+          remarks,
+          created_at,
+          venues ( venue_id, venue_name, max_capacity, is_active ),
+          events (
+            event_id,
+            title,
+            organizing_department_id,
+            departments:organizing_department_id ( department_code, department_name )
+          )
+          `
+        )
+        .order('event_date', { ascending: true }),
+    ]);
+
+    if (venuesErr || eventsErr || clearErr) {
+      return jsonResponse(
+        {
+          error:
+            venuesErr?.message ||
+            eventsErr?.message ||
+            clearErr?.message ||
+            'Failed to load facility schedule data.',
+        },
+        500
+      );
+    }
+
+    return jsonResponse({
+      data: {
+        venues: venuesData ?? [],
+        events: deptEventsData ?? [],
+        clearances: clearancesData ?? [],
+      },
+    });
+  }
+
+  if (action === 'submitFacilityRequest') {
+    if (!hasAllowedRole(profile, ['officer'])) {
+      return jsonResponse(
+        { error: 'Forbidden: Officer access required.' },
+        403
+      );
+    }
+
+    const eventId = String(payload?.eventId ?? payload?.event_id ?? '').trim();
+    const venueId = Number(payload?.venueId ?? payload?.venue_id);
+    const eventDate = String(payload?.eventDate ?? payload?.event_date ?? '').trim();
+    const startTime = String(payload?.startTime ?? payload?.start_time ?? '').trim();
+    const endTime = String(payload?.endTime ?? payload?.end_time ?? '').trim();
+    const departmentId = Number(payload?.departmentId ?? profile.department_id);
+
+    if (!eventId || !Number.isInteger(venueId) || venueId <= 0 || !eventDate || !startTime || !endTime) {
+      return jsonResponse(
+        { error: 'Event, venue, date, start time, and end time are required.' },
+        400
+      );
+    }
+
+    const startMins = parseTimeMinutes(startTime);
+    const endMins = parseTimeMinutes(endTime);
+    if (startMins === null || endMins === null || endMins <= startMins) {
+      return jsonResponse(
+        { error: 'End time must be later than start time.' },
+        400
+      );
+    }
+
+    if (startMins < MIN_FACILITY_MINUTES || endMins > MAX_FACILITY_MINUTES) {
+      return jsonResponse(
+        { error: 'Campus facility schedules are only allowed between 7:00 AM and 10:00 PM.' },
+        400
+      );
+    }
+
+    const [{ data: evRow, error: evErr }, { data: venueRow, error: venueErr }] =
+      await Promise.all([
+        dbClient
+          .from('events')
+          .select('event_id, title, organizing_department_id, approval_status')
+          .eq('event_id', eventId)
+          .maybeSingle(),
+        dbClient
+          .from('venues')
+          .select('venue_id, venue_name, is_active')
+          .eq('venue_id', venueId)
+          .maybeSingle(),
+      ]);
+
+    if (evErr || venueErr) {
+      return jsonResponse(
+        { error: evErr?.message || venueErr?.message || 'Failed to verify event or venue.' },
+        500
+      );
+    }
+
+    if (!evRow) {
+      return jsonResponse({ error: 'Event not found.' }, 404);
+    }
+
+    if (departmentId && Number(evRow.organizing_department_id) !== departmentId) {
+      return jsonResponse(
+        { error: 'Forbidden: Event does not belong to your department.' },
+        403
+      );
+    }
+
+    if (
+      !['Approved', 'Project Proposal Approved'].includes(
+        String(evRow.approval_status || '').trim()
+      )
+    ) {
+      return jsonResponse(
+        {
+          error: `Facility requests require an Approved or Project Proposal Approved event (current: ${evRow.approval_status}).`,
+        },
+        400
+      );
+    }
+
+    if (!venueRow || !venueRow.is_active) {
+      return jsonResponse(
+        { error: 'Selected venue is unavailable or inactive.' },
+        400
+      );
+    }
+
+    const { data: existingApproved, error: overlapErr } = await dbClient
+      .from('facility_clearances')
+      .select('clearance_id, start_time, end_time')
+      .eq('venue_id', venueId)
+      .eq('event_date', eventDate)
+      .eq('clearance_status', 'Approved');
+
+    if (overlapErr) {
+      return jsonResponse(
+        { error: `Failed to check venue availability: ${overlapErr.message}` },
+        500
+      );
+    }
+
+    const hasConflict = (existingApproved || []).some((row) => {
+      const exStart = parseTimeMinutes(row.start_time);
+      const exEnd = parseTimeMinutes(row.end_time);
+      if (exStart === null || exEnd === null) return false;
+      return startMins < exEnd && endMins > exStart;
+    });
+
+    if (hasConflict) {
+      return jsonResponse(
+        { error: `${venueRow.venue_name} already has an approved booking during that time slot.` },
+        409
+      );
+    }
+
+    const { data: createdClearance, error: insertErr } = await dbClient
+      .from('facility_clearances')
+      .insert({
+        event_id: eventId,
+        venue_id: venueId,
+        event_date: eventDate,
+        start_time: startTime,
+        end_time: endTime,
+        clearance_status: 'Pending Queue',
+        remarks: null,
+      })
+      .select()
+      .single();
+
+    if (insertErr) {
+      return jsonResponse(
+        { error: `Failed to submit facility request: ${insertErr.message}` },
+        500
+      );
+    }
+
+    const { error: auditErr } = await dbClient.from('audit_logs').insert({
+      user_id: profile.user_id,
+      action_performed: `FACILITY_REQUEST_SUBMITTED|${eventId}|${venueRow.venue_name}|${eventDate}|${startTime}-${endTime}`,
+    });
+
+    if (auditErr) {
+      console.warn('Audit log insert skipped/failed:', auditErr.message);
+    }
+
+    return jsonResponse({
+      data: { clearance: createdClearance },
+    });
+  }
+
+  if (action === 'requestFacilityReschedule') {
+    if (!hasAllowedRole(profile, ['officer'])) {
+      return jsonResponse(
+        { error: 'Forbidden: Officer access required.' },
+        403
+      );
+    }
+
+    const previousClearanceId = payload?.previousClearanceId ?? payload?.clearance_id ?? null;
+    const eventId = String(payload?.eventId ?? payload?.event_id ?? '').trim();
+    const venueId = Number(payload?.venueId ?? payload?.venue_id);
+    const eventDate = String(payload?.eventDate ?? payload?.event_date ?? '').trim();
+    const startTime = String(payload?.startTime ?? payload?.start_time ?? '').trim();
+    const endTime = String(payload?.endTime ?? payload?.end_time ?? '').trim();
+    const reason = String(payload?.reason ?? '').trim();
+
+    if (!eventId || !Number.isInteger(venueId) || venueId <= 0 || !eventDate || !startTime || !endTime || !reason) {
+      return jsonResponse(
+        { error: 'Venue, new date, start time, end time, and reason are required.' },
+        400
+      );
+    }
+
+    const startMins = parseTimeMinutes(startTime);
+    const endMins = parseTimeMinutes(endTime);
+    if (startMins === null || endMins === null || endMins <= startMins) {
+      return jsonResponse(
+        { error: 'End time must be later than start time.' },
+        400
+      );
+    }
+
+    if (startMins < MIN_FACILITY_MINUTES || endMins > MAX_FACILITY_MINUTES) {
+      return jsonResponse(
+        { error: 'Campus facility schedules are only allowed between 7:00 AM and 10:00 PM.' },
+        400
+      );
+    }
+
+    if (previousClearanceId) {
+      const { error: supersedeErr } = await dbClient
+        .from('facility_clearances')
+        .update({ clearance_status: 'Superseded' })
+        .eq('clearance_id', previousClearanceId)
+        .eq('event_id', eventId);
+
+      if (supersedeErr) {
+        return jsonResponse(
+          { error: `Failed to update previous clearance: ${supersedeErr.message}` },
+          500
+        );
+      }
+    }
+
+    const { data: newClearance, error: insertErr } = await dbClient
+      .from('facility_clearances')
+      .insert({
+        event_id: eventId,
+        venue_id: venueId,
+        event_date: eventDate,
+        start_time: startTime,
+        end_time: endTime,
+        clearance_status: 'Pending Queue',
+        remarks: `Reschedule requested: ${reason}`,
+      })
+      .select()
+      .single();
+
+    if (insertErr) {
+      return jsonResponse(
+        { error: `Failed to submit reschedule request: ${insertErr.message}` },
+        500
+      );
+    }
+
+    const { error: auditErr } = await dbClient.from('audit_logs').insert({
+      user_id: profile.user_id,
+      action_performed: `FACILITY_RESCHEDULE_REQUESTED|${eventId}|${venueId}|${eventDate}|${startTime}-${endTime}|${reason}`,
+    });
+
+    if (auditErr) {
+      console.warn('Audit log insert skipped/failed:', auditErr.message);
+    }
+
+    return jsonResponse({
+      data: { clearance: newClearance },
+    });
+  }
+
+  if (action === 'getPublishableDepartmentEvents') {
+    if (!hasAllowedRole(profile, ['officer'])) {
+      return jsonResponse(
+        { error: 'Forbidden: Officer access required.' },
+        403
+      );
+    }
+
+    const departmentId = Number(payload?.departmentId ?? profile.department_id);
+    if (!departmentId) {
+      return jsonResponse(
+        { error: 'Department ID is required to load events.' },
+        400
+      );
+    }
+
+    const { data: eventsRows, error: eventsErr } = await dbClient
+      .from('events')
+      .select(
+        `
+        *,
+        facility_clearances (
+          clearance_id,
+          venue_id,
+          event_date,
+          start_time,
+          end_time,
+          clearance_status
+        )
+        `
+      )
+      .eq('organizing_department_id', departmentId)
+      .neq('approval_status', 'Cancelled')
+      .neq('approval_status', 'Rejected')
+      .order('created_at', { ascending: false });
+
+    if (eventsErr) {
+      return jsonResponse(
+        { error: `Failed to load department events: ${eventsErr.message}` },
+        500
+      );
+    }
+
+    return jsonResponse({
+      data: { events: eventsRows ?? [] },
+    });
+  }
+
+  if (action === 'getEventPublishSetup') {
+    if (!hasAllowedRole(profile, ['officer'])) {
+      return jsonResponse(
+        { error: 'Forbidden: Officer access required.' },
+        403
+      );
+    }
+
+    const eventId = String(payload?.eventId ?? '').trim();
+    const templateId = payload?.templateId ?? null;
+
+    if (!eventId) {
+      return jsonResponse(
+        { error: 'Event ID is required to load publish setup.' },
+        400
+      );
+    }
+
+    const [{ data: pubLogs, error: pubErr }, { data: evalTemplates, error: evalTplErr }] =
+      await Promise.all([
+        dbClient
+          .from('audit_logs')
+          .select('action_performed')
+          .like('action_performed', `EVENT_PUBLISHED|${sanitizeFilterValue(eventId)}%`),
+        dbClient
+          .from('evaluation_templates')
+          .select('template_id, event_id, title')
+          .eq('event_id', eventId)
+          .order('template_id', { ascending: false })
+          .limit(1),
+      ]);
+
+    if (pubErr || evalTplErr) {
+      return jsonResponse(
+        {
+          error:
+            pubErr?.message ||
+            evalTplErr?.message ||
+            'Failed to load event publish setup.',
+        },
+        500
+      );
+    }
+
+    let questionsRows = [];
+    const activeEvalTemplate = evalTemplates?.[0] || null;
+    if (activeEvalTemplate?.template_id) {
+      const { data: qData, error: qErr } = await dbClient
+        .from('evaluation_questions')
+        .select('question_id, question_text, question_type, is_required, display_order')
+        .eq('template_id', activeEvalTemplate.template_id)
+        .order('display_order', { ascending: true });
+
+      if (qErr) {
+        return jsonResponse(
+          { error: `Failed to load evaluation questions: ${qErr.message}` },
+          500
+        );
+      }
+      questionsRows = qData ?? [];
+    }
+
+    let certTemplateRow = null;
+    if (templateId) {
+      const { data: certById } = await dbClient
+        .from('certificate_templates')
+        .select('*')
+        .eq('template_id', templateId)
+        .maybeSingle();
+      certTemplateRow = certById || null;
+    }
+
+    if (!certTemplateRow) {
+      const { data: certByEvent } = await dbClient
+        .from('certificate_templates')
+        .select('*')
+        .eq('event_id', eventId)
+        .order('template_id', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      certTemplateRow = certByEvent || null;
+    }
+
+    const isPublished =
+      (pubLogs || []).length > 0 ||
+      String(payload?.approvalStatus || '').trim() === 'Published';
+
+    return jsonResponse({
+      data: {
+        questions: questionsRows,
+        certificateTemplate: certTemplateRow,
+        isPublished,
+      },
+    });
+  }
+
+  if (action === 'uploadEventAsset') {
+    if (!hasAllowedRole(profile, ['officer'])) {
+      return jsonResponse(
+        { error: 'Forbidden: Officer access required.' },
+        403
+      );
+    }
+
+    const folderPrefix =
+      String(payload?.folderPrefix || 'banners').replace(/[^a-zA-Z0-9_-]/g, '') ||
+      'banners';
+    const departmentId = Number(payload?.departmentId ?? profile.department_id);
+    const eventId = String(payload?.eventId || 'EVENT').replace(
+      /[^a-zA-Z0-9_-]/g,
+      ''
+    );
+    const fileName = String(payload?.fileName || 'asset.png');
+    const contentType = String(payload?.contentType || 'application/octet-stream');
+    const base64Data = String(payload?.base64Data || '').replace(/\s+/g, '');
+
+    if (!base64Data) {
+      return jsonResponse({ error: 'File payload is missing.' }, 400);
+    }
+
+    const rawExt = fileName.includes('.')
+      ? fileName.split('.').pop().toLowerCase().replace(/[^a-z0-9]/g, '')
+      : 'png';
+    const ext = rawExt || 'png';
+    const filePath = `${folderPrefix}/${departmentId || 'dept'}/${eventId}-${Date.now()}.${ext}`;
+
+    let bytes;
+    try {
+      const binaryStr = atob(base64Data);
+      bytes = new Uint8Array(binaryStr.length);
+      for (let i = 0; i < binaryStr.length; i += 1) {
+        bytes[i] = binaryStr.charCodeAt(i);
+      }
+    } catch {
+      return jsonResponse({ error: 'Invalid base64 file payload.' }, 400);
+    }
+
+    const { error: uploadErr } = await dbClient.storage
+      .from('event-banners')
+      .upload(filePath, bytes, {
+        contentType,
+        cacheControl: '3600',
+        upsert: true,
+      });
+
+    if (uploadErr) {
+      return jsonResponse(
+        { error: `Storage upload failed: ${uploadErr.message}` },
+        500
+      );
+    }
+
+    const { data: urlData } = dbClient.storage
+      .from('event-banners')
+      .getPublicUrl(filePath);
+
+    return jsonResponse({
+      data: {
+        filePath,
+        publicUrl: urlData?.publicUrl || '',
+      },
+    });
+  }
+
+  if (action === 'saveEventPublishSetup') {
+    if (!hasAllowedRole(profile, ['officer'])) {
+      return jsonResponse(
+        { error: 'Forbidden: Officer access required.' },
+        403
+      );
+    }
+
+    const eventId = String(payload?.eventId ?? '').trim();
+    if (!eventId) {
+      return jsonResponse({ error: 'Event ID is required.' }, 400);
+    }
+
+    const { data: evRow, error: evFetchErr } = await dbClient
+      .from('events')
+      .select('event_id, title, organizing_department_id, approval_status, template_id')
+      .eq('event_id', eventId)
+      .maybeSingle();
+
+    if (evFetchErr) {
+      return jsonResponse(
+        { error: `Failed to verify event: ${evFetchErr.message}` },
+        500
+      );
+    }
+    if (!evRow) {
+      return jsonResponse({ error: 'Event not found.' }, 404);
+    }
+    if (
+      profile.department_id &&
+      Number(evRow.organizing_department_id) !== Number(profile.department_id)
+    ) {
+      return jsonResponse(
+        { error: 'Forbidden: Event belongs to another department.' },
+        403
+      );
+    }
+
+    const publishNow = Boolean(payload?.publishNow);
+    if (
+      publishNow &&
+      !['Approved', 'Published'].includes(String(evRow.approval_status || '').trim())
+    ) {
+      return jsonResponse(
+        {
+          error: `Cannot publish event while approval status is "${evRow.approval_status}".`,
+        },
+        400
+      );
+    }
+
+    const certPayload = payload?.certificateTemplate || {};
+    let certTemplateId = evRow.template_id || payload?.existingTemplateId || null;
+
+    if (certPayload.templateFilePath) {
+      if (certTemplateId) {
+        const { error: certUpdErr } = await dbClient
+          .from('certificate_templates')
+          .update({
+            template_file_path: certPayload.templateFilePath,
+            placeholder_positions_json:
+              certPayload.placeholderPositionsJson || '[]',
+          })
+          .eq('template_id', certTemplateId);
+
+        if (certUpdErr) {
+          return jsonResponse(
+            { error: `Failed to update certificate template: ${certUpdErr.message}` },
+            500
+          );
+        }
+      } else {
+        const { data: createdCert, error: certInsErr } = await dbClient
+          .from('certificate_templates')
+          .insert({
+            event_id: eventId,
+            template_file_path: certPayload.templateFilePath,
+            placeholder_positions_json:
+              certPayload.placeholderPositionsJson || '[]',
+          })
+          .select('template_id')
+          .single();
+
+        if (certInsErr) {
+          return jsonResponse(
+            { error: `Failed to create certificate template: ${certInsErr.message}` },
+            500
+          );
+        }
+        certTemplateId = createdCert?.template_id || null;
+      }
+    }
+
+    const eventPatch = {
+      description: payload?.description ?? null,
+      banner_url: payload?.bannerUrl ?? null,
+      audience_scope: payload?.audienceScope || 'Department Exclusive',
+      max_registration_limit: payload?.maxRegistrationLimit ?? null,
+      registration_deadline: payload?.registrationDeadline ?? null,
+      ...(certTemplateId ? { template_id: certTemplateId } : {}),
+      ...(publishNow ? { approval_status: 'Published' } : {}),
+    };
+
+    const { error: evUpdErr } = await dbClient
+      .from('events')
+      .update(eventPatch)
+      .eq('event_id', eventId);
+
+    if (evUpdErr) {
+      return jsonResponse(
+        { error: `Failed to update event setup: ${evUpdErr.message}` },
+        500
+      );
+    }
+
+    const questionsList = Array.isArray(payload?.questions) ? payload.questions : [];
+    const { data: existingTemplates } = await dbClient
+      .from('evaluation_templates')
+      .select('template_id')
+      .eq('event_id', eventId)
+      .order('template_id', { ascending: false })
+      .limit(1);
+
+    let evalTemplateId = existingTemplates?.[0]?.template_id || null;
+    const evalTitle = `${payload?.eventTitle || evRow.title || eventId} Evaluation`;
+
+    if (evalTemplateId) {
+      await dbClient
+        .from('evaluation_templates')
+        .update({ title: evalTitle })
+        .eq('template_id', evalTemplateId);
+
+      await dbClient
+        .from('evaluation_questions')
+        .delete()
+        .eq('template_id', evalTemplateId);
+    } else if (questionsList.length > 0) {
+      const { data: newEvalTpl, error: evalInsErr } = await dbClient
+        .from('evaluation_templates')
+        .insert({
+          event_id: eventId,
+          title: evalTitle,
+        })
+        .select('template_id')
+        .single();
+
+      if (evalInsErr) {
+        return jsonResponse(
+          { error: `Failed to create evaluation template: ${evalInsErr.message}` },
+          500
+        );
+      }
+      evalTemplateId = newEvalTpl?.template_id || null;
+    }
+
+    if (evalTemplateId && questionsList.length > 0) {
+      const rowsToInsert = questionsList.map((q, idx) => ({
+        template_id: evalTemplateId,
+        question_text: q.questionText,
+        question_type: q.questionType || 'Likert Scale',
+        is_required: Boolean(q.isRequired),
+        display_order: idx + 1,
+      }));
+
+      const { error: qInsErr } = await dbClient
+        .from('evaluation_questions')
+        .insert(rowsToInsert);
+
+      if (qInsErr) {
+        return jsonResponse(
+          { error: `Failed to save evaluation questions: ${qInsErr.message}` },
+          500
+        );
+      }
+    }
+
+    const auditAction = publishNow
+      ? `EVENT_PUBLISHED|${eventId}|${evRow.title}`
+      : `EVENT_SETUP_DRAFT_SAVED|${eventId}|${evRow.title}`;
+
+    const { error: auditErr } = await dbClient.from('audit_logs').insert({
+      user_id: profile.user_id,
+      action_performed: auditAction,
+    });
+
+    if (auditErr) {
+      console.warn('Audit log insert skipped/failed:', auditErr.message);
+    }
+
+    return jsonResponse({
+      data: {
+        ok: true,
+        eventId,
+        isPublished: publishNow,
+        templateId: certTemplateId,
+      },
+    });
+  }
+
+  if (action === 'getOfficerDepartmentEvents') {
+    if (!hasAllowedRole(profile, ['officer'])) {
+      return jsonResponse(
+        { error: 'Forbidden: Officer access required.' },
+        403
+      );
+    }
+
+    const departmentId = Number(payload?.departmentId ?? profile.department_id);
+    if (!departmentId) {
+      return jsonResponse(
+        { error: 'Department ID is required to load events.' },
+        400
+      );
+    }
+
+    const { data: eventsRows, error: eventsErr } = await dbClient
+      .from('events')
+      .select(
+        `
+        *,
+        facility_clearances (
+          clearance_id,
+          venue_id,
+          event_date,
+          start_time,
+          end_time,
+          clearance_status
+        )
+        `
+      )
+      .eq('organizing_department_id', departmentId)
+      .neq('approval_status', 'Cancelled')
+      .neq('approval_status', 'Rejected')
+      .order('created_at', { ascending: false });
+
+    if (eventsErr) {
+      return jsonResponse(
+        { error: `Failed to load department events: ${eventsErr.message}` },
+        500
+      );
+    }
+
+    return jsonResponse({
+      data: { events: eventsRows ?? [] },
+    });
+  }
+
+  if (action === 'getOfficerMasterlistSnapshot') {
+    if (!hasAllowedRole(profile, ['officer'])) {
+      return jsonResponse(
+        { error: 'Forbidden: Officer access required.' },
+        403
+      );
+    }
+
+    const departmentId = Number(payload?.departmentId ?? profile.department_id);
+    const schoolYear = normalizeSchoolYear(payload?.schoolYear ?? '');
+    const semester = String(payload?.semester ?? '').trim();
+
+    if (!departmentId) {
+      return jsonResponse(
+        { error: 'Department ID is required to load masterlist.' },
+        400
+      );
+    }
+
+    let mlQuery = dbClient
+      .from('masterlists')
+      .select('*')
+      .eq('department_id', departmentId)
+      .order('is_active', { ascending: false })
+      .order('uploaded_at', { ascending: false })
+      .limit(1);
+
+    if (schoolYear) {
+      mlQuery = mlQuery.eq('school_year', schoolYear);
+    }
+    if (semester) {
+      mlQuery = mlQuery.eq('semester', semester);
+    }
+
+    const [{ data: mlRows, error: mlErr }, { data: nonStudents, error: nonStudErr }] =
+      await Promise.all([
+        mlQuery,
+        dbClient
+          .from('users')
+          .select('dwcc_id_number, roles:role_id ( role_name )')
+          .not('dwcc_id_number', 'is', null),
+      ]);
+
+    if (mlErr || nonStudErr) {
+      return jsonResponse(
+        {
+          error:
+            mlErr?.message ||
+            nonStudErr?.message ||
+            'Failed to load masterlist snapshot.',
+        },
+        500
+      );
+    }
+
+    const excludedIds = (nonStudents || [])
+      .filter((u) => {
+        const roleObj = Array.isArray(u.roles) ? u.roles[0] : u.roles;
+        const rName = String(roleObj?.role_name || '').toLowerCase();
+        return rName && rName !== 'student';
+      })
+      .map((u) => String(u.dwcc_id_number).trim())
+      .filter(Boolean);
+
+    const activeMasterlist = mlRows?.[0] || null;
+    let entries = [];
+
+    if (activeMasterlist?.masterlist_id) {
+      const { data: entryRows, error: entryErr } = await dbClient
+        .from('masterlist_entries')
+        .select('*')
+        .eq('masterlist_id', activeMasterlist.masterlist_id);
+
+      if (entryErr) {
+        return jsonResponse(
+          { error: `Failed to load masterlist entries: ${entryErr.message}` },
+          500
+        );
+      }
+      entries = entryRows ?? [];
+    }
+
+    return jsonResponse({
+      data: {
+        masterlist: activeMasterlist,
+        entries,
+        excludedIds,
+      },
+    });
+  }
+
+  if (action === 'getEventAttendanceAndRegs') {
+    if (!hasAllowedRole(profile, ['officer'])) {
+      return jsonResponse(
+        { error: 'Forbidden: Officer access required.' },
+        403
+      );
+    }
+
+    const eventId = String(payload?.eventId ?? '').trim();
+    if (!eventId) {
+      return jsonResponse({ error: 'Event ID is required.' }, 400);
+    }
+
+    const [
+      { data: regsData, error: regsErr },
+      { data: logsData, error: logsErr },
+    ] = await Promise.all([
+      dbClient
+        .from('event_registrations')
+        .select('registration_id, event_id, student_id, registration_status, registered_at')
+        .eq('event_id', eventId),
+      dbClient
+        .from('attendance_logs')
+        .select(
+          `
+          attendance_id,
+          event_id,
+          student_id,
+          check_in_timestamp,
+          participant_type,
+          users:student_id (
+          user_id,
+          fullname,
+          dwcc_id_number,
+          department_id,
+          departments:department_id ( department_code, department_name )
+        )
+          `
+        )
+        .eq('event_id', eventId)
+        .order('check_in_timestamp', { ascending: false }),
+    ]);
+
+    if (regsErr || logsErr) {
+      return jsonResponse(
+        {
+          error:
+            regsErr?.message ||
+            logsErr?.message ||
+            'Failed to load attendance data.',
+        },
+        500
+      );
+    }
+
+    return jsonResponse({
+      data: {
+        registrations: regsData ?? [],
+        attendanceLogs: logsData ?? [],
+      },
+    });
+  }
+
+  if (action === 'checkInAttendee') {
+    if (!hasAllowedRole(profile, ['officer'])) {
+      return jsonResponse(
+        { error: 'Forbidden: Officer access required.' },
+        403
+      );
+    }
+
+    const eventId = String(payload?.eventId ?? '').trim();
+    const identifier = String(payload?.identifier ?? '').trim();
+    const safeIdentifier = sanitizeFilterValue(identifier);
+    const officerId = Number(payload?.officerId ?? profile.user_id);
+    const departmentId = Number(payload?.departmentId ?? profile.department_id);
+    const audienceScope = String(payload?.audienceScope ?? 'Open to All DWCC').trim();
+
+    if (!eventId || !identifier || !safeIdentifier) {
+      return jsonResponse(
+        { error: 'Event ID and student DWCC ID or RFID are required.' },
+        400
+      );
+    }
+
+    const { data: evCheck, error: evCheckErr } = await dbClient
+      .from('events')
+      .select('event_id, approval_status, evaluation_unlocked, organizing_department_id')
+      .eq('event_id', eventId)
+      .maybeSingle();
+
+    if (evCheckErr) {
+      return jsonResponse(
+        { error: `Failed to verify event status: ${evCheckErr.message}` },
+        500
+      );
+    }
+    if (!evCheck) {
+      return jsonResponse({ error: 'Event not found.' }, 404);
+    }
+    if (
+      profile.department_id &&
+      Number(evCheck.organizing_department_id) !== Number(profile.department_id)
+    ) {
+      return jsonResponse(
+        { error: 'Forbidden: Event belongs to another department.' },
+        403
+      );
+    }
+
+    const evStatusLower = String(evCheck.approval_status || '').trim().toLowerCase();
+    if (evCheck.evaluation_unlocked || evStatusLower === 'completed') {
+      return jsonResponse(
+        { error: 'This event is already completed. Check-in is closed.' },
+        400
+      );
+    }
+    if (!ACTIVE_ATTENDANCE_STATUSES.has(evStatusLower)) {
+      return jsonResponse(
+        { error: `Cannot check in attendees while event status is "${evCheck.approval_status}".` },
+        400
+      );
+    }
+
+    const { data: matchedUsers, error: userErr } = await dbClient
+      .from('users')
+      .select(
+        `
+        user_id,
+        first_name,
+        last_name,
+        dwcc_id_number,
+        rfid_tag_uid,
+        account_status,
+        department_id,
+        departments:department_id ( department_code, department_name )
+        `
+      )
+      .or(`dwcc_id_number.ilike.${safeIdentifier},rfid_tag_uid.ilike.${safeIdentifier}`)
+      .limit(1);
+
+    if (userErr) {
+      return jsonResponse(
+        { error: `Failed to look up student: ${userErr.message}` },
+        500
+      );
+    }
+
+    const student = matchedUsers?.[0] || null;
+    if (!student) {
+      return jsonResponse({
+        data: {
+          error: `No student found matching "${identifier}".`,
+          clearInput: true,
+        },
+      });
+    }
+
+    if (String(student.account_status || '').toLowerCase() === 'suspended') {
+      return jsonResponse({
+        data: {
+          error: `${student.first_name} ${student.last_name}'s account is suspended.`,
+          clearInput: true,
+        },
+      });
+    }
+
+    if (
+      audienceScope === 'Department Exclusive' &&
+      departmentId &&
+      Number(student.department_id) !== departmentId
+    ) {
+      return jsonResponse({
+        data: {
+          error: `${student.first_name} ${student.last_name} is not in your exclusive department.`,
+          clearInput: true,
+        },
+      });
+    }
+
+    const { data: existingLog, error: dupErr } = await dbClient
+      .from('attendance_logs')
+      .select('attendance_id, check_in_timestamp')
+      .eq('event_id', eventId)
+      .eq('student_id', student.user_id)
+      .maybeSingle();
+
+    if (dupErr) {
+      return jsonResponse(
+        { error: `Failed to verify existing check-in: ${dupErr.message}` },
+        500
+      );
+    }
+
+    if (existingLog) {
+      return jsonResponse({
+        data: {
+          error: `${student.first_name} ${student.last_name} is already checked in for this event.`,
+          clearInput: true,
+        },
+      });
+    }
+
+    const { data: existingReg, error: regLookupErr } = await dbClient
+      .from('event_registrations')
+      .select('registration_id, registration_status')
+      .eq('event_id', eventId)
+      .eq('student_id', student.user_id)
+      .neq('registration_status', 'Cancelled')
+      .maybeSingle();
+
+    if (regLookupErr) {
+      return jsonResponse(
+        { error: `Failed to check registration status: ${regLookupErr.message}` },
+        500
+      );
+    }
+
+    const isWalkIn = !existingReg;
+    const participantType = isWalkIn
+      ? 'Walk-in Attendee'
+      : 'Pre-Registered Attendee';
+
+    if (isWalkIn) {
+      const { error: walkInRegErr } = await dbClient
+        .from('event_registrations')
+        .insert({
+          event_id: eventId,
+          student_id: student.user_id,
+          registration_status: 'Walk-In Pre-Added',
+        });
+
+      if (walkInRegErr) {
+        return jsonResponse(
+          { error: `Failed to record walk-in registration: ${walkInRegErr.message}` },
+          500
+        );
+      }
+    }
+
+    const { data: insertedLog, error: logInsErr } = await dbClient
+      .from('attendance_logs')
+      .insert({
+        event_id: eventId,
+        student_id: student.user_id,
+        participant_type: participantType,
+        recorded_by: officerId,
+        check_in_timestamp: new Date().toISOString(),
+      })
+      .select()
+      .single();
+
+    if (logInsErr) {
+      return jsonResponse(
+        { error: `Failed to record attendance log: ${logInsErr.message}` },
+        500
+      );
+    }
+
+    let masterlistMatch = null;
+    if (student.dwcc_id_number) {
+      const { data: mlMatch } = await dbClient
+        .from('masterlist_entries')
+        .select('*')
+        .ilike('dwcc_id_number', String(student.dwcc_id_number).trim())
+        .limit(1)
+        .maybeSingle();
+      masterlistMatch = mlMatch || null;
+    }
+
+    return jsonResponse({
+      data: {
+        attendanceLog: insertedLog,
+        student,
+        masterlistMatch,
+        isWalkIn,
+      },
+    });
+  }
+
+  if (action === 'unlockEventEvaluations') {
+    if (!hasAllowedRole(profile, ['officer'])) {
+      return jsonResponse(
+        { error: 'Forbidden: Officer access required.' },
+        403
+      );
+    }
+
+    const eventId = String(payload?.eventId ?? '').trim();
+    if (!eventId) {
+      return jsonResponse({ error: 'Event ID is required.' }, 400);
+    }
+
+    const { data: evRow, error: evErr } = await dbClient
+      .from('events')
+      .select('event_id, title, organizing_department_id, approval_status')
+      .eq('event_id', eventId)
+      .maybeSingle();
+
+    if (evErr) {
+      return jsonResponse(
+        { error: `Failed to verify event: ${evErr.message}` },
+        500
+      );
+    }
+    if (!evRow) {
+      return jsonResponse({ error: 'Event not found.' }, 404);
+    }
+    if (
+      profile.department_id &&
+      Number(evRow.organizing_department_id) !== Number(profile.department_id)
+    ) {
+      return jsonResponse(
+        { error: 'Forbidden: Event belongs to another department.' },
+        403
+      );
+    }
+
+    const evStatusLower = String(evRow.approval_status || '').trim().toLowerCase();
+    if (!ACTIVE_ATTENDANCE_STATUSES.has(evStatusLower)) {
+      return jsonResponse(
+        {
+          error: `Cannot finish event or unlock evaluations while status is "${evRow.approval_status}".`,
+        },
+        400
+      );
+    }
+
+    const markCompleted = payload?.markCompleted !== false;
+    const patch = {
+      evaluation_unlocked: true,
+      ...(markCompleted ? { approval_status: 'Completed' } : {}),
+    };
+
+    const { error: updErr } = await dbClient
+      .from('events')
+      .update(patch)
+      .eq('event_id', eventId);
+
+    if (updErr) {
+      return jsonResponse(
+        { error: `Failed to complete event & unlock evaluations: ${updErr.message}` },
+        500
+      );
+    }
+
+    const { error: auditErr } = await dbClient.from('audit_logs').insert({
+      user_id: profile.user_id,
+      action_performed: `EVALUATIONS_UNLOCKED|${eventId}|${payload?.eventTitle || evRow.title}`,
+    });
+
+    if (auditErr) {
+      console.warn('Audit log insert skipped/failed:', auditErr.message);
+    }
+
+    return jsonResponse({
+      data: {
+        ok: true,
+        eventId,
+        evaluationUnlocked: true,
+        approvalStatus: markCompleted ? 'Completed' : undefined,
+      },
+    });
+  }
+
+  // ==========================================================
+  // 4. Student Functions
+  // ==========================================================
+
+  // Loads published + audience-eligible events AND all student registrations (including past events)
+  if (action === 'getStudentEventsAndRegistrations') {
+    const studentId = profile?.user_id ?? user?.user_id;
+    const studentDeptId = Number(profile?.department_id ?? 0);
+
+    if (!studentId) {
+      return jsonResponse(
+        { error: 'Unauthorized: Valid student session required.' },
+        401
+      );
+    }
+
+    const [
+      { data: publishedEventsData, error: pubErr },
+      { data: departmentsData, error: deptErr },
+      { data: allMyRegsData, error: regsErr },
+      { data: myAttendanceData, error: attErr },
+      { data: myEvalsData, error: evalErr },
+      { data: myCertsData, error: certErr },
+    ] = await Promise.all([
+      dbClient
+        .from('events')
+        .select(`
+          event_id,
+          title,
+          description,
+          banner_url,
+          organizing_department_id,
+          audience_scope,
+          is_paid_event,
+          registration_fee,
+          max_registration_limit,
+          registration_deadline,
+          approval_status,
+          evaluation_unlocked,
+          created_at,
+          departments:organizing_department_id (
+            department_id,
+            department_code,
+            department_name
+          ),
+          facility_clearances (
+            clearance_id,
+            event_date,
+            start_time,
+            end_time,
+            clearance_status,
+            venues (
+              venue_id,
+              venue_name,
+              is_active
+            )
+          ),
+          event_registrations (
+            registration_id,
+            student_id,
+            registration_status
+          )
+        `)
+        .eq('approval_status', 'Published')
+        .order('created_at', { ascending: false }),
+      dbClient
+        .from('departments')
+        .select('department_id, department_code, department_name')
+        .order('department_name', { ascending: true }),
+      dbClient
+        .from('event_registrations')
+        .select(`
+          registration_id,
+          event_id,
+          student_id,
+          registration_timestamp,
+          registration_status,
+          receipt_file_path,
+          payment_reference_no,
+          verified_by_officer_id,
+          events (
+            event_id,
+            title,
+            description,
+            banner_url,
+            organizing_department_id,
+            audience_scope,
+            is_paid_event,
+            registration_fee,
+            registration_deadline,
+            approval_status,
+            evaluation_unlocked,
+            departments:organizing_department_id (
+              department_id,
+              department_code,
+              department_name
+            ),
+            facility_clearances (
+              clearance_id,
+              event_date,
+              start_time,
+              end_time,
+              clearance_status,
+              venues (
+                venue_id,
+                venue_name,
+                is_active
+              )
+            )
+          )
+        `)
+        .eq('student_id', studentId)
+        .order('registration_timestamp', { ascending: false }),
+      dbClient
+        .from('attendance_logs')
+        .select('attendance_id, event_id, participant_type, check_in_timestamp')
+        .eq('student_id', studentId),
+      dbClient
+        .from('evaluation_responses')
+        .select('event_id')
+        .eq('student_id', studentId),
+      dbClient
+        .from('issued_certificates')
+        .select('certificate_id, event_id, certificate_code, email_dispatch_status, issued_at')
+        .eq('student_id', studentId),
+    ]);
+
+    if (pubErr || deptErr || regsErr || attErr || evalErr || certErr) {
+      return jsonResponse(
+        {
+          error:
+            pubErr?.message ||
+            deptErr?.message ||
+            regsErr?.message ||
+            attErr?.message ||
+            evalErr?.message ||
+            certErr?.message ||
+            'Failed to load student events and registrations.',
+        },
+        500
+      );
+    }
+
+    const isEligibleAudience = (ev) => {
+      const scope = String(ev?.audience_scope || '').trim().toLowerCase();
+      const isOpenToAll =
+        scope === 'open to all dwcc' ||
+        scope === 'campus-wide' ||
+        scope === 'all';
+      const isSameDept =
+        studentDeptId > 0 &&
+        Number(ev?.organizing_department_id) === studentDeptId;
+      return isOpenToAll || isSameDept;
+    };
+
+    const normalizeSchedule = (ev) => {
+      const clearances = Array.isArray(ev?.facility_clearances)
+        ? ev.facility_clearances
+        : ev?.facility_clearances
+          ? [ev.facility_clearances]
+          : [];
+      const primaryFc = clearances[0] || null;
+      const venueObj = Array.isArray(primaryFc?.venues)
+        ? primaryFc.venues[0]
+        : primaryFc?.venues || null;
+
+      return {
+        clearance_id: primaryFc?.clearance_id ?? null,
+        event_date: primaryFc?.event_date ?? null,
+        start_time: primaryFc?.start_time ?? null,
+        end_time: primaryFc?.end_time ?? null,
+        clearance_status: primaryFc?.clearance_status ?? null,
+        venue_name: venueObj?.venue_name || 'Online / Campus TBA',
+      };
+    };
+
+    const activeRegMap = new Map();
+    const allRegsByEventId = new Map();
+
+    (allMyRegsData || []).forEach((reg) => {
+      const key = String(reg.event_id);
+      if (!allRegsByEventId.has(key)) {
+        allRegsByEventId.set(key, []);
+      }
+      allRegsByEventId.get(key).push(reg);
+
+      const statusLower = String(reg.registration_status || '')
+        .trim()
+        .toLowerCase();
+      if (statusLower !== 'cancelled' && !activeRegMap.has(key)) {
+        activeRegMap.set(key, reg);
+      }
+    });
+
+    const attendedMap = new Map();
+    (myAttendanceData || []).forEach((row) => {
+      attendedMap.set(String(row.event_id), row);
+    });
+
+    const evaluatedEventIds = new Set(
+      (myEvalsData || []).map((row) => String(row.event_id))
+    );
+
+    const certByEventId = new Map();
+    (myCertsData || []).forEach((cert) => {
+      certByEventId.set(String(cert.event_id), cert);
+    });
+
+    const nowMs = Date.now();
+    const todayIsoDate = new Date().toISOString().slice(0, 10);
+
+    const availableEvents = (publishedEventsData || [])
+      .filter((ev) => isEligibleAudience(ev))
+      .map((ev) => {
+        const deptObj = Array.isArray(ev.departments)
+          ? ev.departments[0]
+          : ev.departments || null;
+        const schedule = normalizeSchedule(ev);
+
+        const activeRegs = (ev.event_registrations || []).filter(
+          (r) =>
+            String(r.registration_status || '').trim().toLowerCase() !==
+            'cancelled'
+        );
+        const registeredCount = activeRegs.length;
+
+        const cap =
+          typeof ev.max_registration_limit === 'number' &&
+            ev.max_registration_limit > 0
+            ? ev.max_registration_limit
+            : null;
+        const isFull = cap !== null ? registeredCount >= cap : false;
+
+        const deadlinePassed = ev.registration_deadline
+          ? new Date(ev.registration_deadline).getTime() < nowMs
+          : false;
+
+        const feeAmount = Number(ev.registration_fee || 0);
+        const isPaidEvent = Boolean(ev.is_paid_event) || feeAmount > 0;
+
+        const myActiveReg = activeRegMap.get(String(ev.event_id)) || null;
+
+        return {
+          ...ev,
+          department: deptObj,
+          schedule,
+          isPaidEvent,
+          registrationFee: feeAmount,
+          registeredCount,
+          spotsRemaining: cap !== null ? Math.max(0, cap - registeredCount) : null,
+          isFull,
+          deadlinePassed,
+          isRegistered: Boolean(myActiveReg),
+          registration: myActiveReg,
+          registrationStatus: myActiveReg?.registration_status || null,
+          hasAttended: attendedMap.has(String(ev.event_id)),
+        };
+      });
+
+    const registrationsHistory = (allMyRegsData || []).map((reg) => {
+      const ev = Array.isArray(reg.events) ? reg.events[0] : reg.events || null;
+      const deptObj = Array.isArray(ev?.departments)
+        ? ev.departments[0]
+        : ev?.departments || null;
+      const schedule = ev ? normalizeSchedule(ev) : null;
+
+      const eventDateStr = String(schedule?.event_date || '').slice(0, 10);
+      const isPastEvent = Boolean(eventDateStr && eventDateStr < todayIsoDate);
+
+      const feeAmount = Number(ev?.registration_fee || 0);
+      const isPaidEvent =
+        Boolean(ev?.is_paid_event) ||
+        feeAmount > 0 ||
+        Boolean(reg.receipt_file_path) ||
+        Boolean(reg.payment_reference_no);
+
+      const attLog = attendedMap.get(String(reg.event_id)) || null;
+      const certRow = certByEventId.get(String(reg.event_id)) || null;
+
+      return {
+        registration_id: reg.registration_id,
+        event_id: reg.event_id,
+        student_id: reg.student_id,
+        registration_timestamp: reg.registration_timestamp,
+        registration_status: reg.registration_status,
+        receipt_file_path: reg.receipt_file_path || null,
+        payment_reference_no: reg.payment_reference_no || null,
+        verified_by_officer_id: reg.verified_by_officer_id || null,
+        isPastEvent,
+        isPaidEvent,
+        registrationFee: feeAmount,
+        hasAttended: Boolean(attLog),
+        attendanceLog: attLog,
+        evaluationSubmitted: evaluatedEventIds.has(String(reg.event_id)),
+        certificate: certRow,
+        event: ev
+          ? {
+            ...ev,
+            department: deptObj,
+            schedule,
+          }
+          : null,
+      };
+    });
+
+    const activeRegisteredEventIds = Array.from(activeRegMap.keys());
+    const allRegisteredEventIds = Array.from(allRegsByEventId.keys());
+
+    return jsonResponse({
+      data: {
+        events: availableEvents,
+        registrations: registrationsHistory,
+        departments: departmentsData ?? [],
+        registeredEventIds: activeRegisteredEventIds,
+        allRegisteredEventIds,
+        attendedEventIds: Array.from(attendedMap.keys()),
+      },
+    });
+  }
+
+  // Registers the authenticated student for a Published + eligible event (handles both Free and Paid events)
+  if (action === 'registerForEvent') {
+    const studentId = profile?.user_id ?? user?.user_id;
+    const studentDeptId = Number(profile?.department_id ?? 0);
+
+    const eventId = String(payload?.event_id ?? payload?.eventId ?? '').trim();
+    const receiptFilePath = String(
+      payload?.receipt_file_path ?? payload?.receiptFilePath ?? ''
+    ).trim();
+    const paymentReferenceNo = String(
+      payload?.payment_reference_no ?? payload?.paymentReferenceNo ?? ''
+    ).trim();
+
+    if (!studentId) {
+      return jsonResponse(
+        { error: 'Unauthorized: Valid student session required.' },
+        401
+      );
+    }
+
+    if (!eventId) {
+      return jsonResponse({ error: 'event_id is required.' }, 400);
+    }
+
+    const { data: evRow, error: evErr } = await dbClient
+      .from('events')
+      .select(
+        'event_id, title, organizing_department_id, audience_scope, is_paid_event, registration_fee, max_registration_limit, registration_deadline, approval_status'
+      )
+      .eq('event_id', eventId)
+      .maybeSingle();
+
+    if (evErr || !evRow) {
+      return jsonResponse({ error: 'Event not found.' }, 404);
+    }
+
+    if (String(evRow.approval_status || '').trim() !== 'Published') {
+      return jsonResponse(
+        { error: 'Only published events are open for student registration.' },
+        400
+      );
+    }
+
+    const scope = String(evRow.audience_scope || '').trim().toLowerCase();
+    const isOpenToAll =
+      scope === 'open to all dwcc' ||
+      scope === 'campus-wide' ||
+      scope === 'all';
+    const isSameDept =
+      studentDeptId > 0 &&
+      Number(evRow.organizing_department_id) === studentDeptId;
+
+    if (!isOpenToAll && !isSameDept) {
+      return jsonResponse(
+        { error: 'This event is restricted to another department.' },
+        403
+      );
+    }
+
+    if (
+      evRow.registration_deadline &&
+      new Date(evRow.registration_deadline).getTime() < Date.now()
+    ) {
+      return jsonResponse(
+        { error: 'Registration deadline has already passed.' },
+        400
+      );
+    }
+
+    const { data: existingReg, error: existErr } = await dbClient
+      .from('event_registrations')
+      .select('registration_id, registration_status')
+      .eq('event_id', eventId)
+      .eq('student_id', studentId)
+      .neq('registration_status', 'Cancelled')
+      .maybeSingle();
+
+    if (existErr) {
+      return jsonResponse({ error: existErr.message }, 500);
+    }
+
+    if (existingReg) {
+      return jsonResponse(
+        { error: 'You already have an active registration for this event.' },
+        409
+      );
+    }
+
+    if (
+      typeof evRow.max_registration_limit === 'number' &&
+      evRow.max_registration_limit > 0
+    ) {
+      const { count, error: countErr } = await dbClient
+        .from('event_registrations')
+        .select('registration_id', { count: 'exact', head: true })
+        .eq('event_id', eventId)
+        .neq('registration_status', 'Cancelled');
+
+      if (countErr) {
+        return jsonResponse({ error: countErr.message }, 500);
+      }
+
+      if ((count ?? 0) >= evRow.max_registration_limit) {
+        return jsonResponse(
+          { error: 'Registration slots for this event are already full.' },
+          400
+        );
+      }
+    }
+
+    const feeAmount = Number(evRow.registration_fee || 0);
+    const isPaidEvent = Boolean(evRow.is_paid_event) || feeAmount > 0;
+
+    if (isPaidEvent && !receiptFilePath && !paymentReferenceNo) {
+      return jsonResponse(
+        {
+          error:
+            'This is a paid event. Please provide a payment reference number or upload a proof-of-payment receipt.',
+        },
+        400
+      );
+    }
+
+    const initialStatus = isPaidEvent
+      ? 'Pending Payment Verification'
+      : 'Registered';
+
+    const { data: insertedReg, error: insertErr } = await dbClient
+      .from('event_registrations')
+      .insert({
+        event_id: eventId,
+        student_id: studentId,
+        registration_status: initialStatus,
+        receipt_file_path: isPaidEvent ? receiptFilePath || null : null,
+        payment_reference_no: isPaidEvent ? paymentReferenceNo || null : null,
+      })
+      .select(
+        'registration_id, event_id, student_id, registration_timestamp, registration_status, receipt_file_path, payment_reference_no'
+      )
+      .single();
+
+    if (insertErr) {
+      return jsonResponse({ error: insertErr.message }, 500);
+    }
+
+    await dbClient.from('audit_logs').insert({
+      user_id: studentId,
+      action_performed: isPaidEvent
+        ? `EVENT_PAID_REGISTRATION_SUBMITTED|${eventId}|STUDENT_${studentId}|REF_${paymentReferenceNo || 'RECEIPT'}`
+        : `EVENT_REGISTERED|${eventId}|STUDENT_${studentId}`,
+    });
+
+    return jsonResponse({
+      data: {
+        registered: true,
+        isPaidEvent,
+        registration_status: initialStatus,
+        event_id: eventId,
+        registration: insertedReg,
+      },
+    });
+  }
+
+  // Loads all issued certificates for the authenticated student
+  if (action === 'getMyCertificates') {
+    const studentId = profile?.user_id ?? user?.user_id;
+    if (!studentId) {
+      return jsonResponse(
+        { error: 'Unauthorized: Valid student session required.' },
+        401
+      );
+    }
+
+    const { data, error } = await dbClient
+      .from('issued_certificates')
+      .select(`
+        certificate_id,
+        certificate_code,
+        event_id,
+        student_id,
+        issued_student_fullname,
+        pdf_file_path,
+        email_dispatch_status,
+        issued_at,
+        events (
+          event_id,
+          title,
+          organizing_department_id,
+          departments:organizing_department_id (
+            department_id,
+            department_code,
+            department_name
+          ),
+          facility_clearances (
+            clearance_id,
+            event_date,
+            start_time,
+            end_time,
+            clearance_status,
+            venues ( venue_name )
+          )
+        )
+      `)
+      .eq('student_id', studentId)
+      .order('issued_at', { ascending: false });
+
+    if (error) {
+      return jsonResponse(
+        { error: `Failed to load certificates: ${error.message}` },
+        500
+      );
+    }
+
+    return jsonResponse({ data: data ?? [] });
+  }
+
+  // Generates a time-limited signed URL for a certificate PDF/image asset
+  if (
+    action === 'getCertificateAssetUrl' ||
+    action === 'getSignedCertificateUrl'
+  ) {
+    const callerId = profile?.user_id ?? user?.user_id;
+    if (!callerId) {
+      return jsonResponse(
+        { error: 'Unauthorized: Valid session required.' },
+        401
+      );
+    }
+
+    const rawPath = String(
+      payload?.filePath ??
+      payload?.file_path ??
+      payload?.pdf_file_path ??
+      payload?.pdfFilePath ??
+      ''
+    ).trim();
+    const certificateId = payload?.certificate_id ?? payload?.certificateId ?? null;
+
+    if (!rawPath && !certificateId) {
+      return jsonResponse(
+        { error: 'filePath, pdf_file_path, or certificate_id is required.' },
+        400
+      );
+    }
+
+    let certQuery = dbClient
+      .from('issued_certificates')
+      .select('certificate_id, student_id, pdf_file_path');
+
+    if (certificateId) {
+      certQuery = certQuery.eq('certificate_id', certificateId);
+    } else {
+      certQuery = certQuery.eq('pdf_file_path', rawPath);
+    }
+
+    const { data: certRow, error: certErr } = await certQuery.maybeSingle();
+
+    if (certErr) {
+      return jsonResponse(
+        { error: `Failed to verify certificate record: ${certErr.message}` },
+        500
+      );
+    }
+
+    if (!certRow) {
+      return jsonResponse({ error: 'Certificate record not found.' }, 404);
+    }
+
+    const isOwner = Number(certRow.student_id) === Number(callerId);
+    const isStaffViewer =
+      isIssoSuperAdmin(profile) ||
+      hasAllowedRole(profile, ['adviser', 'officer']);
+
+    if (!isOwner && !isStaffViewer) {
+      return jsonResponse(
+        { error: 'Forbidden: You do not have access to this certificate.' },
+        403
+      );
+    }
+
+    const targetPath = String(certRow.pdf_file_path || rawPath || '').trim();
+    if (!targetPath) {
+      return jsonResponse(
+        { error: 'Certificate asset path is missing.' },
+        400
+      );
+    }
+
+    if (/^https?:\/\//i.test(targetPath)) {
+      return jsonResponse({
+        data: { url: targetPath, signedUrl: targetPath },
+      });
+    }
+
+    for (const bucket of ['issued-certificates', 'event-banners']) {
+      const { data: signedData, error: signErr } = await dbClient.storage
+        .from(bucket)
+        .createSignedUrl(targetPath, 60 * 60);
+
+      if (!signErr && signedData?.signedUrl) {
+        return jsonResponse({
+          data: {
+            url: signedData.signedUrl,
+            signedUrl: signedData.signedUrl,
+            bucket,
+          },
+        });
+      }
+    }
+
+    return jsonResponse(
+      { error: 'Unable to generate signed URL for certificate asset.' },
+      404
+    );
+  }
+
+  // ==========================================================
+  // Student Evaluations & Certification Handlers
+  // ==========================================================
+
+  // Loads attended events, evaluation submission status, and issued certificates for the student
+  if (
+    action === 'getStudentEvaluations' ||
+    action === 'getAttendedEvaluations'
+  ) {
+    const studentId = profile?.user_id ?? user?.user_id;
+    if (!studentId) {
+      return jsonResponse(
+        { error: 'Unauthorized: Valid student session required.' },
+        401
+      );
+    }
+
+    const [
+      { data: attendanceRows, error: attErr },
+      { data: responsesRows, error: respErr },
+      { data: certRows, error: certErr },
+    ] = await Promise.all([
+      dbClient
+        .from('attendance_logs')
+        .select(`
+          attendance_id,
+          event_id,
+          student_id,
+          check_in_timestamp,
+          participant_type,
+          events (
+            event_id,
+            title,
+            description,
+            template_id,
+            organizing_department_id,
+            audience_scope,
+            approval_status,
+            evaluation_unlocked,
+            departments:organizing_department_id (
+              department_id,
+              department_code,
+              department_name
+            ),
+            facility_clearances (
+              clearance_id,
+              event_date,
+              start_time,
+              end_time,
+              clearance_status,
+              venues ( venue_name )
+            )
+          )
+        `)
+        .eq('student_id', studentId)
+        .order('check_in_timestamp', { ascending: false }),
+      dbClient
+        .from('evaluation_responses')
+        .select('response_id, event_id, student_id, question_id, answer_text, submitted_at')
+        .eq('student_id', studentId),
+      dbClient
+        .from('issued_certificates')
+        .select('certificate_id, certificate_code, event_id, student_id, issued_student_fullname, pdf_file_path, email_dispatch_status, issued_at')
+        .eq('student_id', studentId),
+    ]);
+
+    if (attErr || respErr || certErr) {
+      return jsonResponse(
+        {
+          error:
+            attErr?.message ||
+            respErr?.message ||
+            certErr?.message ||
+            'Failed to load student evaluations.',
+        },
+        500
+      );
+    }
+
+    const responsesByEventId = new Map();
+    (responsesRows || []).forEach((r) => {
+      const key = String(r.event_id);
+      if (!responsesByEventId.has(key)) responsesByEventId.set(key, []);
+      responsesByEventId.get(key).push(r);
+    });
+
+    const certByEventId = new Map();
+    (certRows || []).forEach((c) => {
+      certByEventId.set(String(c.event_id), c);
+    });
+
+    const evaluations = (attendanceRows || []).map((att) => {
+      const ev = Array.isArray(att.events) ? att.events[0] : att.events || null;
+      const deptObj = Array.isArray(ev?.departments)
+        ? ev.departments[0]
+        : ev?.departments || null;
+      const clearances = Array.isArray(ev?.facility_clearances)
+        ? ev.facility_clearances
+        : ev?.facility_clearances
+          ? [ev.facility_clearances]
+          : [];
+      const primaryFc = clearances[0] || null;
+      const venueObj = Array.isArray(primaryFc?.venues)
+        ? primaryFc.venues[0]
+        : primaryFc?.venues || null;
+
+      const evKey = String(att.event_id);
+      const myResponses = responsesByEventId.get(evKey) || [];
+      const myCert = certByEventId.get(evKey) || null;
+
+      return {
+        attendance_id: att.attendance_id,
+        event_id: att.event_id,
+        check_in_timestamp: att.check_in_timestamp,
+        participant_type: att.participant_type,
+        evaluation_unlocked: Boolean(ev?.evaluation_unlocked),
+        is_submitted: myResponses.length > 0,
+        submitted_at: myResponses[0]?.submitted_at || null,
+        responses: myResponses,
+        certificate: myCert,
+        event: ev
+          ? {
+            ...ev,
+            department: deptObj,
+            schedule: {
+              event_date: primaryFc?.event_date || null,
+              start_time: primaryFc?.start_time || null,
+              end_time: primaryFc?.end_time || null,
+              venue_name: venueObj?.venue_name || 'Online / Campus TBA',
+            },
+          }
+          : null,
+      };
+    });
+
+    return jsonResponse({
+      data: {
+        evaluations,
+        attendanceLogs: attendanceRows ?? [],
+        responses: responsesRows ?? [],
+        certificates: certRows ?? [],
+      },
+    });
+  }
+
+  // Loads evaluation questions by template_id or event_id
+  if (action === 'getEvaluationQuestions') {
+    let templateId = payload?.template_id ?? payload?.templateId ?? null;
+    const eventId = String(payload?.event_id ?? payload?.eventId ?? '').trim();
+
+    if (!templateId && !eventId) {
+      return jsonResponse(
+        { error: 'template_id or event_id is required.' },
+        400
+      );
+    }
+
+    if (!templateId && eventId) {
+      const { data: evRow, error: evErr } = await dbClient
+        .from('events')
+        .select('event_id, template_id')
+        .eq('event_id', eventId)
+        .maybeSingle();
+
+      if (evErr) {
+        return jsonResponse(
+          { error: `Failed to resolve event template: ${evErr.message}` },
+          500
+        );
+      }
+
+      if (evRow?.template_id) {
+        templateId = evRow.template_id;
+      } else {
+        const { data: tplRows, error: tplErr } = await dbClient
+          .from('evaluation_templates')
+          .select('template_id')
+          .eq('event_id', eventId)
+          .order('template_id', { ascending: false })
+          .limit(1);
+
+        if (tplErr) {
+          return jsonResponse(
+            { error: `Failed to query evaluation templates: ${tplErr.message}` },
+            500
+          );
+        }
+        templateId = tplRows?.[0]?.template_id ?? null;
+      }
+    }
+
+    if (!templateId) {
+      return jsonResponse({
+        data: { templateId: null, questions: [] },
+      });
+    }
+
+    const { data: questions, error: qErr } = await dbClient
+      .from('evaluation_questions')
+      .select('question_id, template_id, question_text, question_type, is_required, display_order')
+      .eq('template_id', templateId)
+      .order('display_order', { ascending: true })
+      .order('question_id', { ascending: true });
+
+    if (qErr) {
+      return jsonResponse(
+        { error: `Failed to load evaluation questions: ${qErr.message}` },
+        500
+      );
+    }
+
+    return jsonResponse({
+      data: {
+        templateId,
+        questions: questions ?? [],
+      },
+    });
+  }
+
+  // Submits evaluation responses for an attended event after verifying unlock status
+  if (action === 'submitEvaluationResponses') {
+    const studentId = profile?.user_id ?? user?.user_id;
+    const eventId = String(payload?.event_id ?? payload?.eventId ?? '').trim();
+    const rawAnswers = Array.isArray(payload?.responses)
+      ? payload.responses
+      : Array.isArray(payload?.answers)
+        ? payload.answers
+        : [];
+
+    if (!studentId) {
+      return jsonResponse(
+        { error: 'Unauthorized: Valid student session required.' },
+        401
+      );
+    }
+
+    if (!eventId) {
+      return jsonResponse({ error: 'event_id is required.' }, 400);
+    }
+
+    if (rawAnswers.length === 0) {
+      return jsonResponse(
+        { error: 'At least one evaluation answer is required.' },
+        400
+      );
+    }
+
+    const [{ data: evRow, error: evErr }, { data: attRow, error: attErr }] =
+      await Promise.all([
+        dbClient
+          .from('events')
+          .select('event_id, title, evaluation_unlocked')
+          .eq('event_id', eventId)
+          .maybeSingle(),
+        dbClient
+          .from('attendance_logs')
+          .select('attendance_id')
+          .eq('event_id', eventId)
+          .eq('student_id', studentId)
+          .maybeSingle(),
+      ]);
+
+    if (evErr || attErr) {
+      return jsonResponse(
+        {
+          error:
+            evErr?.message ||
+            attErr?.message ||
+            'Failed to verify event or attendance record.',
+        },
+        500
+      );
+    }
+
+    if (!evRow) {
+      return jsonResponse({ error: 'Event not found.' }, 404);
+    }
+
+    if (!attRow) {
+      return jsonResponse(
+        {
+          error:
+            'Only students with a recorded attendance log for this event can submit an evaluation.',
+        },
+        403
+      );
+    }
+
+    if (!evRow.evaluation_unlocked) {
+      return jsonResponse(
+        {
+          error:
+            'Evaluations for this event have not been unlocked by the department officer yet.',
+        },
+        400
+      );
+    }
+
+    const { data: existingResponses, error: dupErr } = await dbClient
+      .from('evaluation_responses')
+      .select('response_id')
+      .eq('event_id', eventId)
+      .eq('student_id', studentId)
+      .limit(1);
+
+    if (dupErr) {
+      return jsonResponse(
+        { error: `Failed to check prior evaluation submission: ${dupErr.message}` },
+        500
+      );
+    }
+
+    if (existingResponses && existingResponses.length > 0) {
+      return jsonResponse(
+        { error: 'You have already submitted an evaluation for this event.' },
+        409
+      );
+    }
+
+    const rowsToInsert = rawAnswers
+      .map((item) => {
+        const questionId = item?.question_id ?? item?.questionId ?? null;
+        const answerValue =
+          item?.answer_text ??
+          item?.answerText ??
+          item?.answer ??
+          item?.value ??
+          '';
+        return {
+          event_id: eventId,
+          student_id: studentId,
+          question_id: questionId ? Number(questionId) : null,
+          answer_text: String(answerValue ?? '').trim(),
+          submitted_at: new Date().toISOString(),
+        };
+      })
+      .filter((row) => row.question_id !== null || row.answer_text !== '');
+
+    if (rowsToInsert.length === 0) {
+      return jsonResponse(
+        { error: 'No valid evaluation answers were provided.' },
+        400
+      );
+    }
+
+    const { data: insertedRows, error: insErr } = await dbClient
+      .from('evaluation_responses')
+      .insert(rowsToInsert)
+      .select();
+
+    if (insErr) {
+      return jsonResponse(
+        { error: `Failed to save evaluation responses: ${insErr.message}` },
+        500
+      );
+    }
+
+    await dbClient.from('audit_logs').insert({
+      user_id: studentId,
+      action_performed: `EVALUATION_SUBMITTED|${eventId}|STUDENT_${studentId}|${insertedRows.length}_ANSWERS`,
+    });
+
+    return jsonResponse({
+      data: {
+        submitted: true,
+        event_id: eventId,
+        responses: insertedRows ?? [],
+      },
+    });
+  }
+
+  // Updates certificate email dispatch status ('Pending' | 'Sent' | 'Failed') and records an audit log
+  if (action === 'dispatchCertificateEmail') {
+    const callerId = profile?.user_id ?? user?.user_id;
+    if (!callerId) {
+      return jsonResponse(
+        { error: 'Unauthorized: Valid session required.' },
+        401
+      );
+    }
+
+    const certificateId =
+      payload?.certificate_id ?? payload?.certificateId ?? null;
+    const certificateCode = String(
+      payload?.certificate_code ?? payload?.certificateCode ?? ''
+    ).trim();
+    const eventId = String(payload?.event_id ?? payload?.eventId ?? '').trim();
+    const targetStudentId =
+      payload?.student_id ?? payload?.studentId ?? callerId;
+    const requestedStatus = String(
+      payload?.email_dispatch_status ?? payload?.status ?? 'Sent'
+    ).trim();
+
+    const validStatuses = new Set(['Pending', 'Sent', 'Failed']);
+    const nextStatus = validStatuses.has(requestedStatus)
+      ? requestedStatus
+      : 'Sent';
+
+    let certQuery = dbClient
+      .from('issued_certificates')
+      .select('certificate_id, certificate_code, event_id, student_id, email_dispatch_status');
+
+    if (certificateId) {
+      certQuery = certQuery.eq('certificate_id', certificateId);
+    } else if (certificateCode) {
+      certQuery = certQuery.eq('certificate_code', certificateCode);
+    } else if (eventId) {
+      certQuery = certQuery
+        .eq('event_id', eventId)
+        .eq('student_id', targetStudentId);
+    } else {
+      return jsonResponse(
+        {
+          error:
+            'certificate_id, certificate_code, or (event_id + student_id) is required.',
+        },
+        400
+      );
+    }
+
+    const { data: certRow, error: fetchErr } = await certQuery.maybeSingle();
+
+    if (fetchErr) {
+      return jsonResponse(
+        { error: `Failed to locate certificate record: ${fetchErr.message}` },
+        500
+      );
+    }
+
+    if (!certRow) {
+      return jsonResponse({ error: 'Certificate record not found.' }, 404);
+    }
+
+    const isOwner = Number(certRow.student_id) === Number(callerId);
+    const isStaff =
+      isIssoSuperAdmin(profile) ||
+      hasAllowedRole(profile, ['adviser', 'officer']);
+
+    if (!isOwner && !isStaff) {
+      return jsonResponse(
+        { error: 'Forbidden: You cannot update dispatch status for this certificate.' },
+        403
+      );
+    }
+
+    const { data: updatedCert, error: updErr } = await dbClient
+      .from('issued_certificates')
+      .update({ email_dispatch_status: nextStatus })
+      .eq('certificate_id', certRow.certificate_id)
+      .select()
+      .single();
+
+    if (updErr) {
+      return jsonResponse(
+        { error: `Failed to update email dispatch status: ${updErr.message}` },
+        500
+      );
+    }
+
+    await dbClient.from('audit_logs').insert({
+      user_id: callerId,
+      action_performed: `CERTIFICATE_EMAIL_${nextStatus.toUpperCase()}|${updatedCert.certificate_code || updatedCert.certificate_id
+        }|${updatedCert.event_id}|STUDENT_${updatedCert.student_id}`,
+    });
+
+    return jsonResponse({
+      data: {
+        certificate: updatedCert,
+        email_dispatch_status: updatedCert.email_dispatch_status,
+      },
+    });
+  }
+
+  // Records a general audit log entry attributed to the authenticated user
+  if (action === 'recordAuditLog') {
+    const actorId = profile?.user_id ?? user?.user_id ?? null;
+    const rawAction = String(
+      payload?.action_performed ?? payload?.actionPerformed ?? payload?.actionName ?? ''
+    ).trim();
+
+    if (!rawAction) {
+      return jsonResponse(
+        { error: 'action_performed is required.' },
+        400
+      );
+    }
+
+    const { data: logRow, error: logErr } = await dbClient
+      .from('audit_logs')
+      .insert({
+        user_id: actorId,
+        action_performed: rawAction.slice(0, 255),
+      })
+      .select()
+      .single();
+
+    if (logErr) {
+      return jsonResponse(
+        { error: `Failed to record audit log: ${logErr.message}` },
+        500
+      );
+    }
+
+    return jsonResponse({ data: { log: logRow } });
+  }
+
+  return jsonResponse(
+    { error: `Proxy action "${action}" is not implemented yet.` },
+    400
+  );
+}
+
+// ==========================================================
+// Cloudflare Worker HTTP Entrypoint & Route Handlers
+// ==========================================================
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const isHttps = url.protocol === 'https:';
+
+    // [ROUTE] GET /api/health — Reports whether Supabase DB and Auth clients are configured
+    if (url.pathname === '/api/health' && request.method === 'GET') {
+      const { dbClient, authClient } = getSupabaseClients(env);
+      return jsonResponse({
+        ok: true,
+        dbConfigured: Boolean(dbClient),
+        authConfigured: Boolean(authClient),
+      });
+    }
+
+    // [ROUTE] POST /api/auth/login — Authenticates via Supabase Auth and issues HttpOnly session cookie
+    if (url.pathname === '/api/auth/login' && request.method === 'POST') {
+      try {
+        const { email, password } = await request.json();
+        const { dbClient, authClient } = getSupabaseClients(env);
+
+        if (!dbClient || !authClient) {
+          return jsonResponse(
+            { error: 'Server Supabase configuration is missing.' },
+            500
+          );
+        }
+
+        const cleanEmail = String(email || '').trim().toLowerCase();
+        const rawPassword = String(password || '');
+
+        if (!cleanEmail || !rawPassword) {
+          return jsonResponse(
+            { error: 'Email and password are required.' },
+            400
+          );
+        }
+
+        const { data: signInData, error: signInErr } =
+          await authClient.auth.signInWithPassword({
+            email: cleanEmail,
+            password: rawPassword,
+          });
+
+        if (signInErr || !signInData?.session?.access_token || !signInData?.user) {
+          return jsonResponse(
+            { error: signInErr?.message || 'Invalid email or password.' },
+            401
+          );
+        }
+
+        const { profile, debugError } = await resolveProfileByAuthUser(
+          dbClient,
+          signInData.user
+        );
+        if (!profile) {
+          return jsonResponse(
+            {
+              error: 'DWCC user profile not found.',
+              debugError,
+            },
+            404
+          );
+        }
+
+        if (!signInData.user.email_confirmed_at) {
+          return jsonResponse(
+            {
+              error:
+                'Please verify the OTP sent to your email to activate your account before signing in.',
+            },
+            403
+          );
+        }
+
+        const normalizedStatus = String(profile.account_status || '').trim();
+        if (normalizedStatus.toLowerCase() === 'pending') {
+          return jsonResponse(
+            {
+              error:
+                'Your account is pending OTP verification. Please check your email for the verification code.',
+            },
+            403
+          );
+        }
+
+        if (profile.account_status === 'Inactive') {
+          return jsonResponse({ error: 'Account deactivated.' }, 403);
+        }
+
+        return jsonResponse(
+          { profile },
+          200,
+          {
+            'Set-Cookie': buildSessionCookie(
+              signInData.session.access_token,
+              60 * 60 * 24,
+              isHttps
+            ),
+          }
+        );
+      } catch (err) {
+        return jsonResponse(
+          { error: err instanceof Error ? err.message : 'Login failed.' },
+          500
+        );
+      }
+    }
+
+    // [ROUTE] GET /api/auth/session — Returns the active user profile if authenticated
+    if (url.pathname === '/api/auth/session' && request.method === 'GET') {
+      const authCtx = await getAuthenticatedSession(request, env);
+      return jsonResponse(
+        { profile: authCtx.status === 200 ? authCtx.profile : null },
+        200
+      );
+    }
+
+    // [ROUTE] POST /api/auth/logout — Revokes session where supported and clears session cookie
+    if (url.pathname === '/api/auth/logout' && request.method === 'POST') {
+      const { authClient } = getSupabaseClients(env);
+      const token = extractSessionToken(request);
+      if (authClient && token && typeof authClient.auth.admin?.signOut === 'function') {
+        try {
+          await authClient.auth.admin.signOut(token);
+        } catch {
+          // Best-effort token revocation; cookie is cleared regardless.
+        }
+      }
+
+      return jsonResponse({ ok: true }, 200, {
+        'Set-Cookie': clearSessionCookie(isHttps),
+      });
+    }
+
+    // [ROUTE] POST /api/proxy — Dispatches whitelisted public actions or session-protected actions
+    if (url.pathname === '/api/proxy' && request.method === 'POST') {
+      try {
+        const body = await request.json();
+        const action = String(body?.action || '').trim();
+        const payload = body?.payload ?? {};
+
+        if (!action) {
+          return jsonResponse({ error: 'Action name is required.' }, 400);
+        }
+
+        const clients = getSupabaseClients(env);
+        if (!clients.dbClient) {
+          return jsonResponse(
+            { error: 'Server Supabase configuration is missing.' },
+            500
+          );
+        }
+
+        if (PUBLIC_PROXY_ACTIONS.has(action)) {
+          return handlePublicAction(action, payload, { ...clients, request, env });
+        }
+
+        const authCtx = await getAuthenticatedSession(request, env);
+        if (authCtx.status !== 200) {
+          return jsonResponse({ error: authCtx.error }, authCtx.status);
+        }
+
+        return handleProtectedAction(action, payload, { ...authCtx, request, env });
+      } catch (err) {
+        return jsonResponse(
+          { error: err instanceof Error ? err.message : 'Proxy request failed.' },
+          500
+        );
+      }
+    }
+
+    return jsonResponse({ error: 'Not found.' }, 404);
+  },
+};

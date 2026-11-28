@@ -18,15 +18,124 @@ import {
   X,
   Image as ImageIcon,
   FileCheck2,
+  MapPin,
 } from 'lucide-react';
-import { supabase } from '../../lib/supabaseClient';
+import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 import { OFFICER_NAV_ITEMS } from './Overview';
 
+const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
+const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
+const DEFAULT_SEMESTERS = ['1st Semester', '2nd Semester', 'Summer'];
+
+function normalizeSchoolYear(sy = '') {
+  return String(sy || '')
+    .replace(/\s*[–—-]\s*/g, '-')
+    .trim();
+}
+
+function formatDisplaySY(sy = '') {
+  const clean = normalizeSchoolYear(sy);
+  return clean.includes('-') ? clean.replace('-', ' – ') : clean;
+}
+
+function readSharedSchoolYears() {
+  try {
+    const years = new Set();
+    const rawList = localStorage.getItem(SHARED_SY_STORAGE_KEY);
+    if (rawList) {
+      const parsed = JSON.parse(rawList);
+      if (Array.isArray(parsed)) {
+        parsed.forEach((y) => {
+          const norm = normalizeSchoolYear(y);
+          if (norm) years.add(norm);
+        });
+      }
+    }
+    const activeSY = normalizeSchoolYear(
+      localStorage.getItem(SHARED_ACTIVE_SY_KEY) || ''
+    );
+    if (activeSY) years.add(activeSY);
+
+    return Array.from(years).sort((a, b) =>
+      b.localeCompare(a, undefined, { numeric: true })
+    );
+  } catch {
+    return [];
+  }
+}
+
+function getSchoolYearFromDate(dateStr) {
+  if (!dateStr) return '';
+  const match = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (match) {
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    return month >= 8 ? `${year}-${year + 1}` : `${year - 1}-${year}`;
+  }
+  const dt = new Date(dateStr);
+  if (Number.isNaN(dt.getTime())) return '';
+  const year = dt.getFullYear();
+  const month = dt.getMonth() + 1;
+  return month >= 8 ? `${year}-${year + 1}` : `${year - 1}-${year}`;
+}
+
+function resolveSemesterFromRecord(rowSem, dateStr) {
+  const explicit = String(rowSem || '').trim();
+  if (explicit) return explicit;
+
+  if (!dateStr) return '';
+  const match = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (match) {
+    const month = Number(match[2]);
+    if (month >= 8 && month <= 12) return '1st Semester';
+    if (month >= 1 && month <= 5) return '2nd Semester';
+    return 'Summer';
+  }
+  const dt = new Date(dateStr);
+  if (Number.isNaN(dt.getTime())) return '';
+  const month = dt.getMonth() + 1;
+  if (month >= 8 && month <= 12) return '1st Semester';
+  if (month >= 1 && month <= 5) return '2nd Semester';
+  return 'Summer';
+}
+
+function matchesAcademicTerm(
+  { schoolYear: rowSY, semester: rowSem, dateStr },
+  selectedSY,
+  selectedSem
+) {
+  const targetSY = normalizeSchoolYear(selectedSY);
+  const targetSem = String(selectedSem || '').trim();
+
+  if (!targetSY && !targetSem) return true;
+
+  const cleanRowSY =
+    normalizeSchoolYear(rowSY) || getSchoolYearFromDate(dateStr);
+  const cleanRowSem = resolveSemesterFromRecord(rowSem, dateStr);
+
+  if (targetSY && cleanRowSY && cleanRowSY !== targetSY) {
+    return false;
+  }
+
+  if (
+    targetSem &&
+    cleanRowSem &&
+    cleanRowSem.toLowerCase() !== targetSem.toLowerCase()
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
 function formatDateDisplay(dateStr) {
   if (!dateStr) return 'TBD';
-  const dt = new Date(dateStr);
+  const match = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  const dt = match
+    ? new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
+    : new Date(dateStr);
   if (Number.isNaN(dt.getTime())) return dateStr;
   return dt.toLocaleDateString('en-US', {
     month: 'short',
@@ -45,7 +154,19 @@ function toDatetimeLocalValue(isoStr) {
   )}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
 }
 
-// Map UI question type <-> PostgreSQL enum ('Likert Scale', 'Multiple Choice', 'Open Text')
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const base64 = result.includes(',') ? result.split(',')[1] : result;
+      resolve(base64);
+    };
+    reader.onerror = () => reject(new Error('Failed to read file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
 function dbTypeToUi(dbType) {
   if (dbType === 'Multiple Choice') return 'Multiple choice';
   if (dbType === 'Open Text') return 'Open ended';
@@ -63,18 +184,30 @@ export default function Publish() {
   const descTextareaRef = useRef(null);
   const posterInputRef = useRef(null);
   const certFileInputRef = useRef(null);
+  const userSelectedSYRef = useRef(false);
+  const userSelectedSemRef = useRef(false);
 
-  // Header Academic Term State
-  const [schoolYear, setSchoolYear] = useState('2026-2027');
-  const [semester, setSemester] = useState('1st Semester');
+  // Academic term options and active top selection
+  const [schoolYear, setSchoolYear] = useState('');
+  const [semester, setSemester] = useState('');
+  const [schoolYearOptions, setSchoolYearOptions] = useState(() =>
+    readSharedSchoolYears()
+  );
+  const [semesterOptions, setSemesterOptions] = useState(DEFAULT_SEMESTERS);
+  const [termsLoaded, setTermsLoaded] = useState(false);
 
-  // Live Department Events & Active Event Selection
+  // Live Department Events, Venues & Active Event Selection
   const [deptEvents, setDeptEvents] = useState([]);
+  const [venues, setVenues] = useState([]);
   const [selectedEventId, setSelectedEventId] = useState('');
   const [loadingEvents, setLoadingEvents] = useState(true);
 
-  // Card 01: Event Details & Materials (Event Banner)
+  // Card 01: Event Details, Venue & Materials
   const [finalDescription, setFinalDescription] = useState('');
+  const [selectedVenueId, setSelectedVenueId] = useState('');
+  const [venueEventDate, setVenueEventDate] = useState('');
+  const [venueStartTime, setVenueStartTime] = useState('');
+  const [venueEndTime, setVenueEndTime] = useState('');
   const [posterFiles, setPosterFiles] = useState([]);
   const [existingBannerUrl, setExistingBannerUrl] = useState('');
   const [isDraggingPoster, setIsDraggingPoster] = useState(false);
@@ -85,7 +218,7 @@ export default function Publish() {
   const [audienceScope, setAudienceScope] = useState('Department Exclusive');
 
   // Card 03: Evaluation Builder
-  const [evalTab, setEvalTab] = useState('questions'); // 'questions' | 'preview'
+  const [evalTab, setEvalTab] = useState('questions');
   const [questions, setQuestions] = useState([
     {
       localId: 'q-1',
@@ -130,16 +263,85 @@ export default function Publish() {
     profile?.departments?.department_name || 'Department Workspace';
   const departmentCode = profile?.departments?.department_code || 'DEPT';
 
+  const handleSchoolYearChange = useCallback((val) => {
+    userSelectedSYRef.current = true;
+    setSchoolYear(normalizeSchoolYear(val));
+    setBanner(null);
+  }, []);
+
+  const handleSemesterChange = useCallback((val) => {
+    userSelectedSemRef.current = true;
+    setSemester(String(val || '').trim());
+    setBanner(null);
+  }, []);
+
+  const filteredDeptEvents = useMemo(
+    () =>
+      deptEvents.filter((ev) =>
+        matchesAcademicTerm(
+          {
+            schoolYear: ev.school_year,
+            semester: ev.semester,
+            dateStr:
+              ev.facility_clearances?.[0]?.event_date ||
+              ev.registration_deadline ||
+              ev.created_at,
+          },
+          schoolYear,
+          semester
+        )
+      ),
+    [deptEvents, schoolYear, semester]
+  );
+
+  const combinedSchoolYearOptions = useMemo(() => {
+    const derivedFromEvents = deptEvents
+      .map((ev) =>
+        normalizeSchoolYear(
+          ev.school_year ||
+            getSchoolYearFromDate(
+              ev.facility_clearances?.[0]?.event_date ||
+                ev.registration_deadline ||
+                ev.created_at
+            )
+        )
+      )
+      .filter(Boolean);
+    return Array.from(
+      new Set([
+        ...schoolYearOptions.map(normalizeSchoolYear).filter(Boolean),
+        ...derivedFromEvents,
+        ...readSharedSchoolYears(),
+      ])
+    ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+  }, [schoolYearOptions, deptEvents]);
+
+  const combinedSemesterOptions = useMemo(() => {
+    const derivedFromEvents = deptEvents
+      .map((ev) =>
+        resolveSemesterFromRecord(
+          ev.semester,
+          ev.facility_clearances?.[0]?.event_date ||
+            ev.registration_deadline ||
+            ev.created_at
+        )
+      )
+      .filter(Boolean);
+    return Array.from(
+      new Set([...DEFAULT_SEMESTERS, ...semesterOptions, ...derivedFromEvents])
+    );
+  }, [semesterOptions, deptEvents]);
+
   const activeEvent = useMemo(
-    () => deptEvents.find((e) => e.event_id === selectedEventId) || null,
-    [deptEvents, selectedEventId]
+    () =>
+      filteredDeptEvents.find((e) => e.event_id === selectedEventId) || null,
+    [filteredDeptEvents, selectedEventId]
   );
 
   const isApprovedByAdmin =
     activeEvent?.approval_status === 'Approved' ||
     activeEvent?.approval_status === 'Published';
 
-  // Active certificate background image (local preview blob OR saved/loaded HTTPS URL)
   const activeCertificateBgUrl = useMemo(() => {
     if (certPreviewBlobUrl) return certPreviewBlobUrl;
     if (loadedTemplateUrl && /^https?:\/\//i.test(loadedTemplateUrl)) {
@@ -148,60 +350,148 @@ export default function Publish() {
     return '';
   }, [certPreviewBlobUrl, loadedTemplateUrl]);
 
-  // Fetch Department Events + Linked Clearances
+  useEffect(() => {
+    return () => {
+      if (certPreviewBlobUrl) {
+        URL.revokeObjectURL(certPreviewBlobUrl);
+      }
+      posterFiles.forEach((item) => {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      });
+    };
+  }, [certPreviewBlobUrl, posterFiles]);
+
+  useEffect(() => {
+    let active = true;
+
+    async function loadAcademicTerms() {
+      try {
+        const res = await callProxy('getAcademicTerms', {
+          departmentId: profile?.department_id ?? 0,
+        });
+        const termData = res?.data || res || {};
+        const years = Array.isArray(termData.schoolYears)
+          ? termData.schoolYears.map(normalizeSchoolYear).filter(Boolean)
+          : [];
+        const sems = Array.isArray(termData.semesters)
+          ? termData.semesters.map((s) => String(s || '').trim()).filter(Boolean)
+          : [];
+
+        if (!active) return;
+        setSchoolYearOptions((prev) =>
+          Array.from(
+            new Set([...years, ...prev, ...readSharedSchoolYears()])
+          ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+        );
+        if (sems.length > 0) {
+          setSemesterOptions(
+            Array.from(new Set([...DEFAULT_SEMESTERS, ...sems]))
+          );
+        }
+
+        if (!userSelectedSYRef.current) {
+          const nextSY = normalizeSchoolYear(
+            termData.activeSchoolYear || years[0] || ''
+          );
+          if (nextSY) {
+            setSchoolYear((prev) => prev || nextSY);
+          }
+        }
+
+        if (!userSelectedSemRef.current) {
+          const nextSem = String(termData.activeSemester || '').trim();
+          if (nextSem) {
+            setSemester((prev) => prev || nextSem);
+          }
+        }
+      } catch {
+        if (!active) return;
+        setSchoolYearOptions((prev) =>
+          Array.from(
+            new Set([...prev, ...readSharedSchoolYears()])
+          ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+        );
+      } finally {
+        if (active) setTermsLoaded(true);
+      }
+    }
+
+    loadAcademicTerms();
+    return () => {
+      active = false;
+    };
+  }, [profile?.department_id]);
+
+  // Fetch Department Events + Venues via Worker Proxy
   const fetchDepartmentEvents = useCallback(async () => {
     if (!profile?.department_id) return;
     setLoadingEvents(true);
 
-    const { data: eventsData } = await supabase
-      .from('events')
-      .select(`
-        event_id,
-        title,
-        description,
-        banner_url,
-        organizing_department_id,
-        template_id,
-        audience_scope,
-        max_registration_limit,
-        registration_deadline,
-        approval_status,
-        created_at,
-        facility_clearances (
-          clearance_id,
-          event_date,
-          start_time,
-          end_time,
-          clearance_status
-        )
-      `)
-      .eq('organizing_department_id', profile.department_id)
-      .not('approval_status', 'in', '("Cancelled","Declined")')
-      .order('created_at', { ascending: false });
+    try {
+      const targetSY = normalizeSchoolYear(schoolYear);
+      const targetSem = String(semester || '').trim();
 
-    const list = eventsData || [];
-    setDeptEvents(list);
+      const [payload, scheduleRes] = await Promise.all([
+        callProxy('getPublishableDepartmentEvents', {
+          departmentId: profile.department_id,
+          department_id: profile.department_id,
+          schoolYear: targetSY || undefined,
+          school_year: targetSY || undefined,
+          semester: targetSem || undefined,
+        }),
+        callProxy('getFacilityScheduleAndRequests', {
+          departmentId: profile.department_id,
+          department_id: profile.department_id,
+          schoolYear: targetSY || undefined,
+          school_year: targetSY || undefined,
+          semester: targetSem || undefined,
+        }).catch(() => null),
+      ]);
 
-    if (list.length > 0) {
+      const list = Array.isArray(payload?.events) ? payload.events : [];
+      setDeptEvents(list);
+
+      const schedulePayload = scheduleRes?.data ?? scheduleRes ?? {};
+      const venueList = Array.isArray(schedulePayload?.venues)
+        ? schedulePayload.venues
+        : Array.isArray(payload?.venues)
+        ? payload.venues
+        : [];
+      setVenues(venueList);
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: `Failed to load events: ${err?.message || 'Unknown error'}`,
+      });
+    } finally {
+      setLoadingEvents(false);
+    }
+  }, [profile?.department_id, schoolYear, semester]);
+
+  useEffect(() => {
+    if (!termsLoaded) return;
+    fetchDepartmentEvents();
+  }, [termsLoaded, fetchDepartmentEvents]);
+
+  useEffect(() => {
+    if (filteredDeptEvents.length > 0) {
       setSelectedEventId((prev) => {
-        if (prev && list.some((item) => item.event_id === prev)) return prev;
-        const approvedFirst = list.find(
+        if (prev && filteredDeptEvents.some((item) => item.event_id === prev)) {
+          return prev;
+        }
+        const approvedFirst = filteredDeptEvents.find(
           (item) =>
             item.approval_status === 'Approved' ||
             item.approval_status === 'Published'
         );
-        return (approvedFirst || list[0]).event_id;
+        return (approvedFirst || filteredDeptEvents[0]).event_id;
       });
+    } else {
+      setSelectedEventId('');
     }
+  }, [filteredDeptEvents]);
 
-    setLoadingEvents(false);
-  }, [profile?.department_id]);
-
-  useEffect(() => {
-    fetchDepartmentEvents();
-  }, [fetchDepartmentEvents]);
-
-  // Populate Setup Form Whenever Active Event Changes
+  // Populate Setup Form + Linked Venue Whenever Active Event Changes
   useEffect(() => {
     if (!activeEvent) return;
 
@@ -209,11 +499,47 @@ export default function Publish() {
       .replace(/\n*\[Modality:\s*(Online|Campus Facility)\]/gi, '')
       .trim();
 
+    const clearances = Array.isArray(activeEvent.facility_clearances)
+      ? activeEvent.facility_clearances
+      : [];
+    const activeClearance =
+      clearances.find((c) => c.clearance_status === 'Approved') ||
+      clearances.find((c) => c.clearance_status !== 'Superseded') ||
+      clearances[0] ||
+      null;
+
     setFinalDescription(cleanDesc);
+    setSelectedVenueId(
+      activeClearance?.venue_id != null
+        ? String(activeClearance.venue_id)
+        : activeEvent.venue_id != null
+        ? String(activeEvent.venue_id)
+        : ''
+    );
+    setVenueEventDate(
+      activeClearance?.event_date
+        ? String(activeClearance.event_date).slice(0, 10)
+        : activeEvent.event_date
+        ? String(activeEvent.event_date).slice(0, 10)
+        : ''
+    );
+    setVenueStartTime(
+      activeClearance?.start_time ? String(activeClearance.start_time).slice(0, 5) : ''
+    );
+    setVenueEndTime(
+      activeClearance?.end_time ? String(activeClearance.end_time).slice(0, 5) : ''
+    );
+
     setExistingBannerUrl(activeEvent.banner_url || '');
-    setPosterFiles([]);
+    setPosterFiles((prev) => {
+      prev.forEach((p) => p.previewUrl && URL.revokeObjectURL(p.previewUrl));
+      return [];
+    });
     setCertTemplateFile(null);
-    setCertPreviewBlobUrl('');
+    setCertPreviewBlobUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return '';
+    });
     setParticipantCap(
       activeEvent.max_registration_limit
         ? String(activeEvent.max_registration_limit)
@@ -225,18 +551,29 @@ export default function Publish() {
     setAudienceScope(activeEvent.audience_scope || 'Department Exclusive');
     setDraftSavedNotice(false);
 
-    const loadRelatedSetup = async () => {
-      // Load Evaluation Questions if template_id exists
-      if (activeEvent.template_id) {
-        const { data: qData } = await supabase
-          .from('evaluation_questions')
-          .select('question_id, question_text, question_type, is_required')
-          .eq('template_id', activeEvent.template_id)
-          .order('question_id', { ascending: true });
+    let cancelled = false;
 
-        if (qData && qData.length > 0) {
+    const loadRelatedSetup = async () => {
+      try {
+        const setup = await callProxy('getEventPublishSetup', {
+          eventId: activeEvent.event_id,
+          templateId: activeEvent.template_id || null,
+          approvalStatus: activeEvent.approval_status,
+        });
+
+        if (cancelled) return;
+
+        if (setup?.facilityClearance || setup?.clearance) {
+          const fc = setup.facilityClearance || setup.clearance;
+          if (fc.venue_id != null) setSelectedVenueId(String(fc.venue_id));
+          if (fc.event_date) setVenueEventDate(String(fc.event_date).slice(0, 10));
+          if (fc.start_time) setVenueStartTime(String(fc.start_time).slice(0, 5));
+          if (fc.end_time) setVenueEndTime(String(fc.end_time).slice(0, 5));
+        }
+
+        if (Array.isArray(setup?.questions) && setup.questions.length > 0) {
           setQuestions(
-            qData.map((q) => ({
+            setup.questions.map((q) => ({
               localId: `db-${q.question_id}`,
               text: q.question_text,
               type: dbTypeToUi(q.question_type),
@@ -244,50 +581,40 @@ export default function Publish() {
             }))
           );
         }
-      }
 
-      // Load Certificate Template if saved for this event
-      const { data: certData } = await supabase
-        .from('certificate_templates')
-        .select('template_file_path, placeholder_positions_json')
-        .eq('event_id', activeEvent.event_id)
-        .maybeSingle();
-
-      if (certData) {
-        setTemplatePath(certData.template_file_path || '');
-        setLoadedTemplateUrl(certData.template_file_path || '');
-        try {
-          const parsed = JSON.parse(certData.placeholder_positions_json || '[]');
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            setDynamicFields(parsed);
-            setActiveFieldIdx(0);
+        if (setup?.certificateTemplate) {
+          const certData = setup.certificateTemplate;
+          setTemplatePath(certData.template_file_path || '');
+          setLoadedTemplateUrl(certData.template_file_path || '');
+          try {
+            const parsed = JSON.parse(
+              certData.placeholder_positions_json || '[]'
+            );
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              setDynamicFields(parsed);
+              setActiveFieldIdx(0);
+            }
+          } catch {
+            // Keep default dynamic field if JSON is custom
           }
-        } catch {
-          // Keep default dynamic field if JSON is custom
+        } else {
+          setTemplatePath('');
+          setLoadedTemplateUrl('');
         }
-      } else {
-        setTemplatePath('');
-        setLoadedTemplateUrl('');
-      }
 
-      // Check published status
-      if (activeEvent.approval_status === 'Published') {
-        setIsPublishedLive(true);
-      } else {
-        const { data: pubLog } = await supabase
-          .from('audit_logs')
-          .select('log_id')
-          .ilike('action_performed', `EVENT_PUBLISHED|${activeEvent.event_id}|%`)
-          .limit(1);
-
-        setIsPublishedLive(Boolean(pubLog && pubLog.length > 0));
+        setIsPublishedLive(Boolean(setup?.isPublished));
+      } catch {
+        // Keep existing form defaults on error
       }
     };
 
     loadRelatedSetup();
+
+    return () => {
+      cancelled = true;
+    };
   }, [activeEvent]);
 
-  // Rich Text Formatting Helpers for Description
   const applyTextFormat = (formatType) => {
     const el = descTextareaRef.current;
     if (!el) return;
@@ -307,7 +634,6 @@ export default function Publish() {
     setFinalDescription(nextValue);
   };
 
-  // Handle Event Banner / Poster Selection
   const handlePosterFiles = (fileList) => {
     const incoming = Array.from(fileList || []).filter((f) => {
       const validType = /\.(png|jpe?g|webp|pdf)$/i.test(f.name);
@@ -332,10 +658,12 @@ export default function Publish() {
         : null,
     }));
 
-    setPosterFiles(mapped.slice(0, 1));
+    setPosterFiles((prev) => {
+      prev.forEach((p) => p.previewUrl && URL.revokeObjectURL(p.previewUrl));
+      return mapped.slice(0, 1);
+    });
   };
 
-  // Handle Direct Certificate Background Image Selection (PNG/JPG exported from Canva)
   const handleCertificateFileSelect = (fileList) => {
     const file = fileList?.[0];
     if (!file) return;
@@ -358,32 +686,31 @@ export default function Publish() {
 
     setCertTemplateFile(file);
     const previewUrl = URL.createObjectURL(file);
-    setCertPreviewBlobUrl(previewUrl);
+    setCertPreviewBlobUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return previewUrl;
+    });
     setTemplatePath(file.name);
   };
 
-  // Upload File to Supabase Storage `event-banners` Bucket
-  const uploadFileToStorage = async (fileObj, folderPrefix, eventId) => {
-    const fileExt = fileObj.name.split('.').pop();
-    const filePath = `${folderPrefix}/${profile.department_id}/${eventId}-${Date.now()}.${fileExt}`;
+  const uploadFileViaProxy = async (fileObj, folderPrefix, eventId) => {
+    const base64Data = await fileToBase64(fileObj);
+    const uploaded = await callProxy('uploadEventAsset', {
+      folderPrefix,
+      departmentId: profile.department_id,
+      eventId,
+      fileName: fileObj.name,
+      contentType: fileObj.type || 'application/octet-stream',
+      base64Data,
+    });
 
-    const { error: uploadError } = await supabase.storage
-      .from('event-banners')
-      .upload(filePath, fileObj, {
-        cacheControl: '3600',
-        upsert: true,
-      });
+    if (!uploaded?.publicUrl) {
+      throw new Error('Storage upload did not return a public URL.');
+    }
 
-    if (uploadError) throw uploadError;
-
-    const { data } = supabase.storage
-      .from('event-banners')
-      .getPublicUrl(filePath);
-
-    return data.publicUrl;
+    return uploaded.publicUrl;
   };
 
-  // Evaluation Question Handlers
   const handleAddQuestion = () => {
     setQuestions((prev) => [
       ...prev,
@@ -417,7 +744,6 @@ export default function Publish() {
     setQuestions((prev) => prev.filter((_, idx) => idx !== index));
   };
 
-  // Certificate Dynamic Field Handlers
   const activeDynamicField = dynamicFields[activeFieldIdx] || dynamicFields[0];
 
   const updateActiveDynamicField = (patch) => {
@@ -460,7 +786,6 @@ export default function Publish() {
     });
   };
 
-  // Persist All 4 Setup Sections + Uploads to Supabase
   const persistEventSetup = async (publishNow = false) => {
     if (!activeEvent || !profile?.user_id) return;
 
@@ -472,119 +797,82 @@ export default function Publish() {
     setBanner(null);
 
     try {
-      // 0A. Upload newly selected event banner/poster to `event-banners` bucket
       let finalBannerUrl = existingBannerUrl || null;
       if (posterFiles.length > 0 && posterFiles[0]?.file) {
-        finalBannerUrl = await uploadFileToStorage(
+        finalBannerUrl = await uploadFileViaProxy(
           posterFiles[0].file,
           'banners',
           activeEvent.event_id
         );
       }
 
-      // 0B. Upload newly selected certificate background image if provided
       let finalCertTemplatePath =
         loadedTemplateUrl.trim() ||
         templatePath.trim() ||
         'templates/dwcc_default_certificate.png';
 
       if (certTemplateFile) {
-        finalCertTemplatePath = await uploadFileToStorage(
+        finalCertTemplatePath = await uploadFileViaProxy(
           certTemplateFile,
           'certificates',
           activeEvent.event_id
         );
       }
 
-      // 1. Save or update Evaluation Template + Questions
-      let templateIdToLink = activeEvent.template_id || null;
-      const validQuestions = questions.filter((q) => q.text.trim().length > 0);
-
-      if (validQuestions.length > 0) {
-        if (!templateIdToLink) {
-          const { data: newTpl, error: tplErr } = await supabase
-            .from('evaluation_templates')
-            .insert({
-              template_name: `${activeEvent.title} Evaluation`,
-              created_by_officer_id: profile.user_id,
-              instructions: 'Complete this short evaluation after attending the event.',
-            })
-            .select('template_id')
-            .single();
-
-          if (tplErr) throw tplErr;
-          templateIdToLink = newTpl.template_id;
-        } else {
-          await supabase
-            .from('evaluation_questions')
-            .delete()
-            .eq('template_id', templateIdToLink);
-        }
-
-        const qPayloads = validQuestions.map((q) => ({
-          template_id: templateIdToLink,
-          question_text: q.text.trim(),
-          question_type: uiTypeToDb(q.type),
-          is_required: Boolean(q.required),
+      const validQuestions = questions
+        .filter((q) => q.text.trim().length > 0)
+        .map((q) => ({
+          questionText: q.text.trim(),
+          questionType: uiTypeToDb(q.type),
+          isRequired: Boolean(q.required),
         }));
 
-        const { error: qErr } = await supabase
-          .from('evaluation_questions')
-          .insert(qPayloads);
-
-        if (qErr) throw qErr;
-      }
-
-      // 2. Update Events row
       const capNum = parseInt(participantCap, 10);
-      const eventUpdatePayload = {
+      const parsedVenueId = selectedVenueId ? Number(selectedVenueId) : null;
+      const chosenVenueObj = venues.find(
+        (v) => Number(v.venue_id) === Number(parsedVenueId)
+      );
+
+      await callProxy('saveEventPublishSetup', {
+        eventId: activeEvent.event_id,
+        eventTitle: activeEvent.title,
+        existingTemplateId: activeEvent.template_id || null,
+        publishNow,
+        schoolYear: normalizeSchoolYear(schoolYear),
+        semester,
         description: finalDescription.trim(),
-        banner_url: finalBannerUrl,
-        audience_scope: audienceScope,
-        max_registration_limit: Number.isNaN(capNum) ? null : capNum,
-        registration_deadline: registrationCutoff
+        bannerUrl: finalBannerUrl,
+        venueId: parsedVenueId,
+        venue_id: parsedVenueId,
+        venueName: chosenVenueObj?.venue_name || null,
+        eventDate: venueEventDate || null,
+        event_date: venueEventDate || null,
+        startTime: venueStartTime || null,
+        start_time: venueStartTime || null,
+        endTime: venueEndTime || null,
+        end_time: venueEndTime || null,
+        audienceScope,
+        maxRegistrationLimit: Number.isNaN(capNum) ? null : capNum,
+        registrationDeadline: registrationCutoff
           ? new Date(registrationCutoff).toISOString()
           : null,
-        template_id: templateIdToLink,
-      };
-
-      if (publishNow) {
-        eventUpdatePayload.approval_status = 'Published';
-      }
-
-      const { error: evtErr } = await supabase
-        .from('events')
-        .update(eventUpdatePayload)
-        .eq('event_id', activeEvent.event_id);
-
-      if (evtErr) throw evtErr;
-
-      // 3. Upsert Certificate Template row
-      const { error: certErr } = await supabase
-        .from('certificate_templates')
-        .upsert(
-          {
-            event_id: activeEvent.event_id,
-            template_file_path: finalCertTemplatePath,
-            placeholder_positions_json: JSON.stringify(dynamicFields),
-          },
-          { onConflict: 'event_id' }
-        );
-
-      if (certErr) throw certErr;
-
-      // 4. Record audit log
-      await supabase.from('audit_logs').insert({
-        user_id: profile.user_id,
-        action_performed: publishNow
-          ? `EVENT_PUBLISHED|${activeEvent.event_id}|${activeEvent.title}|${schoolYear}|${semester}`
-          : `EVENT_SETUP_DRAFT_SAVED|${activeEvent.event_id}|${activeEvent.title}`,
+        questions: validQuestions,
+        certificateTemplate: {
+          templateFilePath: finalCertTemplatePath,
+          placeholderPositionsJson: JSON.stringify(dynamicFields),
+        },
       });
 
       setExistingBannerUrl(finalBannerUrl || '');
-      setPosterFiles([]);
+      setPosterFiles((prev) => {
+        prev.forEach((p) => p.previewUrl && URL.revokeObjectURL(p.previewUrl));
+        return [];
+      });
       setCertTemplateFile(null);
-      setCertPreviewBlobUrl('');
+      setCertPreviewBlobUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return '';
+      });
       setTemplatePath(finalCertTemplatePath);
       setLoadedTemplateUrl(finalCertTemplatePath);
       setDraftSavedNotice(true);
@@ -598,7 +886,7 @@ export default function Publish() {
       } else {
         setBanner({
           type: 'success',
-          text: 'Draft changes, banner, and certificate layout saved successfully.',
+          text: 'Draft changes, venue, banner, and certificate layout saved successfully.',
         });
       }
 
@@ -606,7 +894,7 @@ export default function Publish() {
     } catch (err) {
       setBanner({
         type: 'error',
-        text: `Failed to save event setup: ${err.message}`,
+        text: `Failed to save event setup: ${err?.message || 'Unknown error'}`,
       });
     } finally {
       setSavingDraft(false);
@@ -614,8 +902,8 @@ export default function Publish() {
     }
   };
 
-  // Resolve Event Date from linked facility_clearances or registration_deadline
   const resolvedEventDate = useMemo(() => {
+    if (venueEventDate) return formatDateDisplay(venueEventDate);
     if (!activeEvent) return 'TBD';
     const clearances = activeEvent.facility_clearances || [];
     const approved = clearances.find((c) => c.clearance_status === 'Approved');
@@ -625,7 +913,18 @@ export default function Publish() {
       return formatDateDisplay(activeEvent.registration_deadline);
     }
     return 'TBD';
-  }, [activeEvent]);
+  }, [activeEvent, venueEventDate]);
+
+  const resolvedVenueLabel = useMemo(() => {
+    const matched = venues.find(
+      (v) => Number(v.venue_id) === Number(selectedVenueId)
+    );
+    if (matched?.venue_name) return matched.venue_name;
+    const clearances = activeEvent?.facility_clearances || [];
+    const first =
+      clearances.find((c) => c.clearance_status === 'Approved') || clearances[0];
+    return first?.venues?.venue_name || 'No venue assigned';
+  }, [venues, selectedVenueId, activeEvent]);
 
   const headerSelectors = (
     <div className="flex items-center gap-6">
@@ -634,12 +933,16 @@ export default function Publish() {
           School Year
         </p>
         <select
-          value={schoolYear}
-          onChange={(e) => setSchoolYear(e.target.value)}
+          value={normalizeSchoolYear(schoolYear)}
+          onChange={(e) => handleSchoolYearChange(e.target.value)}
           className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
         >
-          <option value="2026-2027">2026 – 2027</option>
-          <option value="2025-2026">2025 – 2026</option>
+          <option value="">All School Years</option>
+          {combinedSchoolYearOptions.map((sy) => (
+            <option key={sy} value={sy}>
+              {formatDisplaySY(sy)}
+            </option>
+          ))}
         </select>
       </div>
 
@@ -651,12 +954,15 @@ export default function Publish() {
         </p>
         <select
           value={semester}
-          onChange={(e) => setSemester(e.target.value)}
+          onChange={(e) => handleSemesterChange(e.target.value)}
           className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
         >
-          <option value="1st Semester">1st Semester</option>
-          <option value="2nd Semester">2nd Semester</option>
-          <option value="Summer">Summer</option>
+          <option value="">All Semesters</option>
+          {combinedSemesterOptions.map((sem) => (
+            <option key={sem} value={sem}>
+              {sem}
+            </option>
+          ))}
         </select>
       </div>
 
@@ -685,25 +991,24 @@ export default function Publish() {
               {departmentName}
             </p>
             <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900">
-              Publish & Event Setup
+              Publish &amp; Event Setup
             </h1>
             <p className="text-xs text-gray-500">
-              Finalize your event experience before it goes live on the student portal.
+              Finalize your event details, venue, registration, evaluation, and certificate before publishing.
             </p>
 
-            {/* Approval Unlock Status Pill */}
             {activeEvent && (
               <div className="pt-1">
                 {isApprovedByAdmin ? (
                   <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-semibold">
                     <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>Unlocked — Approved by Admin Office</span>
+                    <span>Unlocked — Approved by Adviser</span>
                   </span>
                 ) : (
                   <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#FBF4E4] text-[#8A5D10] border border-[#F1E1BE] text-[11px] font-semibold">
                     <Lock className="w-3.5 h-3.5" />
                     <span>
-                      Locked ({activeEvent.approval_status}) — Admin Office approval required before publishing
+                      Locked ({activeEvent.approval_status}) — Adviser approval required before publishing
                     </span>
                   </span>
                 )}
@@ -768,7 +1073,7 @@ export default function Publish() {
               <p className="text-xs text-gray-400">Loading department events...</p>
             ) : !activeEvent ? (
               <p className="text-xs text-gray-500">
-                No department events found yet. Create an event request first to configure publishing setup.
+                No department events found for the selected term. Create an event request first to configure publishing setup.
               </p>
             ) : (
               <div className="space-y-1">
@@ -777,13 +1082,13 @@ export default function Publish() {
                     {activeEvent.title}
                   </h2>
 
-                  {deptEvents.length > 1 && (
+                  {filteredDeptEvents.length > 1 && (
                     <select
                       value={selectedEventId}
                       onChange={(e) => setSelectedEventId(e.target.value)}
                       className="px-2.5 py-1 rounded-lg border border-gray-200 bg-[#FAFDFB] text-[11px] font-semibold text-gray-700 focus:outline-none focus:border-[#1D4B2C]"
                     >
-                      {deptEvents.map((ev) => (
+                      {filteredDeptEvents.map((ev) => (
                         <option key={ev.event_id} value={ev.event_id}>
                           Switch: {ev.event_id} · {ev.title}
                         </option>
@@ -793,7 +1098,7 @@ export default function Publish() {
                 </div>
 
                 <p className="text-[11px] text-gray-400">
-                  {activeEvent.event_id} · {departmentName}
+                  {activeEvent.event_id} · {resolvedVenueLabel} · {departmentName}
                 </p>
               </div>
             )}
@@ -827,7 +1132,7 @@ export default function Publish() {
 
         {/* 2x2 SETUP CARDS GRID */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {/* CARD 01: EVENT DETAILS & MATERIALS */}
+          {/* CARD 01: EVENT DETAILS, VENUE & MATERIALS */}
           <section className="rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs space-y-5">
             <div className="flex items-start gap-3">
               <span className="px-2 py-1 rounded-md bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-bold shrink-0">
@@ -835,11 +1140,76 @@ export default function Publish() {
               </span>
               <div>
                 <h3 className="text-base font-bold text-gray-900 leading-tight">
-                  Event Details & Materials
+                  Event Details &amp; Materials
                 </h3>
                 <p className="text-xs text-gray-500 mt-0.5">
-                  Polish the information students will see.
+                  Edit the venue, schedule details, description, and banner students will see.
                 </p>
+              </div>
+            </div>
+
+            {/* Venue & Schedule Editor */}
+            <div className="rounded-2xl border border-[#C6DFCF]/80 bg-[#FAFDFB] p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-1.5 text-xs font-bold text-gray-800">
+                  <MapPin className="w-3.5 h-3.5 text-[#1D4B2C]" />
+                  <span>Event Venue</span>
+                </label>
+                <span className="text-[11px] text-gray-400">
+                  {resolvedVenueLabel}
+                </span>
+              </div>
+
+              <select
+                value={selectedVenueId}
+                onChange={(e) => setSelectedVenueId(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 text-xs font-semibold text-gray-900 bg-white focus:outline-none focus:border-[#1D4B2C]"
+              >
+                <option value="">No campus venue / Online</option>
+                {venues.map((v) => (
+                  <option key={v.venue_id} value={v.venue_id}>
+                    {v.venue_name}
+                    {v.max_capacity ? ` (${v.max_capacity} seats)` : ''}
+                  </option>
+                ))}
+              </select>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+                <div>
+                  <label className="block text-[11px] font-semibold text-gray-600 mb-1">
+                    Venue Date
+                  </label>
+                  <input
+                    type="date"
+                    value={venueEventDate}
+                    onChange={(e) => setVenueEventDate(e.target.value)}
+                    className="w-full px-2.5 py-2 rounded-xl border border-gray-200 text-xs font-medium text-gray-900 bg-white focus:outline-none focus:border-[#1D4B2C]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-gray-600 mb-1">
+                    Start Time
+                  </label>
+                  <input
+                    type="time"
+                    value={venueStartTime}
+                    onChange={(e) => setVenueStartTime(e.target.value)}
+                    className="w-full px-2.5 py-2 rounded-xl border border-gray-200 text-xs font-medium text-gray-900 bg-white focus:outline-none focus:border-[#1D4B2C]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-gray-600 mb-1">
+                    End Time
+                  </label>
+                  <input
+                    type="time"
+                    value={venueEndTime}
+                    onChange={(e) => setVenueEndTime(e.target.value)}
+                    className="w-full px-2.5 py-2 rounded-xl border border-gray-200 text-xs font-medium text-gray-900 bg-white focus:outline-none focus:border-[#1D4B2C]"
+                  />
+                </div>
               </div>
             </div>
 
@@ -1012,9 +1382,13 @@ export default function Publish() {
                       <button
                         type="button"
                         onClick={() =>
-                          setPosterFiles((prev) =>
-                            prev.filter((_, i) => i !== idx)
-                          )
+                          setPosterFiles((prev) => {
+                            const removed = prev[idx];
+                            if (removed?.previewUrl) {
+                              URL.revokeObjectURL(removed.previewUrl);
+                            }
+                            return prev.filter((_, i) => i !== idx);
+                          })
                         }
                         className="text-gray-400 hover:text-red-600 p-1"
                       >
@@ -1043,7 +1417,6 @@ export default function Publish() {
               </div>
             </div>
 
-            {/* Participant Cap */}
             <div>
               <label className="block text-xs font-semibold text-gray-800 mb-1.5">
                 Participant Cap
@@ -1063,7 +1436,6 @@ export default function Publish() {
               </div>
             </div>
 
-            {/* Registration Cutoff Date */}
             <div>
               <label className="block text-xs font-semibold text-gray-800 mb-1.5">
                 Registration Cutoff Date
@@ -1076,7 +1448,6 @@ export default function Publish() {
               />
             </div>
 
-            {/* Audience Visibility */}
             <div>
               <label className="block text-xs font-semibold text-gray-800 mb-1.5">
                 Audience Visibility
@@ -1117,7 +1488,6 @@ export default function Publish() {
               </div>
             </div>
 
-            {/* Questions / Preview Form Tabs */}
             <div className="flex items-center border-b border-gray-100">
               <button
                 type="button"
@@ -1154,7 +1524,6 @@ export default function Publish() {
                         : 'border-gray-200/90 bg-white'
                     }`}
                   >
-                    {/* Question Header Row */}
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5 text-xs font-bold text-gray-700">
                         <GripVertical className="w-3.5 h-3.5 text-gray-300" />
@@ -1205,7 +1574,6 @@ export default function Publish() {
                       </div>
                     </div>
 
-                    {/* Question Prompt Input */}
                     <input
                       type="text"
                       value={q.text}
@@ -1216,7 +1584,6 @@ export default function Publish() {
                       className="w-full px-3.5 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 bg-white focus:outline-none focus:border-[#1D4B2C]"
                     />
 
-                    {/* Likert Scale Visual Preview */}
                     {q.type === 'Likert scale' && (
                       <div className="space-y-1.5">
                         <div className="grid grid-cols-5 gap-2">
@@ -1249,7 +1616,6 @@ export default function Publish() {
                       </div>
                     )}
 
-                    {/* Open Ended / Multiple Choice Footer */}
                     {q.type !== 'Likert scale' && (
                       <div className="flex items-center justify-between text-[11px] text-gray-400">
                         <span>
@@ -1288,7 +1654,6 @@ export default function Publish() {
                 </div>
               </div>
             ) : (
-              /* Preview Form Tab */
               <div className="p-4 rounded-2xl border border-gray-200/80 bg-[#FAFDFB] space-y-4">
                 {questions.map((q, idx) => (
                   <div key={q.localId} className="space-y-1.5">
@@ -1338,7 +1703,6 @@ export default function Publish() {
               </div>
             </div>
 
-            {/* Template Image URL or Direct File Upload */}
             <div className="space-y-2">
               <label className="block text-xs font-semibold text-gray-800">
                 Certificate background image (URL or upload PNG/JPG)
@@ -1350,7 +1714,10 @@ export default function Publish() {
                   onChange={(e) => {
                     setTemplatePath(e.target.value);
                     setCertTemplateFile(null);
-                    setCertPreviewBlobUrl('');
+                    setCertPreviewBlobUrl((prev) => {
+                      if (prev) URL.revokeObjectURL(prev);
+                      return '';
+                    });
                   }}
                   placeholder="Paste direct image URL or upload PNG/JPG"
                   className="flex-1 px-3.5 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C]"
@@ -1390,7 +1757,6 @@ export default function Publish() {
               )}
             </div>
 
-            {/* Live Preview Canvas with Exact X/Y Coordinate Positioning */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-[11px]">
                 <span className="font-semibold text-gray-600">Live Preview</span>
@@ -1415,7 +1781,6 @@ export default function Publish() {
                   }
                   className="relative aspect-16/10 w-full rounded-xl bg-white border-4 border-[#DFD2B5] shadow-2xs overflow-hidden"
                 >
-                  {/* Default Template Chrome when no custom background image is loaded */}
                   {!activeCertificateBgUrl && (
                     <div className="absolute inset-0 flex flex-col items-center justify-between py-5 px-6 text-center pointer-events-none">
                       <div>
@@ -1444,7 +1809,6 @@ export default function Publish() {
                     </div>
                   )}
 
-                  {/* Absolutely Positioned Dynamic Placeholder Tags */}
                   {dynamicFields.map((field, idx) => {
                     const translateX =
                       field.alignment === 'Left'
@@ -1482,7 +1846,6 @@ export default function Publish() {
               </div>
             </div>
 
-            {/* Dynamic Field Positioning Controls */}
             {activeDynamicField && (
               <div className="space-y-3 pt-1">
                 <div className="grid grid-cols-3 gap-2.5">

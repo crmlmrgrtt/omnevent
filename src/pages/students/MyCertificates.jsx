@@ -8,7 +8,7 @@ import {
   Download,
   FileText,
 } from 'lucide-react';
-import { supabase } from '../../lib/supabaseClient';
+import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 
@@ -23,16 +23,12 @@ async function resolveCertificateUrl(cert) {
   const raw = String(cert.pdf_file_path).trim();
   if (/^https?:\/\//i.test(raw)) return raw;
 
-  for (const bucket of ['issued-certificates', 'event-banners']) {
-    const { data, error } = await supabase.storage
-      .from(bucket)
-      .createSignedUrl(raw, 60 * 60);
-    if (!error && data?.signedUrl) {
-      return data.signedUrl;
-    }
-  }
+  const data = await callProxy('getCertificateAssetUrl', {
+    certificateId: cert.certificate_id,
+    filePath: raw,
+  });
 
-  return '';
+  return data?.url || '';
 }
 
 function isPdfAsset(cert, url) {
@@ -56,44 +52,51 @@ export default function MyCertificates() {
   const [downloading, setDownloading] = useState(false);
 
   useEffect(() => {
+    let active = true;
+
     const fetchCertificates = async () => {
       if (!profile?.user_id) return;
       setLoading(true);
 
-      const { data, error } = await supabase
-        .from('issued_certificates')
-        .select(`
-          certificate_id,
-          certificate_code,
-          issued_student_fullname,
-          pdf_file_path,
-          email_dispatch_status,
-          issued_at,
-          events (
-            event_id,
-            title,
-            departments:organizing_department_id ( department_code, department_name ),
-            facility_clearances ( event_date )
-          )
-        `)
-        .eq('student_id', profile.user_id)
-        .order('issued_at', { ascending: false });
+      try {
+        const payload = await callProxy('getMyCertificates', {
+          studentId: profile.user_id,
+        });
+        const list = Array.isArray(payload) ? payload : payload?.certificates || [];
 
-      if (!error && data) {
-        setCertificates(data);
+        if (!active) return;
+        setCertificates(list);
 
         const urlEntries = await Promise.all(
-          data.map(async (cert) => {
-            const url = await resolveCertificateUrl(cert);
-            return [cert.certificate_id, url];
+          list.map(async (cert) => {
+            try {
+              const url = await resolveCertificateUrl(cert);
+              return [cert.certificate_id, url];
+            } catch {
+              return [cert.certificate_id, ''];
+            }
           })
         );
-        setResolvedUrls(Object.fromEntries(urlEntries));
+
+        if (active) {
+          setResolvedUrls(Object.fromEntries(urlEntries));
+        }
+      } catch {
+        if (active) {
+          setCertificates([]);
+        }
+      } finally {
+        if (active) {
+          setLoading(false);
+        }
       }
-      setLoading(false);
     };
 
     fetchCertificates();
+
+    return () => {
+      active = false;
+    };
   }, [profile?.user_id]);
 
   const formatShortDate = (isoString) => {

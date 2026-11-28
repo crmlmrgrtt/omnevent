@@ -10,10 +10,86 @@ import {
   Unlock,
   AlertTriangle,
 } from 'lucide-react';
-import { supabase } from '../../lib/supabaseClient';
+import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 import { OFFICER_NAV_ITEMS } from './Overview';
+
+const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
+const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
+const DEFAULT_SEMESTERS = ['1st Semester', '2nd Semester', 'Summer'];
+
+function normalizeSchoolYear(sy = '') {
+  return String(sy || '')
+    .replace(/\s*[–—-]\s*/g, '-')
+    .trim();
+}
+
+function formatDisplaySY(sy = '') {
+  const clean = normalizeSchoolYear(sy);
+  return clean.includes('-') ? clean.replace('-', ' – ') : clean;
+}
+
+function readSharedSchoolYears() {
+  try {
+    const years = new Set();
+    const rawList = localStorage.getItem(SHARED_SY_STORAGE_KEY);
+    if (rawList) {
+      const parsed = JSON.parse(rawList);
+      if (Array.isArray(parsed)) {
+        parsed.forEach((y) => {
+          const norm = normalizeSchoolYear(y);
+          if (norm) years.add(norm);
+        });
+      }
+    }
+    const activeSY = normalizeSchoolYear(
+      localStorage.getItem(SHARED_ACTIVE_SY_KEY) || ''
+    );
+    if (activeSY) years.add(activeSY);
+
+    return Array.from(years).sort((a, b) =>
+      b.localeCompare(a, undefined, { numeric: true })
+    );
+  } catch {
+    return [];
+  }
+}
+
+function getSchoolYearFromDate(dateStr) {
+  if (!dateStr) return '';
+  const match = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (match) {
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    return month >= 8 ? `${year}-${year + 1}` : `${year - 1}-${year}`;
+  }
+  const dt = new Date(dateStr);
+  if (Number.isNaN(dt.getTime())) return '';
+  const year = dt.getFullYear();
+  const month = dt.getMonth() + 1;
+  return month >= 8 ? `${year}-${year + 1}` : `${year - 1}-${year}`;
+}
+
+function resolveSemesterFromRecord(rowSem, dateStr) {
+  const explicit = String(rowSem || '').trim();
+  if (explicit) return explicit;
+
+  if (!dateStr) return '';
+  const match = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (match) {
+    const month = Number(match[2]);
+    if (month >= 8 && month <= 12) return '1st Semester';
+    if (month >= 1 && month <= 5) return '2nd Semester';
+    return 'Summer';
+  }
+  const dt = new Date(dateStr);
+  if (Number.isNaN(dt.getTime())) return '';
+  const month = dt.getMonth() + 1;
+  if (month >= 8 && month <= 12) return '1st Semester';
+  if (month >= 1 && month <= 5) return '2nd Semester';
+  return 'Summer';
+}
 
 function formatDateShort(dateStr) {
   if (!dateStr) return 'TBD';
@@ -39,16 +115,65 @@ function formatTimePHT(isoTimestamp) {
   });
 }
 
-const normalizeSchoolYear = (sy) =>
-  String(sy || '').replace(/\s*[–—-]\s*/g, '-').trim();
+const normalizeSemester = (sem) => String(sem || '').trim().toLowerCase();
+
+function matchesSelectedTerm(ev, selectedSY, selectedSem) {
+  const targetSY = normalizeSchoolYear(selectedSY);
+  const targetSem = normalizeSemester(selectedSem);
+
+  if (!targetSY && !targetSem) return true;
+
+  const anchorDate =
+    ev?.facility_clearances?.[0]?.event_date ||
+    ev?.event_date ||
+    ev?.registration_deadline ||
+    ev?.created_at ||
+    '';
+
+  const rawSY =
+    ev?.school_year ??
+    ev?.schoolYear ??
+    ev?.academic_year ??
+    ev?.term_school_year ??
+    '';
+  const rawSem =
+    ev?.semester ??
+    ev?.academic_semester ??
+    ev?.term_semester ??
+    '';
+
+  const cleanSY =
+    normalizeSchoolYear(rawSY) || getSchoolYearFromDate(anchorDate);
+  const cleanSem =
+    normalizeSemester(rawSem) ||
+    normalizeSemester(resolveSemesterFromRecord('', anchorDate));
+
+  if (targetSY && cleanSY && cleanSY !== targetSY) return false;
+  if (targetSem && cleanSem && cleanSem !== targetSem) return false;
+
+  return true;
+}
+
+const PUBLISHED_STATUSES = new Set(['published']);
+
+function isPublishedStatus(status) {
+  return PUBLISHED_STATUSES.has(String(status || '').trim().toLowerCase());
+}
 
 export default function Attendance() {
   const { profile } = useAuth();
   const scanInputRef = useRef(null);
+  const userSelectedSYRef = useRef(false);
+  const userSelectedSemRef = useRef(false);
 
-  // Header Academic Term State
-  const [schoolYear, setSchoolYear] = useState('2026-2027');
-  const [semester, setSemester] = useState('1st Semester');
+  // Academic term options and active top selection
+  const [schoolYear, setSchoolYear] = useState('');
+  const [semester, setSemester] = useState('');
+  const [schoolYearOptions, setSchoolYearOptions] = useState(() =>
+    readSharedSchoolYears()
+  );
+  const [semesterOptions, setSemesterOptions] = useState(DEFAULT_SEMESTERS);
+  const [termsLoaded, setTermsLoaded] = useState(false);
 
   // Department Events & Active Event State
   const [deptEvents, setDeptEvents] = useState([]);
@@ -82,211 +207,347 @@ export default function Attendance() {
   const departmentName =
     profile?.departments?.department_name || 'Department Workspace';
 
-  const activeEvent = useMemo(
-    () => deptEvents.find((e) => e.event_id === selectedEventId) || null,
-    [deptEvents, selectedEventId]
+  const handleSchoolYearChange = useCallback((val) => {
+    userSelectedSYRef.current = true;
+    setSchoolYear(normalizeSchoolYear(val));
+    setStatusFilter('all');
+    setLastCheckInBanner(null);
+    setScanError(null);
+  }, []);
+
+  const handleSemesterChange = useCallback((val) => {
+    userSelectedSemRef.current = true;
+    setSemester(String(val || '').trim());
+    setStatusFilter('all');
+    setLastCheckInBanner(null);
+    setScanError(null);
+  }, []);
+
+  const scopeSummaryLabel = useMemo(() => {
+    const syPart = schoolYear
+      ? formatDisplaySY(schoolYear)
+      : 'All School Years';
+    const semPart = semester || 'All Semesters';
+    return `${syPart} · ${semPart}`;
+  }, [schoolYear, semester]);
+
+  // Filter events by selected school year & semester for dropdown and active selection
+  const filteredTermEvents = useMemo(
+    () => deptEvents.filter((ev) => matchesSelectedTerm(ev, schoolYear, semester)),
+    [deptEvents, schoolYear, semester]
   );
 
-  // 1. Fetch Department Events (prefer Approved events first)
+  const combinedSchoolYearOptions = useMemo(() => {
+    const derivedFromEvents = deptEvents
+      .map((ev) =>
+        normalizeSchoolYear(
+          ev?.school_year ||
+            getSchoolYearFromDate(
+              ev?.facility_clearances?.[0]?.event_date ||
+                ev?.event_date ||
+                ev?.registration_deadline ||
+                ev?.created_at
+            )
+        )
+      )
+      .filter(Boolean);
+
+    return Array.from(
+      new Set([
+        ...schoolYearOptions.map(normalizeSchoolYear).filter(Boolean),
+        ...derivedFromEvents,
+        ...readSharedSchoolYears(),
+      ])
+    ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+  }, [schoolYearOptions, deptEvents]);
+
+  const combinedSemesterOptions = useMemo(() => {
+    const derivedFromEvents = deptEvents
+      .map((ev) =>
+        resolveSemesterFromRecord(
+          ev?.semester,
+          ev?.facility_clearances?.[0]?.event_date ||
+            ev?.event_date ||
+            ev?.registration_deadline ||
+            ev?.created_at
+        )
+      )
+      .filter(Boolean);
+
+    return Array.from(
+      new Set([...DEFAULT_SEMESTERS, ...semesterOptions, ...derivedFromEvents])
+    );
+  }, [semesterOptions, deptEvents]);
+
+  const activeEvent = useMemo(
+    () =>
+      filteredTermEvents.find((e) => e.event_id === selectedEventId) || null,
+    [filteredTermEvents, selectedEventId]
+  );
+
+  const normalizedApprovalStatus = String(activeEvent?.approval_status || '')
+    .trim()
+    .toLowerCase();
+
+  const isEventPublished = Boolean(
+    activeEvent && isPublishedStatus(activeEvent.approval_status)
+  );
+
+  const isEventCompleted = useMemo(() => {
+    if (!activeEvent) return false;
+    return (
+      Boolean(activeEvent.evaluation_unlocked) ||
+      normalizedApprovalStatus === 'completed'
+    );
+  }, [activeEvent, normalizedApprovalStatus]);
+
+  // Attendance and event actions are disabled unless the event status is "Published" and not completed
+  const areActionsDisabled =
+    !activeEvent || !isEventPublished || isEventCompleted;
+
+  useEffect(() => {
+    let active = true;
+
+    async function loadAcademicTerms() {
+      try {
+        const res = await callProxy('getAcademicTerms', {
+          departmentId: profile?.department_id ?? 0,
+        });
+        const termData = res?.data || res || {};
+        const years = Array.isArray(termData.schoolYears)
+          ? termData.schoolYears.map(normalizeSchoolYear).filter(Boolean)
+          : [];
+        const sems = Array.isArray(termData.semesters)
+          ? termData.semesters.map((s) => String(s || '').trim()).filter(Boolean)
+          : [];
+
+        if (!active) return;
+        setSchoolYearOptions((prev) =>
+          Array.from(
+            new Set([...years, ...prev, ...readSharedSchoolYears()])
+          ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+        );
+        if (sems.length > 0) {
+          setSemesterOptions(
+            Array.from(new Set([...DEFAULT_SEMESTERS, ...sems]))
+          );
+        }
+
+        if (!userSelectedSYRef.current) {
+          const nextSY = normalizeSchoolYear(
+            termData.activeSchoolYear || years[0] || ''
+          );
+          if (nextSY) {
+            setSchoolYear((prev) => prev || nextSY);
+          }
+        }
+
+        if (!userSelectedSemRef.current) {
+          const nextSem = String(termData.activeSemester || '').trim();
+          if (nextSem) {
+            setSemester((prev) => prev || nextSem);
+          }
+        }
+      } catch {
+        if (!active) return;
+        setSchoolYearOptions((prev) =>
+          Array.from(
+            new Set([...prev, ...readSharedSchoolYears()])
+          ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+        );
+      } finally {
+        if (active) setTermsLoaded(true);
+      }
+    }
+
+    loadAcademicTerms();
+    return () => {
+      active = false;
+    };
+  }, [profile?.department_id]);
+
+  // 1. Fetch Department Events (prefer Published events first)
   const fetchDepartmentEvents = useCallback(async () => {
     if (!profile?.department_id) return;
     setLoadingEvents(true);
 
-    const { data } = await supabase
-      .from('events')
-      .select(`
-        event_id,
-        title,
-        audience_scope,
-        max_registration_limit,
-        registration_deadline,
-        approval_status,
-        evaluation_unlocked,
-        created_at,
-        facility_clearances (
-          clearance_id,
-          event_date,
-          start_time,
-          end_time,
-          clearance_status
-        )
-      `)
-      .eq('organizing_department_id', profile.department_id)
-      .not('approval_status', 'in', '("Cancelled","Declined")')
-      .order('created_at', { ascending: false });
+    try {
+      const targetSY = normalizeSchoolYear(schoolYear);
+      const targetSem = String(semester || '').trim();
 
-    const list = data || [];
-    setDeptEvents(list);
-
-    if (list.length > 0) {
-      setSelectedEventId((prev) => {
-        if (prev && list.some((item) => item.event_id === prev)) return prev;
-        const approved = list.find((item) => item.approval_status === 'Approved');
-        return (approved || list[0]).event_id;
+      const data = await callProxy('getOfficerDepartmentEvents', {
+        departmentId: profile.department_id,
+        department_id: profile.department_id,
+        schoolYear: targetSY || undefined,
+        school_year: targetSY || undefined,
+        semester: targetSem || undefined,
       });
+      const list = Array.isArray(data) ? data : data?.events || [];
+      setDeptEvents(list);
+    } catch {
+      setDeptEvents([]);
+    } finally {
+      setLoadingEvents(false);
+    }
+  }, [profile?.department_id, schoolYear, semester]);
+
+  // Keep selectedEventId synced with term-filtered events
+  useEffect(() => {
+    if (filteredTermEvents.length === 0) {
+      setSelectedEventId('');
+      return;
     }
 
-    setLoadingEvents(false);
-  }, [profile?.department_id]);
+    setSelectedEventId((prev) => {
+      if (prev && filteredTermEvents.some((item) => item.event_id === prev)) {
+        return prev;
+      }
+      const published = filteredTermEvents.find((item) =>
+        isPublishedStatus(item.approval_status)
+      );
+      return (published || filteredTermEvents[0]).event_id;
+    });
+  }, [filteredTermEvents]);
 
   // 2. Fetch Active Term Masterlist (`masterlists` + `masterlist_entries`, excluding Advisers/Admins)
   const fetchActiveMasterlist = useCallback(async () => {
     if (!profile?.department_id) return;
 
-    // Fetch non-student IDs (Advisers / Admins) to exclude
-    const { data: nonStudentUsers } = await supabase
-      .from('users')
-      .select('dwcc_id_number, roles!inner ( role_name )')
-      .eq('department_id', profile.department_id);
+    try {
+      const targetSY = normalizeSchoolYear(schoolYear);
+      const targetSem = String(semester || '').trim();
 
-    const excludedIds = new Set();
-    (nonStudentUsers || []).forEach((u) => {
-      const roleObj = Array.isArray(u.roles) ? u.roles[0] : u.roles;
-      const roleName = (roleObj?.role_name || '').toLowerCase();
-      if (
-        (roleName.includes('adviser') || roleName.includes('admin')) &&
-        u.dwcc_id_number
-      ) {
-        excludedIds.add(u.dwcc_id_number.trim().toLowerCase());
+      const data = await callProxy('getOfficerMasterlistSnapshot', {
+        departmentId: profile.department_id,
+        department_id: profile.department_id,
+        schoolYear: targetSY || undefined,
+        school_year: targetSY || undefined,
+        semester: targetSem || undefined,
+      });
+
+      const excludedIds = new Set(
+        (data?.excludedIds || []).map((id) => String(id).trim().toLowerCase())
+      );
+      const activeMl = data?.masterlist || null;
+      const entries = Array.isArray(data?.entries) ? data.entries : [];
+
+      if (!activeMl && entries.length === 0) {
+        setMasterlistInfo({
+          connected: false,
+          studentCount: 0,
+          updatedLabel: 'No masterlist uploaded',
+          entryByStudentId: new Map(),
+        });
+        return;
       }
-    });
 
-    const targetSY = normalizeSchoolYear(schoolYear);
-    const { data: lists } = await supabase
-      .from('masterlists')
-      .select('masterlist_id, school_year, semester, is_active, uploaded_at')
-      .eq('department_id', profile.department_id)
-      .eq('semester', semester)
-      .order('uploaded_at', { ascending: false });
+      const entryMap = new Map();
+      entries.forEach((row) => {
+        const id = (row.dwcc_id_number || row.student_number || '').trim();
+        if (id && !excludedIds.has(id.toLowerCase())) {
+          entryMap.set(id.toLowerCase(), row);
+        }
+      });
 
-    const matching = (lists || []).filter(
-      (m) => normalizeSchoolYear(m.school_year) === targetSY
-    );
-
-    if (matching.length === 0) {
+      setMasterlistInfo({
+        connected: entryMap.size > 0 || Boolean(activeMl),
+        studentCount: entryMap.size,
+        updatedLabel: activeMl?.uploaded_at
+          ? `Updated ${formatDateShort(activeMl.uploaded_at)}`
+          : 'Connected',
+        entryByStudentId: entryMap,
+      });
+    } catch {
       setMasterlistInfo({
         connected: false,
         studentCount: 0,
         updatedLabel: 'No masterlist uploaded',
         entryByStudentId: new Map(),
       });
-      return;
     }
-
-    const activeMl = matching.find((m) => m.is_active) || matching[0];
-    const { data: entries } = await supabase
-      .from('masterlist_entries')
-      .select('entry_id, dwcc_id_number, full_name, course_and_year')
-      .eq('masterlist_id', activeMl.masterlist_id);
-
-    const entryMap = new Map();
-    (entries || []).forEach((row) => {
-      const id = (row.dwcc_id_number || '').trim();
-      if (id && !excludedIds.has(id.toLowerCase())) {
-        entryMap.set(id.toLowerCase(), row);
-      }
-    });
-
-    setMasterlistInfo({
-      connected: true,
-      studentCount: entryMap.size,
-      updatedLabel: activeMl.uploaded_at
-        ? `Updated ${formatDateShort(activeMl.uploaded_at)}`
-        : 'Connected',
-      entryByStudentId: entryMap,
-    });
   }, [profile?.department_id, schoolYear, semester]);
 
   // 3. Fetch Event Registrations & Attendance Logs for Active Event
-  const fetchEventAttendanceAndRegs = useCallback(async () => {
-    if (!selectedEventId) {
-      setRegistrations([]);
-      setAttendanceLogs([]);
-      setLoadingConsole(false);
-      return;
-    }
+  const fetchEventAttendanceAndRegs = useCallback(
+    async ({ silent = false } = {}) => {
+      if (!selectedEventId) {
+        setRegistrations([]);
+        setAttendanceLogs([]);
+        setLoadingConsole(false);
+        return;
+      }
 
-    setLoadingConsole(true);
+      if (!silent) {
+        setLoadingConsole(true);
+      }
 
-    const [{ data: regData }, { data: attData }] = await Promise.all([
-      supabase
-        .from('event_registrations')
-        .select('registration_id, student_id, registration_status, registration_timestamp')
-        .eq('event_id', selectedEventId)
-        .in('registration_status', ['Registered', 'Walk-In Pre-Added']),
-      supabase
-        .from('attendance_logs')
-        .select(`
-          attendance_id,
-          event_id,
-          student_id,
-          check_in_timestamp,
-          participant_type,
-          users!attendance_logs_student_id_fkey (
-            user_id,
-            dwcc_id_number,
-            first_name,
-            last_name,
-            department_id,
-            departments ( department_code )
-          )
-        `)
-        .eq('event_id', selectedEventId)
-        .order('check_in_timestamp', { ascending: false }),
-    ]);
+      try {
+        const data = await callProxy('getEventAttendanceAndRegs', {
+          eventId: selectedEventId,
+          schoolYear: normalizeSchoolYear(schoolYear) || undefined,
+          semester: String(semester || '').trim() || undefined,
+        });
 
-    setRegistrations(regData || []);
-    setAttendanceLogs(attData || []);
-    setLoadingConsole(false);
-  }, [selectedEventId]);
+        setRegistrations(
+          Array.isArray(data?.registrations) ? data.registrations : []
+        );
+        setAttendanceLogs(
+          Array.isArray(data?.attendanceLogs) ? data.attendanceLogs : []
+        );
+      } catch {
+        if (!silent) {
+          setRegistrations([]);
+          setAttendanceLogs([]);
+        }
+      } finally {
+        if (!silent) {
+          setLoadingConsole(false);
+        }
+      }
+    },
+    [selectedEventId, schoolYear, semester]
+  );
 
   useEffect(() => {
+    if (!termsLoaded) return;
     fetchDepartmentEvents();
-  }, [fetchDepartmentEvents]);
+  }, [termsLoaded, fetchDepartmentEvents]);
 
   useEffect(() => {
+    if (!termsLoaded) return;
     fetchActiveMasterlist();
-  }, [fetchActiveMasterlist]);
+  }, [termsLoaded, fetchActiveMasterlist]);
 
   useEffect(() => {
-    fetchEventAttendanceAndRegs();
+    fetchEventAttendanceAndRegs({ silent: false });
   }, [fetchEventAttendanceAndRegs]);
 
-  // 4. Real-Time Subscription to `attendance_logs` for Live Console Updates
+  // 4. Periodic Refresh for Live Console Updates
   useEffect(() => {
     if (!selectedEventId) return undefined;
 
-    const channel = supabase
-      .channel(`attendance-live-${selectedEventId}`)
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'attendance_logs',
-          filter: `event_id=eq.${selectedEventId}`,
-        },
-        () => {
-          fetchEventAttendanceAndRegs();
-        }
-      )
-      .subscribe();
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        fetchEventAttendanceAndRegs({ silent: true });
+      }
+    }, 5000);
 
     return () => {
-      supabase.removeChannel(channel);
+      window.clearInterval(intervalId);
     };
   }, [selectedEventId, fetchEventAttendanceAndRegs]);
 
-  // Focus scanner input automatically when console loads
+  // Focus scanner input automatically when console loads and event is published
   useEffect(() => {
-    if (!loadingConsole && scanInputRef.current) {
+    if (!loadingConsole && !areActionsDisabled && scanInputRef.current) {
       scanInputRef.current.focus();
     }
-  }, [loadingConsole]);
+  }, [loadingConsole, areActionsDisabled]);
 
   // Handle RFID Scan or Manual DWCC ID Check-In
   const handleCheckInSubmit = async (e) => {
     e.preventDefault();
+    if (areActionsDisabled || !isEventPublished) return;
     const rawIdentifier = scanInput.trim();
     if (!rawIdentifier || !selectedEventId || !profile?.user_id) return;
 
@@ -294,114 +555,34 @@ export default function Attendance() {
     setScanError(null);
 
     try {
-      // Lookup student by `dwcc_id_number` OR `rfid_tag_uid` in `public.users`
-      const { data: matchedUsers, error: userErr } = await supabase
-        .from('users')
-        .select(`
-          user_id,
-          dwcc_id_number,
-          rfid_tag_uid,
-          first_name,
-          last_name,
-          department_id,
-          account_status,
-          departments ( department_code ),
-          roles!inner ( role_name )
-        `)
-        .or(
-          `dwcc_id_number.ilike.${rawIdentifier},rfid_tag_uid.ilike.${rawIdentifier}`
-        )
-        .limit(5);
-
-      if (userErr) throw userErr;
-
-      // Exclude Advisers and Admins from student attendance
-      const studentUser = (matchedUsers || []).find((u) => {
-        const roleObj = Array.isArray(u.roles) ? u.roles[0] : u.roles;
-        const roleName = (roleObj?.role_name || '').toLowerCase();
-        return !roleName.includes('adviser') && !roleName.includes('admin');
+      const result = await callProxy('checkInAttendee', {
+        eventId: selectedEventId,
+        identifier: rawIdentifier,
+        officerId: profile.user_id,
+        departmentId: profile.department_id,
+        audienceScope: activeEvent?.audience_scope || 'Open to All DWCC',
+        schoolYear: normalizeSchoolYear(schoolYear) || undefined,
+        semester: String(semester || '').trim() || undefined,
       });
 
-      if (!studentUser) {
-        setScanError(
-          `No registered student account found for "${rawIdentifier}". Ensure the student has an active OmnEvent account.`
-        );
-        setCheckingIn(false);
+      if (result?.error) {
+        setScanError(result.error);
+        if (result.clearInput) {
+          setScanInput('');
+        }
         return;
       }
 
-      if (studentUser.account_status !== 'Active') {
-        setScanError(
-          `${studentUser.first_name} ${studentUser.last_name}'s account is currently ${studentUser.account_status}.`
+      const studentUser = result?.student;
+      const masterlistMatch =
+        result?.masterlistMatch ||
+        masterlistInfo.entryByStudentId.get(
+          (studentUser?.dwcc_id_number || '').trim().toLowerCase()
         );
-        setCheckingIn(false);
-        return;
-      }
 
-      // Check if already checked in
-      const alreadyCheckedIn = attendanceLogs.some(
-        (log) => log.student_id === studentUser.user_id
-      );
-      if (alreadyCheckedIn) {
-        setScanError(
-          `${studentUser.first_name} ${studentUser.last_name} (${studentUser.dwcc_id_number}) is already checked in.`
-        );
-        setScanInput('');
-        setCheckingIn(false);
-        return;
-      }
-
-      // Check if student pre-registered in `event_registrations`
-      const existingReg = registrations.find(
-        (r) => r.student_id === studentUser.user_id
-      );
-
-      const masterlistMatch = masterlistInfo.entryByStudentId.get(
-        (studentUser.dwcc_id_number || '').trim().toLowerCase()
-      );
-
-      // For Department Exclusive events, verify masterlist or department membership for walk-ins
-      if (
-        !existingReg &&
-        activeEvent?.audience_scope === 'Department Exclusive' &&
-        !masterlistMatch &&
-        studentUser.department_id !== profile.department_id
-      ) {
-        setScanError(
-          `${studentUser.first_name} ${studentUser.last_name} (${studentUser.dwcc_id_number}) is not in the imported department masterlist for this Department-Only event.`
-        );
-        setCheckingIn(false);
-        return;
-      }
-
-      const participantType = existingReg
-        ? 'Pre-Registered Attendee'
-        : 'Walk-in Attendee';
-
-      // Insert into `public.attendance_logs`
-      const { error: attInsertErr } = await supabase
-        .from('attendance_logs')
-        .insert({
-          event_id: selectedEventId,
-          student_id: studentUser.user_id,
-          participant_type: participantType,
-          verified_by_officer_id: profile.user_id,
-        });
-
-      if (attInsertErr) throw attInsertErr;
-
-      // Also record Walk-In Pre-Added in `event_registrations` if not pre-registered
-      if (!existingReg) {
-        await supabase.from('event_registrations').insert({
-          event_id: selectedEventId,
-          student_id: studentUser.user_id,
-          registration_status: 'Walk-In Pre-Added',
-        });
-      }
-
-      const deptObj = Array.isArray(studentUser.departments)
+      const deptObj = Array.isArray(studentUser?.departments)
         ? studentUser.departments[0]
-        : studentUser.departments;
+        : studentUser?.departments;
 
       const courseYearLabel =
         masterlistMatch?.course_and_year ||
@@ -409,28 +590,32 @@ export default function Attendance() {
         'Enrolled Student';
 
       setLastCheckInBanner({
-        fullName: `${studentUser.first_name} ${studentUser.last_name}`,
-        dwccId: studentUser.dwcc_id_number,
+        fullName: `${studentUser?.first_name || ''} ${
+          studentUser?.last_name || ''
+        }`.trim(),
+        dwccId: studentUser?.dwcc_id_number || rawIdentifier,
         courseYear: courseYearLabel,
         masterlistStatus: masterlistMatch
           ? 'Masterlist matched'
           : 'Verified account',
-        isWalkIn: !existingReg,
+        isWalkIn: Boolean(result?.isWalkIn),
       });
 
       setScanInput('');
-      await fetchEventAttendanceAndRegs();
+      await fetchEventAttendanceAndRegs({ silent: true });
     } catch (err) {
-      setScanError(`Check-in failed: ${err.message}`);
+      setScanError(`Check-in failed: ${err?.message || 'Unknown error'}`);
     } finally {
       setCheckingIn(false);
-      scanInputRef.current?.focus();
+      if (!areActionsDisabled) {
+        scanInputRef.current?.focus();
+      }
     }
   };
 
-  // Finish Event & Unlock Evaluations
+  // Finish Event, Mark as Completed & Unlock Evaluations
   const handleUnlockEvaluations = async () => {
-    if (!activeEvent || !profile?.user_id || activeEvent.evaluation_unlocked) {
+    if (!activeEvent || !profile?.user_id || areActionsDisabled || !isEventPublished) {
       return;
     }
 
@@ -438,21 +623,30 @@ export default function Attendance() {
     setScanError(null);
 
     try {
-      const { error } = await supabase
-        .from('events')
-        .update({ evaluation_unlocked: true })
-        .eq('event_id', activeEvent.event_id);
-
-      if (error) throw error;
-
-      await supabase.from('audit_logs').insert({
-        user_id: profile.user_id,
-        action_performed: `EVALUATIONS_UNLOCKED|${activeEvent.event_id}|${activeEvent.title}`,
+      await callProxy('unlockEventEvaluations', {
+        eventId: activeEvent.event_id,
+        eventTitle: activeEvent.title,
+        officerId: profile.user_id,
+        markCompleted: true,
       });
+
+      setDeptEvents((prev) =>
+        prev.map((ev) =>
+          ev.event_id === activeEvent.event_id
+            ? {
+                ...ev,
+                evaluation_unlocked: true,
+                approval_status: 'Completed',
+              }
+            : ev
+        )
+      );
 
       await fetchDepartmentEvents();
     } catch (err) {
-      setScanError(`Could not unlock evaluations: ${err.message}`);
+      setScanError(
+        `Could not unlock evaluations: ${err?.message || 'Unknown error'}`
+      );
     } finally {
       setUnlockingEval(false);
     }
@@ -519,7 +713,9 @@ export default function Attendance() {
       }
       if (!q) return true;
       const u = Array.isArray(log.users) ? log.users[0] : log.users;
-      const fullName = `${u?.first_name || ''} ${u?.last_name || ''}`.toLowerCase();
+      const fullName = `${u?.first_name || ''} ${
+        u?.last_name || ''
+      }`.toLowerCase();
       const dwccId = (u?.dwcc_id_number || '').toLowerCase();
       return fullName.includes(q) || dwccId.includes(q);
     });
@@ -537,12 +733,16 @@ export default function Attendance() {
           School Year
         </p>
         <select
-          value={schoolYear}
-          onChange={(e) => setSchoolYear(e.target.value)}
+          value={normalizeSchoolYear(schoolYear)}
+          onChange={(e) => handleSchoolYearChange(e.target.value)}
           className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
         >
-          <option value="2026-2027">2026 – 2027</option>
-          <option value="2025-2026">2025 – 2026</option>
+          <option value="">All School Years</option>
+          {combinedSchoolYearOptions.map((sy) => (
+            <option key={sy} value={sy}>
+              {formatDisplaySY(sy)}
+            </option>
+          ))}
         </select>
       </div>
 
@@ -554,12 +754,15 @@ export default function Attendance() {
         </p>
         <select
           value={semester}
-          onChange={(e) => setSemester(e.target.value)}
+          onChange={(e) => handleSemesterChange(e.target.value)}
           className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
         >
-          <option value="1st Semester">1st Semester</option>
-          <option value="2nd Semester">2nd Semester</option>
-          <option value="Summer">Summer</option>
+          <option value="">All Semesters</option>
+          {combinedSemesterOptions.map((sem) => (
+            <option key={sem} value={sem}>
+              {sem}
+            </option>
+          ))}
         </select>
       </div>
 
@@ -588,28 +791,28 @@ export default function Attendance() {
               {departmentName}
             </p>
             <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900 mt-1">
-              Attendance & Evaluation Control
+              Attendance &amp; Evaluation Control
             </h1>
 
             {loadingEvents ? (
               <p className="text-xs text-gray-400 mt-1.5">
                 Loading active event...
               </p>
-            ) : !activeEvent ? (
+            ) : filteredTermEvents.length === 0 ? (
               <p className="text-xs text-gray-500 mt-1.5">
-                No active events found for your department yet.
+                No events found for {scopeSummaryLabel}.
               </p>
             ) : (
               <div className="flex items-center gap-2.5 flex-wrap mt-1.5 text-xs text-gray-500">
                 <span className="font-bold text-gray-800">
-                  {activeEvent.title}
+                  {activeEvent?.title}
                 </span>
                 <span>·</span>
-                <span className="font-mono">{activeEvent.event_id}</span>
+                <span className="font-mono">{activeEvent?.event_id}</span>
                 <span>·</span>
                 <span>{resolvedEventDate}</span>
 
-                {deptEvents.length > 1 && (
+                {filteredTermEvents.length > 0 && (
                   <select
                     value={selectedEventId}
                     onChange={(e) => {
@@ -619,9 +822,9 @@ export default function Attendance() {
                     }}
                     className="ml-2 px-2.5 py-1 rounded-lg border border-gray-200 bg-white text-[11px] font-semibold text-gray-700 focus:outline-none focus:border-[#1D4B2C]"
                   >
-                    {deptEvents.map((ev) => (
+                    {filteredTermEvents.map((ev) => (
                       <option key={ev.event_id} value={ev.event_id}>
-                        Switch: {ev.event_id} · {ev.title}
+                        {ev.event_id} · {ev.title} ({ev.approval_status})
                       </option>
                     ))}
                   </select>
@@ -631,19 +834,28 @@ export default function Attendance() {
           </div>
 
           <div className="flex flex-col items-start md:items-end gap-1.5 shrink-0">
-            {activeEvent?.evaluation_unlocked ? (
+            {isEventCompleted ? (
               <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#E1EFE6] text-[#1D4B2C] text-xs font-semibold">
                 <span className="w-2 h-2 rounded-full bg-[#1D4B2C]" />
                 <span>Event completed</span>
               </span>
-            ) : (
+            ) : isEventPublished ? (
               <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#E1EFE6] text-[#1D4B2C] text-xs font-semibold">
                 <span className="w-2 h-2 rounded-full bg-[#1D4B2C]" />
                 <span>Event in progress</span>
               </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200/70 text-xs font-semibold">
+                <Lock className="w-3.5 h-3.5" />
+                <span>{activeEvent?.approval_status || 'Not Published'}</span>
+              </span>
             )}
             <span className="text-[11px] text-gray-400">
-              Live check-in console
+              {isEventCompleted
+                ? 'Check-in closed'
+                : !isEventPublished
+                ? 'Attendance disabled until Published'
+                : 'Live check-in console'}
             </span>
           </div>
         </div>
@@ -657,7 +869,9 @@ export default function Attendance() {
                 Total Pre-Registered Participants
               </p>
               <span className="px-2.5 py-1 rounded-md bg-gray-100 text-gray-600 text-[11px] font-semibold">
-                {isRegistrationClosed ? 'Registration closed' : 'Registration open'}
+                {isRegistrationClosed || isEventCompleted
+                  ? 'Registration closed'
+                  : 'Registration open'}
               </span>
             </div>
 
@@ -711,7 +925,13 @@ export default function Attendance() {
               <div
                 className="h-full rounded-full bg-[#1D4B2C] transition-all duration-300"
                 style={{
-                  width: `${participantCap > 0 ? capacityPercent : totalCheckedIn > 0 ? 100 : 0}%`,
+                  width: `${
+                    participantCap > 0
+                      ? capacityPercent
+                      : totalCheckedIn > 0
+                      ? 100
+                      : 0
+                  }%`,
                 }}
               />
             </div>
@@ -728,13 +948,33 @@ export default function Attendance() {
                   Live Check-In
                 </h2>
                 <p className="text-xs text-gray-500 mt-0.5">
-                  Tap an RFID card or type a student ID to check in.
+                  {isEventCompleted
+                    ? 'This event is completed. Check-in actions are disabled.'
+                    : !isEventPublished
+                    ? `Attendance is disabled while event status is "${activeEvent?.approval_status || 'Not Published'}".`
+                    : 'Tap an RFID card or type a student ID to check in.'}
                 </p>
               </div>
 
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#E1EFE6]/80 text-[#1D4B2C] text-[11px] font-semibold shrink-0">
-                <span className="w-1.5 h-1.5 rounded-full bg-[#1D4B2C]" />
-                <span>Reader ready</span>
+              <span
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold shrink-0 ${
+                  areActionsDisabled
+                    ? 'bg-gray-100 text-gray-500'
+                    : 'bg-[#E1EFE6]/80 text-[#1D4B2C]'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    areActionsDisabled ? 'bg-gray-400' : 'bg-[#1D4B2C]'
+                  }`}
+                />
+                <span>
+                  {isEventCompleted
+                    ? 'Completed'
+                    : !isEventPublished
+                    ? 'Disabled'
+                    : 'Reader ready'}
+                </span>
               </span>
             </div>
 
@@ -747,17 +987,25 @@ export default function Attendance() {
                 <input
                   ref={scanInputRef}
                   type="text"
-                  disabled={!activeEvent || checkingIn}
+                  disabled={areActionsDisabled || checkingIn}
                   value={scanInput}
                   onChange={(e) => setScanInput(e.target.value)}
-                  placeholder="Scan a card or enter DWCC ID"
-                  className="flex-1 px-4 py-3 rounded-xl border-2 border-[#1D4B2C] text-sm font-medium text-gray-900 placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-[#1D4B2C]/20 disabled:opacity-50"
+                  placeholder={
+                    isEventCompleted
+                      ? 'Event completed — check-in disabled'
+                      : !isEventPublished
+                      ? 'Attendance disabled until event status is Published'
+                      : 'Scan a card or enter DWCC ID'
+                  }
+                  className="flex-1 px-4 py-3 rounded-xl border-2 border-[#1D4B2C] text-sm font-medium text-gray-900 placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-[#1D4B2C]/20 disabled:opacity-50 disabled:cursor-not-allowed"
                 />
 
                 <button
                   type="submit"
-                  disabled={!activeEvent || !scanInput.trim() || checkingIn}
-                  className="inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-bold transition-colors disabled:opacity-40 shrink-0"
+                  disabled={
+                    areActionsDisabled || !scanInput.trim() || checkingIn
+                  }
+                  className="inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-bold transition-colors disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
                 >
                   <span>{checkingIn ? 'Checking in...' : 'Check In'}</span>
                   <CornerDownLeft className="w-3.5 h-3.5" />
@@ -785,7 +1033,8 @@ export default function Attendance() {
                       Check-in confirmed · {lastCheckInBanner.fullName}
                     </p>
                     <p className="text-[11px] text-[#1D4B2C]/80 mt-0.5 truncate">
-                      {lastCheckInBanner.dwccId} · {lastCheckInBanner.courseYear} ·{' '}
+                      {lastCheckInBanner.dwccId} ·{' '}
+                      {lastCheckInBanner.courseYear} ·{' '}
                       {lastCheckInBanner.masterlistStatus}
                     </p>
                   </div>
@@ -811,10 +1060,10 @@ export default function Attendance() {
                 Event Control
               </h2>
 
-              {activeEvent?.evaluation_unlocked ? (
+              {isEventCompleted ? (
                 <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-semibold">
                   <Unlock className="w-3 h-3" />
-                  <span>Evaluations unlocked</span>
+                  <span>Completed · Evaluations unlocked</span>
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-amber-50 text-amber-800 border border-amber-200/70 text-[11px] font-semibold">
@@ -824,8 +1073,10 @@ export default function Attendance() {
               )}
 
               <p className="text-xs text-gray-600 leading-relaxed pt-1">
-                {activeEvent?.evaluation_unlocked
-                  ? 'Evaluations are now live and accessible to all checked-in attendees.'
+                {isEventCompleted
+                  ? 'Event is marked as completed and evaluations are live for attendees.'
+                  : !isEventPublished
+                  ? 'Event must be Published before attendance or evaluations can be managed.'
                   : 'Keep evaluations hidden while your event is in progress.'}
               </p>
             </div>
@@ -833,23 +1084,19 @@ export default function Attendance() {
             <div className="space-y-2.5">
               <button
                 type="button"
-                disabled={
-                  !activeEvent ||
-                  activeEvent.evaluation_unlocked ||
-                  unlockingEval
-                }
+                disabled={areActionsDisabled || unlockingEval}
                 onClick={handleUnlockEvaluations}
-                className="w-full py-3 px-4 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-bold leading-snug text-center transition-colors disabled:opacity-45"
+                className="w-full py-3 px-4 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-bold leading-snug text-center transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 {unlockingEval
-                  ? 'Unlocking Evaluations...'
-                  : activeEvent?.evaluation_unlocked
-                  ? 'Event Finished · Evaluations Live'
+                  ? 'Completing & Unlocking...'
+                  : isEventCompleted
+                  ? 'Event Completed · Evaluations Live'
                   : 'Finish Event & Unlock Evaluations'}
               </button>
 
               <p className="text-[11px] text-gray-400 leading-relaxed">
-                Ends check-in and makes evaluations visible to checked-in attendees.
+                Marks the event as completed, ends check-in, and unlocks evaluations.
               </p>
             </div>
           </section>
@@ -870,17 +1117,24 @@ export default function Attendance() {
             <div className="flex items-center gap-3">
               <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#E1EFE6]/80 text-[#1D4B2C] text-[11px] font-semibold shrink-0">
                 <span className="w-1.5 h-1.5 rounded-full bg-[#1D4B2C]" />
-                <span>Live</span>
+                <span>
+                  {isEventCompleted
+                    ? 'Completed'
+                    : isEventPublished
+                    ? 'Live'
+                    : 'Disabled'}
+                </span>
               </span>
 
               <div className="relative w-full sm:w-64">
                 <Search className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
+                  disabled={areActionsDisabled}
                   value={logSearch}
                   onChange={(e) => setLogSearch(e.target.value)}
                   placeholder="Search name or School ID"
-                  className="w-full pl-8 pr-3 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 placeholder:text-gray-400 focus:outline-none focus:border-[#1D4B2C]"
+                  className="w-full pl-8 pr-3 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 placeholder:text-gray-400 focus:outline-none focus:border-[#1D4B2C] disabled:opacity-50 disabled:cursor-not-allowed"
                 />
               </div>
             </div>
@@ -903,9 +1157,10 @@ export default function Attendance() {
                       <span>Status</span>
                       <Filter className="w-3 h-3 text-gray-400" />
                       <select
+                        disabled={areActionsDisabled}
                         value={statusFilter}
                         onChange={(e) => setStatusFilter(e.target.value)}
-                        className="ml-1 text-[11px] font-semibold text-gray-600 bg-transparent focus:outline-none cursor-pointer"
+                        className="ml-1 text-[11px] font-semibold text-gray-600 bg-transparent focus:outline-none cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                         aria-label="Filter by attendee status"
                       >
                         <option value="all">(All)</option>
@@ -922,7 +1177,13 @@ export default function Attendance() {
                 {loadingConsole ? (
                   <tr>
                     <td colSpan="4" className="py-8 text-center text-gray-400">
-                      Loading live attendance log from Supabase...
+                      Loading live attendance log...
+                    </td>
+                  </tr>
+                ) : !isEventPublished && !isEventCompleted ? (
+                  <tr>
+                    <td colSpan="4" className="py-8 text-center text-gray-400">
+                      Attendance is disabled because this event is not Published yet.
                     </td>
                   </tr>
                 ) : filteredAttendanceLogs.length === 0 ? (
@@ -1001,8 +1262,7 @@ export default function Attendance() {
 
           <span className="text-gray-400">
             {masterlistInfo.studentCount.toLocaleString()} students ·{' '}
-            {normalizeSchoolYear(schoolYear)} / {semester} ·{' '}
-            {masterlistInfo.updatedLabel}
+            {scopeSummaryLabel} · {masterlistInfo.updatedLabel}
           </span>
         </div>
       </div>
