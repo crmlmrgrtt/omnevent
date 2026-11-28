@@ -8049,6 +8049,10 @@ export default {
       }
     }
 
+if (env.ASSETS) {
+      return env.ASSETS.fetch(request);
+    }
+
     return jsonResponse({ error: 'Not found.' }, 404);
   },
 };
