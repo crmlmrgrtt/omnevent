@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
-  Bell,
   Upload,
   FileSpreadsheet,
   X,
@@ -14,6 +14,7 @@ import {
   UserCheck,
   UserX,
   Info,
+  CreditCard,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
@@ -217,18 +218,99 @@ function looksLikeIdInsteadOfName(val = '') {
   return alphaChars < 2;
 }
 
+/**
+ * Enforces standard format:
+ * "Lastname, firstname secondname [middle name]"
+ * - Single comma separating Lastname from First Name(s) (and optional Middle Name)
+ * - No comma between first name(s) and middle name
+ * - Lastname can be one or more words (e.g., "Dela Cruz")
+ * - First name can be single or multiple words (e.g., "Juan Miguel" or "Ma. Theresa")
+ * - Middle name is optional
+ */
+function validateAndFormatStandardFullName(rawName = '') {
+  const clean = String(rawName || '').trim().replace(/\s+/g, ' ');
+  if (!clean) {
+    return {
+      valid: false,
+      formatted: '',
+      error:
+        'Missing Name. Use format: Lastname, firstname secondname [middle name] (e.g., Dela Cruz, Juan Miguel Santos or Dela Cruz, Juan Miguel).',
+    };
+  }
+
+  if (looksLikeIdInsteadOfName(clean)) {
+    return {
+      valid: false,
+      formatted: clean,
+      error: `Column mismatch: "${clean}" looks like an ID or Email in the Name column.`,
+    };
+  }
+
+  const commaParts = clean.split(',');
+  if (commaParts.length !== 2) {
+    return {
+      valid: false,
+      formatted: clean,
+      error: `Invalid Name format ("${clean}"). Use a single comma after Lastname with no comma between first name(s) and middle name (e.g., Dela Cruz, Juan Miguel Santos).`,
+    };
+  }
+
+  const lastName = commaParts[0].trim().replace(/\s+/g, ' ');
+  const givenAndMiddle = commaParts[1].trim().replace(/\s+/g, ' ');
+  const lastNameTokens = lastName.split(' ').filter(Boolean);
+  const givenAndMiddleTokens = givenAndMiddle.split(' ').filter(Boolean);
+
+  if (lastNameTokens.length < 1 || givenAndMiddleTokens.length < 1) {
+    return {
+      valid: false,
+      formatted: clean,
+      error: `Incomplete Name ("${clean}"). Both Lastname and at least one given name are required in "Lastname, firstname secondname [middle name]".`,
+    };
+  }
+
+  const validTokenPattern = /^[a-zA-Z.'-]+$/;
+  if (
+    !lastNameTokens.every((t) => validTokenPattern.test(t)) ||
+    !givenAndMiddleTokens.every((t) => validTokenPattern.test(t))
+  ) {
+    return {
+      valid: false,
+      formatted: clean,
+      error: `Invalid characters in Name ("${clean}"). Use letters only in "Lastname, firstname secondname [middle name]".`,
+    };
+  }
+
+  return {
+    valid: true,
+    formatted: `${lastNameTokens.join(' ')}, ${givenAndMiddleTokens.join(' ')}`,
+    error: '',
+  };
+}
+
+function normalizeGender(rawGender = '') {
+  const clean = String(rawGender || '').trim().toLowerCase();
+  if (clean === 'm' || clean === 'male') return 'Male';
+  if (clean === 'f' || clean === 'female') return 'Female';
+  return '';
+}
+
 function validateMasterlistRow({
   studentId,
   fullName,
   email,
+  course,
+  yearLevel,
+  gender,
   seenIdsMap,
   seenEmailsMap,
   rowNumber,
 }) {
   const issues = [];
   const cleanId = String(studentId || '').trim();
-  const cleanName = String(fullName || '').trim();
   const cleanEmail = normalizeEmail(email);
+  const cleanCourse = String(course || '').trim();
+  const cleanYear = String(yearLevel || '').trim();
+  const normalizedGender = normalizeGender(gender);
 
   if (!cleanId) {
     issues.push('Missing I.D. No.');
@@ -242,12 +324,9 @@ function validateMasterlistRow({
     );
   }
 
-  if (!cleanName) {
-    issues.push('Missing Name');
-  } else if (looksLikeIdInsteadOfName(cleanName)) {
-    issues.push(
-      `Column mismatch: "${cleanName}" looks like an ID or Email in the Name column.`
-    );
+  const nameCheck = validateAndFormatStandardFullName(fullName);
+  if (!nameCheck.valid) {
+    issues.push(nameCheck.error);
   }
 
   if (!cleanEmail) {
@@ -255,6 +334,20 @@ function validateMasterlistRow({
   } else if (!isValidDwccGmail(cleanEmail)) {
     issues.push(
       `Invalid DWCC Gmail ("${cleanEmail}"). Must use an official @dwcc.edu.ph email.`
+    );
+  }
+
+  if (!cleanCourse) {
+    issues.push('Missing Course (cannot be blank).');
+  }
+
+  if (!cleanYear) {
+    issues.push('Missing Year Level (cannot be blank).');
+  }
+
+  if (!normalizedGender) {
+    issues.push(
+      `Invalid or missing Gender ("${String(gender || '').trim()}"). Must be Male or Female.`
     );
   }
 
@@ -279,11 +372,16 @@ function validateMasterlistRow({
     }
   }
 
-  return issues;
+  return {
+    issues,
+    formattedName: nameCheck.formatted || String(fullName || '').trim(),
+    normalizedGender: normalizedGender || String(gender || '').trim(),
+  };
 }
 
 export default function StudentMasterlist() {
   const { profile } = useAuth();
+  const navigate = useNavigate();
   const fileInputRef = useRef(null);
   const userSelectedSYRef = useRef(false);
   const userSelectedSemRef = useRef(false);
@@ -300,6 +398,10 @@ export default function StudentMasterlist() {
   );
   const [semesterOptions, setSemesterOptions] = useState(DEFAULT_SEMESTERS);
   const [termsLoaded, setTermsLoaded] = useState(false);
+
+  // Selected batch ID (null = default active/term roster; number/string = specific active/inactive batch)
+  const [selectedMasterlistId, setSelectedMasterlistId] = useState(null);
+  const [viewedBatchMeta, setViewedBatchMeta] = useState(null);
 
   // Live Roster & History States via Worker Proxy
   const [studentUsers, setStudentUsers] = useState([]);
@@ -341,7 +443,6 @@ export default function StudentMasterlist() {
 
   const hasTermFilter = Boolean(activeSchoolYear || activeSemester);
 
-  // Strictly the active School Year and active Semester for import/save
   const activeOnlySchoolYearOptions = useMemo(() => {
     const activeSY = normalizeSchoolYear(
       activeAcademicYear || readSharedActiveSchoolYear()
@@ -356,6 +457,8 @@ export default function StudentMasterlist() {
 
   const handleSchoolYearChange = useCallback((val) => {
     userSelectedSYRef.current = true;
+    setSelectedMasterlistId(null);
+    setViewedBatchMeta(null);
     setSchoolYear(normalizeSchoolYear(val));
     setAccountFilter('all');
     setVerifications([]);
@@ -363,6 +466,8 @@ export default function StudentMasterlist() {
 
   const handleSemesterChange = useCallback((val) => {
     userSelectedSemRef.current = true;
+    setSelectedMasterlistId(null);
+    setViewedBatchMeta(null);
     setSemester(normalizeSemester(val));
     setAccountFilter('all');
     setVerifications([]);
@@ -419,11 +524,13 @@ export default function StudentMasterlist() {
 
         setSemesterOptions((prev) =>
           Array.from(
-            new Set([
-              ...DEFAULT_SEMESTERS,
-              ...prev.map(normalizeSemester),
-              ...sems,
-            ].filter(Boolean))
+            new Set(
+              [
+                ...DEFAULT_SEMESTERS,
+                ...prev.map(normalizeSemester),
+                ...sems,
+              ].filter(Boolean)
+            )
           )
         );
 
@@ -454,7 +561,6 @@ export default function StudentMasterlist() {
     };
   }, [profile?.department_id]);
 
-  // Keep School Year and Semester synced to active values when available
   useEffect(() => {
     if (activeOnlySchoolYearOptions.length === 1) {
       const onlyActiveSY = activeOnlySchoolYearOptions[0];
@@ -473,7 +579,7 @@ export default function StudentMasterlist() {
     }
   }, [activeOnlySemesterOptions, semester]);
 
-  // 1. Fetch Student Users + masterlist_entries scoped to All Terms or Selected SY / Semester
+  // 1. Fetch Student Users + masterlist_entries (active/term roster including inactive, or selected batch)
   const fetchTermRosterAndUsers = useCallback(async () => {
     if (!profile?.department_id) {
       setLoadingRoster(false);
@@ -482,12 +588,20 @@ export default function StudentMasterlist() {
     setLoadingRoster(true);
 
     try {
+      const isViewingSpecificBatch =
+        selectedMasterlistId !== null && selectedMasterlistId !== undefined;
+      const includeAllBatchesForTerm = isViewingSpecificBatch || hasTermFilter;
+
       const rawPayload = await callProxy('getOfficerMasterlistRoster', {
         departmentId: profile.department_id,
         department_id: profile.department_id,
-        schoolYear: activeSchoolYear || undefined,
-        school_year: activeSchoolYear || undefined,
-        semester: activeSemester || undefined,
+        masterlistId: isViewingSpecificBatch ? selectedMasterlistId : undefined,
+        masterlist_id: isViewingSpecificBatch ? selectedMasterlistId : undefined,
+        rosterScope: includeAllBatchesForTerm ? 'all' : 'active',
+        includeInactive: includeAllBatchesForTerm ? true : undefined,
+        schoolYear: isViewingSpecificBatch ? undefined : activeSchoolYear || undefined,
+        school_year: isViewingSpecificBatch ? undefined : activeSchoolYear || undefined,
+        semester: isViewingSpecificBatch ? undefined : activeSemester || undefined,
       });
       const data = rawPayload?.data || rawPayload || {};
 
@@ -527,11 +641,13 @@ export default function StudentMasterlist() {
       ) {
         setSemesterOptions((prev) =>
           Array.from(
-            new Set([
-              ...DEFAULT_SEMESTERS,
-              ...prev.map(normalizeSemester),
-              ...data.availableSemesters.map(normalizeSemester),
-            ].filter(Boolean))
+            new Set(
+              [
+                ...DEFAULT_SEMESTERS,
+                ...prev.map(normalizeSemester),
+                ...data.availableSemesters.map(normalizeSemester),
+              ].filter(Boolean)
+            )
           )
         );
       }
@@ -573,23 +689,44 @@ export default function StudentMasterlist() {
           : [];
       const latestMasterlist =
         data?.activeMasterlist || data?.masterlist || lists[0] || null;
-      const entriesData = Array.isArray(data?.entries)
+
+      let entriesData = Array.isArray(data?.entries)
         ? data.entries
         : Array.isArray(data?.masterlistEntries)
           ? data.masterlistEntries
           : [];
 
-      if (latestMasterlist || entriesData.length > 0) {
-        const normalizedEntries = entriesData
-          .filter((entry) =>
-            matchesRowTerm(
-              entry?.school_year ?? entry?.schoolYear ?? '',
-              entry?.semester ?? '',
-              entry?.created_at || latestMasterlist?.uploaded_at || '',
-              activeSchoolYear,
-              activeSemester
-            )
-          )
+      if (isViewingSpecificBatch && entriesData.length === 0) {
+        const cachedBatch = uploadHistory.find(
+          (h) => String(h.id) === String(selectedMasterlistId)
+        );
+        if (Array.isArray(cachedBatch?.entries) && cachedBatch.entries.length > 0) {
+          entriesData = cachedBatch.entries;
+        }
+      }
+
+      // Sort active batch entries ahead of inactive batch entries when merging
+      const activeListIds = new Set(
+        lists
+          .filter((m) => Boolean(m.is_active ?? m.isActive))
+          .map((m) => String(m.masterlist_id ?? m.id))
+      );
+      const sortedEntries = [...entriesData].sort((a, b) => {
+        const aBatchId = String(a.masterlist_id ?? a.masterlistId ?? '');
+        const bBatchId = String(b.masterlist_id ?? b.masterlistId ?? '');
+        const aIsActive = activeListIds.has(aBatchId) ? 0 : 1;
+        const bIsActive = activeListIds.has(bBatchId) ? 0 : 1;
+        return aIsActive - bIsActive;
+      });
+
+      if (isViewingSpecificBatch && latestMasterlist) {
+        setViewedBatchMeta(latestMasterlist);
+      } else if (!isViewingSpecificBatch) {
+        setViewedBatchMeta(null);
+      }
+
+      if (latestMasterlist || sortedEntries.length > 0) {
+        const normalizedEntries = sortedEntries
           .map((entry) => ({
             entry_id: entry.entry_id,
             student_number: String(
@@ -601,10 +738,13 @@ export default function StudentMasterlist() {
               entry.program_year ||
               profile?.departments?.department_code ||
               '',
-            gender: String(entry.gender || '').trim(),
-            email: normalizeEmail(
-              entry.email || entry.dwcc_gmail || entry.gmail || ''
-            ) || null,
+            gender:
+              normalizeGender(entry.gender || '') ||
+              String(entry.gender || '').trim(),
+            email:
+              normalizeEmail(
+                entry.email || entry.dwcc_gmail || entry.gmail || ''
+              ) || null,
             verification_status: entry.verification_status || 'Pending',
           }))
           .filter(
@@ -615,7 +755,12 @@ export default function StudentMasterlist() {
 
         setMasterlistEntries(normalizedEntries);
 
-        if (!hasTermFilter) {
+        if (isViewingSpecificBatch && latestMasterlist) {
+          const statusTag = latestMasterlist.is_active ? 'Active' : 'Inactive';
+          setLastUpdatedLabel(
+            `${latestMasterlist.file_name || 'Batch'} (${statusTag})`
+          );
+        } else if (!hasTermFilter) {
           setLastUpdatedLabel(
             lists.length > 1
               ? `All terms (${lists.length} rosters)`
@@ -625,6 +770,10 @@ export default function StudentMasterlist() {
                     { month: 'short', day: 'numeric', year: 'numeric' }
                   )
                 : 'Synced across all terms'
+          );
+        } else if (lists.length > 1) {
+          setLastUpdatedLabel(
+            `${lists.length} term rosters (active & inactive)`
           );
         } else if (latestMasterlist?.uploaded_at) {
           const dt = new Date(latestMasterlist.uploaded_at);
@@ -638,14 +787,14 @@ export default function StudentMasterlist() {
         } else if (normalizedEntries.length > 0) {
           setLastUpdatedLabel('Synced from term roster');
         } else {
-          setLastUpdatedLabel('No masterlist uploaded for this term');
+          setLastUpdatedLabel('No masterlist entries for this term');
         }
       } else {
         setMasterlistEntries([]);
         setLastUpdatedLabel(
           !hasTermFilter
             ? 'No masterlist uploaded yet'
-            : 'No masterlist uploaded for this term'
+            : 'No masterlist entries for this term'
         );
       }
     } catch (err) {
@@ -658,9 +807,11 @@ export default function StudentMasterlist() {
   }, [
     profile?.department_id,
     profile?.departments?.department_code,
+    selectedMasterlistId,
     activeSchoolYear,
     activeSemester,
     hasTermFilter,
+    uploadHistory,
   ]);
 
   // 2. Fetch Upload History scoped to All Terms or Selected SY / Semester
@@ -699,10 +850,13 @@ export default function StudentMasterlist() {
 
           return {
             ...row,
+            id: row.id ?? row.masterlist_id,
+            isActive: Boolean(row.is_active ?? row.isActive),
             schoolYear: normalizeSchoolYear(row.schoolYear || row.school_year),
             semester: normalizeSemester(row.semester),
             uploadDate: dateLabel,
             rowsParsed: Number(row.rowsParsed ?? row.totalEntries ?? 0),
+            entries: row.entries || row.masterlist_entries || null,
           };
         });
         setUploadHistory(formatted);
@@ -754,6 +908,7 @@ export default function StudentMasterlist() {
         return {
           id: row.masterlist_id,
           fileName: row.file_name,
+          isActive: Boolean(row.is_active),
           subtitle:
             withoutAccountCount > 0
               ? `${withoutAccountCount} ${
@@ -761,7 +916,7 @@ export default function StudentMasterlist() {
                 } not created an account yet`
               : row.is_active || index === 0
                 ? 'Active roster · All accounts registered'
-                : 'Previous version',
+                : 'Inactive / Previous version',
           isWarningSubtitle: withoutAccountCount > 0,
           schoolYear: normalizeSchoolYear(row.school_year),
           semester: normalizeSemester(row.semester),
@@ -775,6 +930,7 @@ export default function StudentMasterlist() {
           })}`,
           rowsParsed: studentEntries.length,
           status: withoutAccountCount > 0 ? 'Unmatched' : 'Matched',
+          entries: studentEntries,
         };
       });
 
@@ -810,17 +966,18 @@ export default function StudentMasterlist() {
     ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
   }, [schoolYearOptions, uploadHistory]);
 
-  // Top header filter includes default semesters (including Summer) plus any discovered semesters
   const headerSemesterOptions = useMemo(() => {
     const derivedFromHistory = uploadHistory
       .map((h) => normalizeSemester(h.semester))
       .filter(Boolean);
     return Array.from(
-      new Set([
-        ...DEFAULT_SEMESTERS,
-        ...semesterOptions.map(normalizeSemester).filter(Boolean),
-        ...derivedFromHistory,
-      ])
+      new Set(
+        [
+          ...DEFAULT_SEMESTERS,
+          ...semesterOptions.map(normalizeSemester).filter(Boolean),
+          ...derivedFromHistory,
+        ].filter(Boolean)
+      )
     );
   }, [semesterOptions, uploadHistory]);
 
@@ -845,7 +1002,7 @@ export default function StudentMasterlist() {
 
     masterlistEntries.forEach((entry) => {
       const key = String(entry.student_number || '').trim().toLowerCase();
-      if (!key || nonStudentIds.has(key)) return;
+      if (!key || nonStudentIds.has(key) || seenIds.has(key)) return;
       seenIds.add(key);
 
       const entryEmail = normalizeEmail(entry.email || '');
@@ -857,6 +1014,11 @@ export default function StudentMasterlist() {
         Boolean(matchedUser) &&
         (!entryEmail || !userEmail || entryEmail === userEmail);
 
+      const resolvedGender =
+        normalizeGender(entry.gender || matchedUser?.gender || '') ||
+        String(entry.gender || matchedUser?.gender || '').trim() ||
+        '—';
+
       merged.push({
         studentId: entry.student_number,
         fullName: entry.full_name || getUserDisplayName(matchedUser),
@@ -864,7 +1026,7 @@ export default function StudentMasterlist() {
           entry.course_and_year ||
           profile?.departments?.department_code ||
           'Enrolled',
-        gender: String(entry.gender || matchedUser?.gender || '').trim() || '—',
+        gender: resolvedGender,
         email: entry.email || matchedUser?.email || null,
         hasAccount: Boolean(matchedUser),
         gmailVerified:
@@ -874,7 +1036,7 @@ export default function StudentMasterlist() {
       });
     });
 
-    if (!hasTermFilter) {
+    if (!hasTermFilter && !selectedMasterlistId) {
       studentUsers.forEach((u) => {
         const key = String(u.dwcc_id_number || '').trim().toLowerCase();
         if (key && !seenIds.has(key) && !nonStudentIds.has(key)) {
@@ -886,7 +1048,10 @@ export default function StudentMasterlist() {
             studentId: u.dwcc_id_number,
             fullName: getUserDisplayName(u),
             programYear: deptObj?.department_code || 'Student Account',
-            gender: String(u.gender || '').trim() || '—',
+            gender:
+              normalizeGender(u.gender || '') ||
+              String(u.gender || '').trim() ||
+              '—',
             email: u.email,
             hasAccount: true,
             gmailVerified: isValidDwccGmail(uEmail),
@@ -904,6 +1069,7 @@ export default function StudentMasterlist() {
     nonStudentIds,
     profile?.departments?.department_code,
     hasTermFilter,
+    selectedMasterlistId,
   ]);
 
   const withAccountCount = combinedEnrolledStudents.filter(
@@ -953,18 +1119,30 @@ export default function StudentMasterlist() {
   }, [uploadHistory, activeSchoolYear, activeSemester]);
 
   const activeScopeLabel = useMemo(() => {
+    if (selectedMasterlistId && viewedBatchMeta) {
+      const batchSY = viewedBatchMeta.school_year
+        ? formatDisplaySY(viewedBatchMeta.school_year)
+        : '';
+      const batchSem = viewedBatchMeta.semester || '';
+      const termPart = [batchSY, batchSem].filter(Boolean).join(' · ');
+      const statePart = viewedBatchMeta.is_active ? 'Active' : 'Inactive';
+      return `${viewedBatchMeta.file_name || `Batch #${selectedMasterlistId}`}${
+        termPart ? ` · ${termPart}` : ''
+      } (${statePart})`;
+    }
     const syText = activeSchoolYear
       ? formatDisplaySY(activeSchoolYear)
       : 'All School Years';
     const semText = activeSemester ? activeSemester : 'All Semesters';
     return `${syText} · ${semText}`;
-  }, [activeSchoolYear, activeSemester]);
+  }, [selectedMasterlistId, viewedBatchMeta, activeSchoolYear, activeSemester]);
 
   const handleDownloadTemplate = () => {
     const deptCode = profile?.departments?.department_code || 'DEPT';
     const csvContent = [
       'I.D. No.,Name,DWCC Gmail,Course,Year Level,Gender',
-      `2026-0001,"Dela Cruz, Juan Santos",j.delacruz@dwcc.edu.ph,${deptCode},1st Year,Male`,
+      `2026-0001,"Dela Cruz, Juan Miguel Santos",j.delacruz@dwcc.edu.ph,${deptCode},1st Year,Male`,
+      `2026-0002,"Dela Cruz, Maria Clara",m.delacruz@dwcc.edu.ph,${deptCode},1st Year,Female`,
     ].join('\n');
 
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
@@ -1079,18 +1257,22 @@ export default function StudentMasterlist() {
         const yearIdx = idxFor('year_level', 'year');
         const genderIdx = idxFor('gender', 'sex');
 
-        if (idIdx === -1 || nameIdx === -1 || emailIdx === -1) {
-          const missingCols = [
-            idIdx === -1 ? 'I.D. No.' : null,
-            nameIdx === -1 ? 'Name' : null,
-            emailIdx === -1 ? 'DWCC Gmail' : null,
-          ]
-            .filter(Boolean)
-            .join(', ');
+        const missingCols = [
+          idIdx === -1 ? 'I.D. No.' : null,
+          nameIdx === -1 ? 'Name' : null,
+          emailIdx === -1 ? 'DWCC Gmail' : null,
+          courseIdx === -1 ? 'Course' : null,
+          yearIdx === -1 ? 'Year Level' : null,
+          genderIdx === -1 ? 'Gender' : null,
+        ].filter(Boolean);
+
+        if (missingCols.length > 0) {
           setParsedRows([]);
           setUploadBanner({
             type: 'error',
-            text: `Missing required CSV column(s): ${missingCols}. Expected columns: I.D. No., Name, DWCC Gmail, Course, Year Level, Gender.`,
+            text: `Missing required CSV column(s): ${missingCols.join(
+              ', '
+            )}. Required columns: I.D. No., Name (Lastname, First Name [Middle Name]), DWCC Gmail, Course, Year Level, Gender.`,
           });
           return;
         }
@@ -1112,23 +1294,23 @@ export default function StudentMasterlist() {
             );
 
             const cleanId = cells[idIdx] || '';
-            const cleanName = cells[nameIdx] || '';
+            const rawName = cells[nameIdx] || '';
             const cleanEmail = normalizeEmail(cells[emailIdx] || '');
-            const cleanProg =
-              courseIdx !== -1
-                ? cells[courseIdx] || ''
-                : profile?.departments?.department_code || '';
-            const cleanYear = yearIdx !== -1 ? cells[yearIdx] || '' : '';
-            const cleanGender = genderIdx !== -1 ? cells[genderIdx] || '' : '';
+            const cleanProg = cells[courseIdx] || '';
+            const cleanYear = cells[yearIdx] || '';
+            const cleanGender = cells[genderIdx] || '';
 
             if (nonStudentIds.has(cleanId.toLowerCase())) {
               return null;
             }
 
-            const errors = validateMasterlistRow({
+            const validation = validateMasterlistRow({
               studentId: cleanId,
-              fullName: cleanName,
+              fullName: rawName,
               email: cleanEmail,
+              course: cleanProg,
+              yearLevel: cleanYear,
+              gender: cleanGender,
               seenIdsMap,
               seenEmailsMap,
               rowNumber,
@@ -1137,12 +1319,12 @@ export default function StudentMasterlist() {
             return {
               rowNumber,
               studentId: cleanId,
-              fullName: cleanName,
+              fullName: validation.formattedName,
               email: cleanEmail,
               program: cleanProg,
               yearLevel: cleanYear,
-              gender: cleanGender,
-              errors,
+              gender: validation.normalizedGender,
+              errors: validation.issues,
               hasAccount: knownIds.has(cleanId.toLowerCase()),
             };
           })
@@ -1157,9 +1339,9 @@ export default function StudentMasterlist() {
         } else if (badCount > 0) {
           setUploadBanner({
             type: 'error',
-            text: `Detected ${badCount} invalid/misaligned ${
+            text: `Detected ${badCount} invalid/incomplete ${
               badCount === 1 ? 'row' : 'rows'
-            } (check I.D. No., Name, or @dwcc.edu.ph Gmail). Fix the file or preview rows before saving.`,
+            } (check Name format "Lastname, First Name [Middle Name]", required fields, Gender, or @dwcc.edu.ph Gmail).`,
           });
         }
 
@@ -1170,17 +1352,29 @@ export default function StudentMasterlist() {
       setParsedRows(
         studentUsers.map((s, idx) => {
           const uEmail = normalizeEmail(s.email || '');
+          const rawName = getUserDisplayName(s);
+          const nameCheck = validateAndFormatStandardFullName(rawName);
+          const normGender = normalizeGender(s.gender || '');
+          const rowErrors = [];
+          if (!nameCheck.valid) rowErrors.push(nameCheck.error);
+          if (!isValidDwccGmail(uEmail)) {
+            rowErrors.push(
+              'Missing or non-DWCC Gmail account (@dwcc.edu.ph required).'
+            );
+          }
+          if (!normGender) {
+            rowErrors.push('Missing or invalid Gender (Male or Female required).');
+          }
+
           return {
             rowNumber: idx + 2,
             studentId: s.dwcc_id_number,
-            fullName: getUserDisplayName(s),
+            fullName: nameCheck.formatted || rawName,
             email: uEmail,
             program: profile?.departments?.department_code || '',
-            yearLevel: 'Enrolled',
-            gender: String(s.gender || '').trim(),
-            errors: isValidDwccGmail(uEmail)
-              ? []
-              : ['Missing or non-DWCC Gmail account (@dwcc.edu.ph required).'],
+            yearLevel: '',
+            gender: normGender || String(s.gender || '').trim(),
+            errors: rowErrors,
             hasAccount: true,
           };
         })
@@ -1219,7 +1413,7 @@ export default function StudentMasterlist() {
         type: 'error',
         text: `Cannot save masterlist while ${invalidParsedRows.length} ${
           invalidParsedRows.length === 1 ? 'row has' : 'rows have'
-        } column/validation errors (such as names in the ID column or non-DWCC emails).`,
+        } validation or required-field errors.`,
       });
       return;
     }
@@ -1254,9 +1448,11 @@ export default function StudentMasterlist() {
           email: r.email,
           dwcc_gmail: r.email,
           gmail: r.email,
-          course_and_year: [r.program, r.yearLevel].filter(Boolean).join(' - '),
-          courseAndYear: [r.program, r.yearLevel].filter(Boolean).join(' - '),
-          gender: r.gender || null,
+          course_and_year: `${r.program} - ${r.yearLevel}`,
+          courseAndYear: `${r.program} - ${r.yearLevel}`,
+          course: r.program,
+          year_level: r.yearLevel,
+          gender: r.gender,
           verification_status: r.hasAccount ? 'Matched' : 'Pending',
           verificationStatus: r.hasAccount ? 'Matched' : 'Pending',
         })),
@@ -1264,6 +1460,8 @@ export default function StudentMasterlist() {
 
       setSelectedFile(null);
       setParsedRows([]);
+      setSelectedMasterlistId(null);
+      setViewedBatchMeta(null);
       setUploadBanner({
         type: 'success',
         text: `Saved ${selectedFile.name} (${totalRows} students with verified DWCC Gmail: ${
@@ -1369,17 +1567,6 @@ export default function StudentMasterlist() {
           ))}
         </select>
       </div>
-
-      <button
-        type="button"
-        onClick={() =>
-          Promise.all([fetchTermRosterAndUsers(), fetchUploadHistory()])
-        }
-        className="relative p-2 rounded-xl text-gray-500 hover:bg-[#F2F7F4] hover:text-[#1D4B2C] transition-colors ml-2"
-        aria-label="Refresh roster"
-      >
-        <Bell className="w-4 h-4" />
-      </button>
     </div>
   );
 
@@ -1405,19 +1592,30 @@ export default function StudentMasterlist() {
             </p>
           </div>
 
-          <div className="inline-flex items-center gap-3 px-4 py-3 rounded-2xl bg-[#E1EFE6]/75 border border-[#C6DFCF] shrink-0">
-            <div className="w-7 h-7 rounded-full bg-[#1D4B2C]/10 text-[#1D4B2C] flex items-center justify-center">
-              <CheckCircle2 className="w-4 h-4" />
-            </div>
-            <div>
-              <p className="text-xs font-bold text-[#1D4B2C] leading-tight">
-                {loadingRoster
-                  ? 'Loading roster...'
-                  : `${combinedEnrolledStudents.length.toLocaleString()} enrolled students`}
-              </p>
-              <p className="text-[11px] text-[#1D4B2C]/80 mt-0.5">
-                {withAccountCount} with account · {withoutAccountCount} without account
-              </p>
+          <div className="flex flex-wrap items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={() => navigate('/officers/masterlist/rfid-registration')}
+              className="inline-flex items-center gap-2 px-4 py-3 rounded-2xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold shadow-2xs transition-colors"
+            >
+              <CreditCard className="w-4 h-4" />
+              <span>Register Student RFID</span>
+            </button>
+
+            <div className="inline-flex items-center gap-3 px-4 py-3 rounded-2xl bg-[#E1EFE6]/75 border border-[#C6DFCF]">
+              <div className="w-7 h-7 rounded-full bg-[#1D4B2C]/10 text-[#1D4B2C] flex items-center justify-center">
+                <CheckCircle2 className="w-4 h-4" />
+              </div>
+              <div>
+                <p className="text-xs font-bold text-[#1D4B2C] leading-tight">
+                  {loadingRoster
+                    ? 'Loading roster...'
+                    : `${combinedEnrolledStudents.length.toLocaleString()} enrolled students`}
+                </p>
+                <p className="text-[11px] text-[#1D4B2C]/80 mt-0.5">
+                  {withAccountCount} with account · {withoutAccountCount} without account
+                </p>
+              </div>
             </div>
           </div>
         </div>
@@ -1430,10 +1628,14 @@ export default function StudentMasterlist() {
                 Import CSV File
               </h2>
               <p className="text-xs text-gray-500 mt-0.5">
-                Upload the official student roster for the active academic year and semester. Students must sign up using their masterlisted DWCC Gmail.
+                Upload the official student roster for the active academic year and semester. All fields are required (cannot be blank/null) and Name must follow{' '}
+                <span className="font-semibold text-gray-700">
+                  Lastname, firstname secondname [middle name]
+                </span>
+                .
               </p>
               <p className="text-[11px] text-gray-400 mt-2">
-                Columns: I.D. No., Name, DWCC Gmail (@dwcc.edu.ph), Course, Year Level, Gender
+                Required columns (all non-null): I.D. No., Name (Lastname, firstname secondname [middle name]), DWCC Gmail (@dwcc.edu.ph), Course, Year Level, Gender (Male/Female)
               </p>
             </div>
 
@@ -1532,7 +1734,7 @@ export default function StudentMasterlist() {
                   Drag and drop your roster here
                 </p>
                 <p className="text-[11px] text-gray-400 mt-0.5">
-                  Accepts .csv and .xlsx files · Validates columns &amp; @dwcc.edu.ph Gmail
+                  Accepts .csv and .xlsx files · Enforces Lastname, firstname secondname [middle name], required fields &amp; Gender
                 </p>
               </div>
             </div>
@@ -1637,6 +1839,25 @@ export default function StudentMasterlist() {
               <ShieldCheck className="w-4 h-4" />
             </div>
           </div>
+
+          {selectedMasterlistId && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-amber-50/80 border border-amber-200/80 text-xs">
+              <span className="text-amber-900 font-medium">
+                Viewing entries from uploaded batch:{' '}
+                <strong className="font-bold">{activeScopeLabel}</strong>
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedMasterlistId(null);
+                  setViewedBatchMeta(null);
+                }}
+                className="text-xs font-semibold text-[#1D4B2C] hover:underline shrink-0"
+              >
+                Back to active roster
+              </button>
+            </div>
+          )}
 
           <form
             onSubmit={handleVerifyStudent}
@@ -1858,14 +2079,26 @@ export default function StudentMasterlist() {
           <div>
             <h2 className="text-base font-bold text-gray-900">Upload History</h2>
             <p className="text-xs text-gray-500 mt-0.5">
-              Review previous imports and their student-record verification results.
+              Review previous active and inactive imports and click any upload to load its entries in the roster table.
             </p>
           </div>
 
-          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <span className="text-[11px] text-gray-400">
               {filteredHistory.length} uploads in {activeScopeLabel}
             </span>
+            {selectedMasterlistId && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedMasterlistId(null);
+                  setViewedBatchMeta(null);
+                }}
+                className="text-xs font-semibold text-[#1D4B2C] hover:underline self-start sm:self-auto"
+              >
+                Return to active roster
+              </button>
+            )}
           </div>
 
           <div className="overflow-x-auto">
@@ -1894,51 +2127,70 @@ export default function StudentMasterlist() {
                     </td>
                   </tr>
                 ) : (
-                  filteredHistory.map((row) => (
-                    <tr
-                      key={row.id}
-                      className="hover:bg-[#F7FAF8] transition-colors"
-                    >
-                      <td className="py-3.5 pr-4">
-                        <div className="flex items-start gap-2.5">
-                          <FileSpreadsheet className="w-4 h-4 text-gray-400 mt-0.5 shrink-0" />
-                          <div>
-                            <p className="font-bold text-gray-900">
-                              {row.fileName}
-                            </p>
-                            <p
-                              className={`text-[11px] mt-0.5 ${
-                                row.isWarningSubtitle
-                                  ? 'text-amber-700 font-medium'
-                                  : 'text-gray-400'
-                              }`}
-                            >
-                              {row.subtitle}
-                            </p>
+                  filteredHistory.map((row) => {
+                    const isSelected = selectedMasterlistId === row.id;
+                    return (
+                      <tr
+                        key={row.id}
+                        onClick={() => setSelectedMasterlistId(row.id)}
+                        className={`cursor-pointer transition-colors ${
+                          isSelected
+                            ? 'bg-[#E1EFE6]/55'
+                            : 'hover:bg-[#F7FAF8]'
+                        }`}
+                      >
+                        <td className="py-3.5 pr-4">
+                          <div className="flex items-start gap-2.5">
+                            <FileSpreadsheet className="w-4 h-4 text-gray-400 mt-0.5 shrink-0" />
+                            <div>
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <p className="font-bold text-gray-900">
+                                  {row.fileName}
+                                </p>
+                                <span
+                                  className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                                    row.isActive
+                                      ? 'bg-[#E1EFE6] text-[#1D4B2C]'
+                                      : 'bg-gray-100 text-gray-600'
+                                  }`}
+                                >
+                                  {row.isActive ? 'Active' : 'Inactive'}
+                                </span>
+                              </div>
+                              <p
+                                className={`text-[11px] mt-0.5 ${
+                                  row.isWarningSubtitle
+                                    ? 'text-amber-700 font-medium'
+                                    : 'text-gray-400'
+                                }`}
+                              >
+                                {row.subtitle}
+                              </p>
+                            </div>
                           </div>
-                        </div>
-                      </td>
-                      <td className="py-3.5 px-3 text-gray-500 whitespace-nowrap">
-                        {row.uploadDate}
-                      </td>
-                      <td className="py-3.5 px-3 font-bold text-gray-900">
-                        {row.rowsParsed.toLocaleString()}
-                      </td>
-                      <td className="py-3.5 pl-3 text-right whitespace-nowrap">
-                        {row.status === 'Matched' ? (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-semibold">
-                            <CheckCircle2 className="w-3 h-3" />
-                            <span>Matched</span>
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-50 text-amber-800 border border-amber-200/80 text-[11px] font-semibold">
-                            <AlertTriangle className="w-3 h-3" />
-                            <span>Pending Sign-Ups</span>
-                          </span>
-                        )}
-                      </td>
-                    </tr>
-                  ))
+                        </td>
+                        <td className="py-3.5 px-3 text-gray-500 whitespace-nowrap">
+                          {row.uploadDate}
+                        </td>
+                        <td className="py-3.5 px-3 font-bold text-gray-900">
+                          {row.rowsParsed.toLocaleString()}
+                        </td>
+                        <td className="py-3.5 pl-3 text-right whitespace-nowrap">
+                          {row.status === 'Matched' ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-semibold">
+                              <CheckCircle2 className="w-3 h-3" />
+                              <span>Matched</span>
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-50 text-amber-800 border border-amber-200/80 text-[11px] font-semibold">
+                              <AlertTriangle className="w-3 h-3" />
+                              <span>Pending Sign-Ups</span>
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -1947,7 +2199,7 @@ export default function StudentMasterlist() {
           <div className="pt-2 border-t border-gray-100 flex items-center gap-2 text-[11px] text-gray-400">
             <Info className="w-3.5 h-3.5 shrink-0" />
             <span>
-              Matched = all enrolled students have active accounts. Pending Sign-Ups = enrolled students who have not yet registered with their DWCC Gmail.
+              Click any upload row (active or inactive) to inspect its saved entries in the roster table above.
             </span>
           </div>
         </section>
@@ -1956,7 +2208,7 @@ export default function StudentMasterlist() {
       {/* PREVIEW PARSED ROWS MODAL */}
       {showPreviewModal && selectedFile && (
         <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-gray-200 max-w-4xl w-full p-6 shadow-xl space-y-4">
+          <div className="bg-white rounded-2xl border border-gray-200 max-w-5xl w-full p-6 shadow-xl space-y-4">
             <div className="flex items-start justify-between gap-4 border-b border-gray-100 pb-4">
               <div>
                 <h3 className="text-base font-bold text-gray-900">
@@ -1979,7 +2231,7 @@ export default function StudentMasterlist() {
 
             {invalidParsedRows.length > 0 && (
               <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
-                Please fix {invalidParsedRows.length} row(s) with misaligned columns or invalid DWCC Gmail addresses before saving.
+                Please fix {invalidParsedRows.length} row(s) with missing/null fields, invalid Name format (Lastname, firstname secondname [middle name]), invalid Gender, or invalid DWCC Gmail before saving.
               </div>
             )}
 
@@ -1989,9 +2241,12 @@ export default function StudentMasterlist() {
                   <tr>
                     <th className="py-2.5 px-3">Row</th>
                     <th className="py-2.5 px-3">Student ID</th>
-                    <th className="py-2.5 px-3">Full Name</th>
+                    <th className="py-2.5 px-3">
+                      Full Name (Last, First [Middle])
+                    </th>
                     <th className="py-2.5 px-3">DWCC Gmail</th>
                     <th className="py-2.5 px-3">Program / Year</th>
+                    <th className="py-2.5 px-3">Gender</th>
                     <th className="py-2.5 px-3 text-right">Validation</th>
                   </tr>
                 </thead>
@@ -2018,6 +2273,9 @@ export default function StudentMasterlist() {
                         <td className="py-2.5 px-3 text-gray-500">
                           {[r.program, r.yearLevel].filter(Boolean).join(' - ') ||
                             '—'}
+                        </td>
+                        <td className="py-2.5 px-3 text-gray-700">
+                          {r.gender || '—'}
                         </td>
                         <td className="py-2.5 px-3 text-right">
                           {hasErr ? (

@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Bell,
   ArrowUpRight,
   CheckCircle2,
   Lock,
@@ -28,6 +27,8 @@ import { OFFICER_NAV_ITEMS } from './Overview';
 const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
 const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
 const DEFAULT_SEMESTERS = ['1st Semester', '2nd Semester', 'Summer'];
+const DEFAULT_CERTIFICATE_MESSAGE =
+  'Congratulations {{student_name}}! Thank you for participating in {{event_title}} on {{event_date}}. Your certificate is ready with verification code {{certificate_code}}.';
 
 function normalizeSchoolYear(sy = '') {
   return String(sy || '')
@@ -179,9 +180,24 @@ function uiTypeToDb(uiType) {
   return 'Likert Scale';
 }
 
+function renderCertificateMessagePreview(templateText, { eventTitle, eventDate }) {
+  const raw = String(templateText || '').trim();
+  if (!raw) return DEFAULT_CERTIFICATE_MESSAGE;
+
+  return raw
+    .replace(/\{\{\s*student_name\s*\}\}/gi, 'Juan Dela Cruz')
+    .replace(
+      /\{\{\s*event_title\s*\}\}/gi,
+      eventTitle || 'Department Event'
+    )
+    .replace(/\{\{\s*event_date\s*\}\}/gi, eventDate || 'TBD')
+    .replace(/\{\{\s*certificate_code\s*\}\}/gi, 'CERT-EVT-2026-001');
+}
+
 export default function Publish() {
   const { profile } = useAuth();
   const descTextareaRef = useRef(null);
+  const certMessageRef = useRef(null);
   const posterInputRef = useRef(null);
   const certFileInputRef = useRef(null);
   const userSelectedSYRef = useRef(false);
@@ -234,11 +250,14 @@ export default function Publish() {
     },
   ]);
 
-  // Card 04: Certificate Template
+  // Card 04: Certificate Template & Customizable Recipient Message
   const [templatePath, setTemplatePath] = useState('');
   const [loadedTemplateUrl, setLoadedTemplateUrl] = useState('');
   const [certTemplateFile, setCertTemplateFile] = useState(null);
   const [certPreviewBlobUrl, setCertPreviewBlobUrl] = useState('');
+  const [certificateMessage, setCertificateMessage] = useState(
+    DEFAULT_CERTIFICATE_MESSAGE
+  );
   const [dynamicFields, setDynamicFields] = useState([
     {
       id: 'df-1',
@@ -540,6 +559,11 @@ export default function Publish() {
       if (prev) URL.revokeObjectURL(prev);
       return '';
     });
+    setCertificateMessage(
+      activeEvent.certificate_message ||
+        activeEvent.certificate_delivery_message ||
+        DEFAULT_CERTIFICATE_MESSAGE
+    );
     setParticipantCap(
       activeEvent.max_registration_limit
         ? String(activeEvent.max_registration_limit)
@@ -580,6 +604,18 @@ export default function Publish() {
               required: q.is_required,
             }))
           );
+        }
+
+        const savedCertMessage =
+          setup?.certificateMessage ??
+          setup?.certificate_message ??
+          setup?.certificateTemplate?.delivery_message ??
+          setup?.certificateTemplate?.certificate_message ??
+          setup?.certificateTemplate?.message_template ??
+          '';
+
+        if (savedCertMessage) {
+          setCertificateMessage(String(savedCertMessage));
         }
 
         if (setup?.certificateTemplate) {
@@ -632,6 +668,27 @@ export default function Publish() {
     const nextValue =
       finalDescription.slice(0, start) + insertion + finalDescription.slice(end);
     setFinalDescription(nextValue);
+  };
+
+  const handleInsertCertificateToken = (token) => {
+    const el = certMessageRef.current;
+    if (!el) {
+      setCertificateMessage((prev) => `${prev}${prev.endsWith(' ') ? '' : ' '}${token}`);
+      return;
+    }
+    const start = el.selectionStart ?? certificateMessage.length;
+    const end = el.selectionEnd ?? certificateMessage.length;
+    const nextValue =
+      certificateMessage.slice(0, start) +
+      token +
+      certificateMessage.slice(end);
+    setCertificateMessage(nextValue);
+
+    requestAnimationFrame(() => {
+      el.focus();
+      const nextCursor = start + token.length;
+      el.setSelectionRange(nextCursor, nextCursor);
+    });
   };
 
   const handlePosterFiles = (fileList) => {
@@ -832,6 +889,8 @@ export default function Publish() {
       const chosenVenueObj = venues.find(
         (v) => Number(v.venue_id) === Number(parsedVenueId)
       );
+      const cleanCertificateMessage =
+        certificateMessage.trim() || DEFAULT_CERTIFICATE_MESSAGE;
 
       await callProxy('saveEventPublishSetup', {
         eventId: activeEvent.event_id,
@@ -857,9 +916,13 @@ export default function Publish() {
           ? new Date(registrationCutoff).toISOString()
           : null,
         questions: validQuestions,
+        certificateMessage: cleanCertificateMessage,
+        certificate_message: cleanCertificateMessage,
         certificateTemplate: {
           templateFilePath: finalCertTemplatePath,
           placeholderPositionsJson: JSON.stringify(dynamicFields),
+          certificateMessage: cleanCertificateMessage,
+          deliveryMessage: cleanCertificateMessage,
         },
       });
 
@@ -875,6 +938,7 @@ export default function Publish() {
       });
       setTemplatePath(finalCertTemplatePath);
       setLoadedTemplateUrl(finalCertTemplatePath);
+      setCertificateMessage(cleanCertificateMessage);
       setDraftSavedNotice(true);
 
       if (publishNow) {
@@ -965,14 +1029,6 @@ export default function Publish() {
           ))}
         </select>
       </div>
-
-      <button
-        type="button"
-        className="relative p-2 rounded-xl text-gray-500 hover:bg-[#F2F7F4] hover:text-[#1D4B2C] transition-colors ml-2"
-        aria-label="Notifications"
-      >
-        <Bell className="w-4 h-4" />
-      </button>
     </div>
   );
 
@@ -1687,7 +1743,7 @@ export default function Publish() {
             </p>
           </section>
 
-          {/* CARD 04: CERTIFICATE TEMPLATE */}
+          {/* CARD 04: CERTIFICATE TEMPLATE & CUSTOMIZABLE MESSAGE */}
           <section className="rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs space-y-4">
             <div className="flex items-start gap-3">
               <span className="px-2 py-1 rounded-md bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-bold shrink-0">
@@ -1698,7 +1754,7 @@ export default function Publish() {
                   Certificate Template
                 </h3>
                 <p className="text-xs text-gray-500 mt-0.5">
-                  Upload a certificate background (PNG/JPG) or paste an image URL, then position dynamic student details.
+                  Upload a certificate background (PNG/JPG) or paste an image URL, customize the recipient message, and position dynamic student details.
                 </p>
               </div>
             </div>
@@ -1755,6 +1811,68 @@ export default function Publish() {
                   <span>Ready to upload: {certTemplateFile.name}</span>
                 </p>
               )}
+            </div>
+
+            {/* Customizable Per-Event Certificate Delivery Message */}
+            <div className="rounded-2xl border border-[#C6DFCF]/80 bg-[#FAFDFB] p-3.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor="certificate-delivery-message"
+                  className="text-xs font-bold text-gray-800"
+                >
+                  Certificate delivery message (per event)
+                </label>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[
+                    '{{student_name}}',
+                    '{{event_title}}',
+                    '{{event_date}}',
+                    '{{certificate_code}}',
+                  ].map((token) => (
+                    <button
+                      key={token}
+                      type="button"
+                      onClick={() => handleInsertCertificateToken(token)}
+                      className="px-2 py-0.5 rounded-md bg-white border border-[#C6DFCF] text-[10.5px] font-mono font-semibold text-[#1D4B2C] hover:bg-[#E1EFE6] transition-colors"
+                      title={`Insert ${token}`}
+                    >
+                      {token}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <textarea
+                id="certificate-delivery-message"
+                ref={certMessageRef}
+                rows={3}
+                value={certificateMessage}
+                onChange={(e) => setCertificateMessage(e.target.value)}
+                placeholder={DEFAULT_CERTIFICATE_MESSAGE}
+                className="w-full p-3 rounded-xl border border-gray-200 bg-white text-xs text-gray-800 leading-relaxed focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15 resize-y"
+              />
+
+              <div className="flex items-center justify-between gap-2 text-[11px] text-gray-500">
+                <span className="truncate">
+                  Sample:{' '}
+                  <strong className="font-medium text-gray-700">
+                    {renderCertificateMessagePreview(certificateMessage, {
+                      eventTitle: activeEvent?.title,
+                      eventDate: resolvedEventDate,
+                    })}
+                  </strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCertificateMessage(DEFAULT_CERTIFICATE_MESSAGE)
+                  }
+                  className="text-[11px] font-semibold text-[#1D4B2C] hover:underline shrink-0"
+                >
+                  Reset default
+                </button>
+              </div>
             </div>
 
             <div className="space-y-1.5">

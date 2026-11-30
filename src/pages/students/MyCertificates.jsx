@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Calendar,
@@ -12,11 +12,7 @@ import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 
-export const STUDENT_NAV_ITEMS = [
-  { label: 'Events', to: '/students/events', icon: Calendar },
-  { label: 'Evaluations', to: '/students/evaluations', icon: ClipboardCheck },
-  { label: 'Certificates', to: '/students/certificates', icon: Award },
-];
+import {STUDENT_NAV_ITEMS} from './BrowseEvents';
 
 async function resolveCertificateUrl(cert) {
   if (!cert?.pdf_file_path) return '';
@@ -50,6 +46,8 @@ export default function MyCertificates() {
   const [loading, setLoading] = useState(true);
   const [selectedCert, setSelectedCert] = useState(null);
   const [downloading, setDownloading] = useState(false);
+  const [notifRefreshKey, setNotifRefreshKey] = useState(0);
+
 
   useEffect(() => {
     let active = true;
@@ -294,7 +292,11 @@ export default function MyCertificates() {
   };
 
   return (
-    <SidebarLayout portalLabel="DWCC STUDENT PORTAL" navItems={STUDENT_NAV_ITEMS}>
+    <SidebarLayout
+      key={notifRefreshKey}
+      portalLabel="DWCC STUDENT PORTAL"
+      navItems={STUDENT_NAV_ITEMS}
+    >
       <div className="space-y-6">
         <div>
           <p className="text-[11px] font-bold tracking-wider uppercase text-[#1D4B2C]">

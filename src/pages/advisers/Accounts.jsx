@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useOutletContext } from 'react-router-dom';
 import {
-  Bell,
   LayoutGrid,
   UserCheck,
   Calendar,
@@ -61,7 +60,7 @@ export const ADVISER_NAV_ITEMS = [
 
 const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
 const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
-const DEFAULT_SEMESTERS = ['1st Semester', '2nd Semester', 'Summer'];
+const ACADEMIC_TERM_COVERAGE = ['1st Semester', '2nd Semester', 'Summer'];
 
 const normalizeSchoolYear = (sy) =>
   String(sy || '').replace(/\s*[–—-]\s*/g, '-').trim();
@@ -99,7 +98,7 @@ function readSharedSchoolYears() {
 
 /**
  * Derives school year (e.g., "2025-2026") for an August–July academic calendar
- * (covering 1st Semester, 2nd Semester, and Summer):
+ * covering the full academic year (1st Semester, 2nd Semester, and Summer):
  * - Aug (8) through Dec (12) -> `${year}-${year + 1}`
  * - Jan (1) through Jul (7)  -> `${year - 1}-${year}`
  */
@@ -126,36 +125,21 @@ function getSchoolYearFromCreatedAt(dateInput) {
 }
 
 /**
- * Derives semester from an explicit semester field or creation date:
- * - Aug (8) through Dec (12) -> "1st Semester"
- * - Jan (1) through May (5) -> "2nd Semester"
- * - Jun (6) through Jul (7) -> "Summer"
+ * Resolves covered terms for an officer account. Because a department officer
+ * covers the whole academic year (1st Semester, 2nd Semester, and Summer),
+ * defaults to the full academic year coverage unless a specific single term is stored.
  */
-function resolveOfficerSemester(item) {
+function resolveOfficerCoverage(item) {
+  if (Array.isArray(item?.covered_terms) && item.covered_terms.length > 0) {
+    return item.covered_terms;
+  }
   const explicit = String(
     item?.semester ?? item?.term ?? item?.active_semester ?? ''
   ).trim();
-  if (explicit) return explicit;
-
-  const dateInput = item?.created_at || item?.createdAt || '';
-  if (!dateInput) return '';
-
-  if (typeof dateInput === 'string') {
-    const dateOnlyMatch = dateInput.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
-    if (dateOnlyMatch) {
-      const month = Number(dateOnlyMatch[2]);
-      if (month >= 8 && month <= 12) return '1st Semester';
-      if (month >= 1 && month <= 5) return '2nd Semester';
-      if (month >= 6 && month <= 7) return 'Summer';
-    }
+  if (explicit && explicit.toLowerCase() !== 'all') {
+    return ACADEMIC_TERM_COVERAGE;
   }
-
-  const dt = dateInput instanceof Date ? dateInput : new Date(dateInput);
-  if (Number.isNaN(dt.getTime())) return '';
-  const month = dt.getUTCMonth() + 1;
-  if (month >= 8 && month <= 12) return '1st Semester';
-  if (month >= 1 && month <= 5) return '2nd Semester';
-  return 'Summer';
+  return ACADEMIC_TERM_COVERAGE;
 }
 
 function getCreatedTimestamp(dateInput) {
@@ -283,7 +267,7 @@ export default function Accounts() {
   const [schoolYearOptions, setSchoolYearOptions] = useState(() =>
     readSharedSchoolYears()
   );
-  const [semesterOptions, setSemesterOptions] = useState(DEFAULT_SEMESTERS);
+  const [semesterOptions, setSemesterOptions] = useState(ACADEMIC_TERM_COVERAGE);
   const [termsLoaded, setTermsLoaded] = useState(false);
 
   const [officers, setOfficers] = useState([]);
@@ -292,6 +276,7 @@ export default function Accounts() {
   const [errorMsg, setErrorMsg] = useState('');
   const [bannerNotice, setBannerNotice] = useState(null);
   const [busyUserId, setBusyUserId] = useState(null);
+  const [notifRefreshKey, setNotifRefreshKey] = useState(0);
 
   // Status confirmation modal state
   const [statusModalTarget, setStatusModalTarget] = useState(null);
@@ -398,7 +383,7 @@ export default function Accounts() {
         );
         if (sems.length > 0) {
           setSemesterOptions(
-            Array.from(new Set([...DEFAULT_SEMESTERS, ...sems]))
+            Array.from(new Set([...ACADEMIC_TERM_COVERAGE, ...sems]))
           );
         }
 
@@ -430,7 +415,7 @@ export default function Accounts() {
             (a, b) => b.localeCompare(a, undefined, { numeric: true })
           )
         );
-        setSemesterOptions(DEFAULT_SEMESTERS);
+        setSemesterOptions(ACADEMIC_TERM_COVERAGE);
       } finally {
         if (active) setTermsLoaded(true);
       }
@@ -461,6 +446,7 @@ export default function Accounts() {
         schoolYear: schoolYear || undefined,
         school_year: schoolYear || undefined,
         semester: semester || undefined,
+        fullAcademicYearCoverage: true,
       });
       if (seq !== fetchSeqRef.current) return;
 
@@ -501,7 +487,7 @@ export default function Accounts() {
               item.schoolYear ||
               getSchoolYearFromCreatedAt(createdAt)
           );
-          const resolvedSem = resolveOfficerSemester(item);
+          const coveredTerms = resolveOfficerCoverage(item);
           return {
             user_id: item.user_id,
             dwcc_id_number: String(item.dwcc_id_number || '').trim() || '—',
@@ -522,7 +508,8 @@ export default function Accounts() {
             created_at: createdAt,
             created_ts: getCreatedTimestamp(createdAt),
             created_school_year: createdSchoolYear,
-            semester: resolvedSem,
+            covered_terms: coveredTerms,
+            semester: coveredTerms.join(', '),
           };
         });
 
@@ -558,20 +545,17 @@ export default function Accounts() {
   }, [schoolYearOptions, officers]);
 
   const combinedSemesterOptions = useMemo(() => {
-    const derivedFromOfficers = officers
-      .map((o) => String(o.semester || '').trim())
-      .filter(Boolean);
     return Array.from(
-      new Set([...DEFAULT_SEMESTERS, ...semesterOptions, ...derivedFromOfficers])
+      new Set([...ACADEMIC_TERM_COVERAGE, ...semesterOptions])
     );
-  }, [semesterOptions, officers]);
+  }, [semesterOptions]);
 
   const idSourceAccounts = useMemo(
     () => (allDirectoryAccounts.length > 0 ? allDirectoryAccounts : officers),
     [allDirectoryAccounts, officers]
   );
 
-  // Active academic year to check for existing officer account (only 1 per academic year)
+  // Active academic year to check for existing officer account (1 per academic year, covering 1st Sem, 2nd Sem, and Summer)
   const targetAcademicYearForCreation = useMemo(() => {
     const selected = normalizeSchoolYear(schoolYear);
     if (selected) return selected;
@@ -603,7 +587,7 @@ export default function Accounts() {
     if (isCreateDisabledForActiveYear) {
       setBannerNotice({
         type: 'error',
-        text: `Only one officer account is allowed per academic year. School Year ${formatDisplaySY(
+        text: `Only one officer account is allowed per academic year (covering 1st Semester, 2nd Semester, and Summer). School Year ${formatDisplaySY(
           targetAcademicYearForCreation
         )} already has an officer account (${
           existingOfficerForAcademicYear.fullname
@@ -641,6 +625,7 @@ export default function Accounts() {
     }));
   };
 
+  // Scope by school year while allowing officers to cover the whole academic year (1st Sem, 2nd Sem, Summer)
   const termScopedOfficers = useMemo(() => {
     const targetSY = normalizeSchoolYear(schoolYear);
     const targetSem = String(semester || '').trim().toLowerCase();
@@ -650,8 +635,10 @@ export default function Accounts() {
         return false;
       }
       if (targetSem) {
-        const rowSem = String(o.semester || '').trim().toLowerCase();
-        if (rowSem && rowSem !== targetSem) {
+        const covered = Array.isArray(o.covered_terms) && o.covered_terms.length > 0
+          ? o.covered_terms.map((t) => String(t).toLowerCase())
+          : ACADEMIC_TERM_COVERAGE.map((t) => t.toLowerCase());
+        if (!covered.includes(targetSem)) {
           return false;
         }
       }
@@ -790,9 +777,9 @@ export default function Accounts() {
         accountStatus: nextStatus,
         grantAccess: nextStatus === 'Active',
         targetRole: 'Department Officer',
-        schoolYear: schoolYear || undefined,
-        school_year: schoolYear || undefined,
-        semester: semester || undefined,
+        schoolYear: schoolYear || officer.created_school_year || undefined,
+        school_year: schoolYear || officer.created_school_year || undefined,
+        covered_terms: ACADEMIC_TERM_COVERAGE,
       });
 
       setOfficers((prev) =>
@@ -813,7 +800,20 @@ export default function Accounts() {
         text:
           nextStatus === 'Inactive'
             ? `Inactivated outgoing officer account for ${officer.fullname} (${officer.dwcc_id_number}). Create a new officer account for the incoming officer.`
-            : `Reactivated officer account for ${officer.fullname} (${officer.dwcc_id_number}).`,
+            : `Reactivated officer account for ${officer.fullname} (${officer.dwcc_id_number}) covering 1st Semester, 2nd Semester, and Summer.`,
+      });
+
+      await dispatchNotification({
+        userId: officer.user_id,
+        channel: 'In-App',
+        title:
+          nextStatus === 'Inactive'
+            ? 'Officer Account Inactivated'
+            : 'Officer Account Reactivated',
+        messageBody:
+          nextStatus === 'Inactive'
+            ? `Officer account ${officer.fullname} (${officer.dwcc_id_number}) under ${departmentCode} was marked inactive at academic year end.`
+            : `Officer account ${officer.fullname} (${officer.dwcc_id_number}) under ${departmentCode} was reactivated for full academic year coverage (1st Semester, 2nd Semester, and Summer).`,
       });
     } catch (err) {
       setBannerNotice({
@@ -834,7 +834,7 @@ export default function Accounts() {
 
     if (isCreateDisabledForActiveYear) {
       setFormError(
-        `Only one officer account is allowed per academic year. School Year ${formatDisplaySY(
+        `Only one officer account is allowed per academic year (covering 1st Semester, 2nd Semester, and Summer). School Year ${formatDisplaySY(
           targetAcademicYearForCreation
         )} already has an officer account.`
       );
@@ -858,8 +858,8 @@ export default function Accounts() {
       return;
     }
 
-    if (password.length < 6) {
-      setFormError('Initial password must be at least 6 characters.');
+    if (password.length < 8) {
+      setFormError('Initial password must be at least 8 characters.');
       return;
     }
 
@@ -882,6 +882,7 @@ export default function Accounts() {
         role_name: 'Department Officer',
         schoolYear: effectiveSY || undefined,
         school_year: effectiveSY || undefined,
+        covered_terms: ACADEMIC_TERM_COVERAGE,
         semester: semester || undefined,
       });
 
@@ -900,10 +901,9 @@ export default function Accounts() {
           effectiveSY ||
           getSchoolYearFromCreatedAt(createdAt)
       );
-      const derivedSem = resolveOfficerSemester({
+      const coveredTerms = resolveOfficerCoverage({
         ...createdRecord,
-        semester: createdRecord?.semester || semester,
-        created_at: createdAt,
+        covered_terms: createdRecord?.covered_terms || ACADEMIC_TERM_COVERAGE,
       });
 
       const newRow = {
@@ -919,7 +919,8 @@ export default function Accounts() {
         created_at: createdAt,
         created_ts: getCreatedTimestamp(createdAt),
         created_school_year: derivedSY,
-        semester: derivedSem,
+        covered_terms: coveredTerms,
+        semester: coveredTerms.join(', '),
       };
 
       setOfficers((prev) => [newRow, ...prev]);
@@ -945,10 +946,20 @@ export default function Accounts() {
       setCreateModalOpen(false);
       setBannerNotice({
         type: 'success',
-        text: `Created new active officer account (${newRow.dwcc_id_number}) for position "${positionTitle}" (School Year ${formatDisplaySY(
+        text: `Created new active officer account (${newRow.dwcc_id_number}) for position "${positionTitle}" covering School Year ${formatDisplaySY(
           derivedSY
-        )}). Share the credentials below while keeping the elected student's student account intact.`,
+        )} (1st Semester, 2nd Semester, and Summer).`,
       });
+
+      await dispatchNotification({
+        userId: createdRecord?.user_id ?? null,
+        channel: 'In-App',
+        title: 'New Officer Account Created',
+        messageBody: `Provisioned active officer account ${newRow.dwcc_id_number} (${positionTitle}) under ${departmentCode} for SY ${formatDisplaySY(
+          derivedSY
+        )} (1st Semester, 2nd Semester, and Summer).`,
+      });
+
       await loadOfficerAccounts();
     } catch (err) {
       setFormError(
@@ -966,6 +977,7 @@ export default function Accounts() {
       `Officer ID: ${issuedCredentials.dwcc_id_number}`,
       `Email: ${issuedCredentials.email}`,
       `Password: ${issuedCredentials.password}`,
+      `Coverage: 1st Semester, 2nd Semester, and Summer`,
     ].join('\n');
 
     try {
@@ -1012,7 +1024,9 @@ export default function Accounts() {
 
   const activeTermLabel = useMemo(() => {
     const syLabel = schoolYear ? formatDisplaySY(schoolYear) : 'All School Years';
-    const semLabel = semester || 'All Semesters';
+    const semLabel = semester
+      ? `${semester} (Full SY: 1st Sem, 2nd Sem, Summer)`
+      : '1st Sem · 2nd Sem · Summer';
     return `${syLabel} · ${semLabel}`;
   }, [schoolYear, semester]);
 
@@ -1057,7 +1071,7 @@ export default function Accounts() {
             htmlFor="adviser-accounts-sem"
             className="text-[10px] font-semibold uppercase tracking-wider text-gray-400"
           >
-            Semester
+            Academic Term View
           </label>
           <select
             id="adviser-accounts-sem"
@@ -1065,7 +1079,7 @@ export default function Accounts() {
             onChange={(e) => handleSemesterChange(e.target.value)}
             className="mt-0.5 rounded-md border border-gray-200 bg-white px-2 py-1 text-xs font-medium text-gray-800 focus:border-[#1D4B2C] focus:outline-none"
           >
-            <option value="">All Semesters</option>
+            <option value="">All Terms (1st, 2nd, Summer)</option>
             {combinedSemesterOptions.map((sem) => (
               <option key={sem} value={sem}>
                 {sem}
@@ -1073,16 +1087,6 @@ export default function Accounts() {
             ))}
           </select>
         </div>
-
-        <button
-          type="button"
-          onClick={() => loadOfficerAccounts()}
-          className="p-2 rounded-xl text-gray-500 hover:bg-[#F2F7F4] hover:text-[#1D4B2C] transition-colors"
-          aria-label="Refresh officer accounts"
-          title="Refresh officer accounts"
-        >
-          <Bell className="w-4 h-4" />
-        </button>
       </div>
     ),
     [
@@ -1093,20 +1097,20 @@ export default function Accounts() {
       combinedSemesterOptions,
       handleSchoolYearChange,
       handleSemesterChange,
-      loadOfficerAccounts,
     ]
   );
 
   return (
     <>
       <SidebarLayout
+        key={notifRefreshKey}
         portalLabel="DEPARTMENT ADVISER"
         sectionLabel="WORKSPACE"
         navItems={ADVISER_NAV_ITEMS}
         headerTitle="Officer Access Management"
         headerSubtitle={`${departmentName} · ${activeTermLabel}`}
         headerCenter={headerSelectors}
-        footerTagline="Oversight, made simple. Monitor your department. Records remain preserved and read-only."
+        footerTagline="Oversight, made simple. Monitor your department. Officers cover 1st Semester, 2nd Semester, and Summer."
       >
         <div className="space-y-5">
           {/* Page Header Row */}
@@ -1116,10 +1120,10 @@ export default function Accounts() {
                 Officer Access Management
               </h1>
               <p className="text-[13px] text-gray-500 mt-0.5">
-                Inactivate outgoing officer accounts at term end and create new
-                officer accounts for incoming officers while keeping their
-                student accounts intact. Only one officer account is allowed per
-                academic year.
+                Each department officer covers the full academic year
+                (1st Semester, 2nd Semester, and Summer). Inactivate outgoing
+                officer accounts at year end and create new officer accounts
+                while keeping student accounts intact.
               </p>
             </div>
 
@@ -1135,7 +1139,7 @@ export default function Accounts() {
                       )} already has an officer account`
                     : `Create officer account for SY ${formatDisplaySY(
                         targetAcademicYearForCreation
-                      )}`
+                      )} (1st Sem, 2nd Sem, Summer)`
                 }
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-[12px] font-semibold bg-[#1D4B2C] hover:bg-[#0A400C] text-white transition-colors shadow-xs disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-[#1D4B2C]"
               >
@@ -1194,7 +1198,8 @@ export default function Accounts() {
                 <p className="text-[12px] text-gray-700 font-mono">
                   Officer ID: {issuedCredentials.dwcc_id_number} · Email:{' '}
                   {issuedCredentials.email} · Password:{' '}
-                  {issuedCredentials.password}
+                  {issuedCredentials.password} · Covers: 1st Sem, 2nd Sem &amp;
+                  Summer
                 </p>
               </div>
 
@@ -1247,7 +1252,7 @@ export default function Accounts() {
 
               <div className="mt-4 pt-3 border-t border-[#EAF2ED] flex items-center justify-between gap-2">
                 <span className="text-[11.5px] text-gray-500">
-                  Created in · {activeTermLabel}
+                  Full SY (1st, 2nd &amp; Summer)
                 </span>
                 <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-[#E1EFE6] text-[#1D4B2C] border border-[#C5D9CE]">
                   Active credentials
@@ -1289,9 +1294,9 @@ export default function Accounts() {
                   Department officer accounts
                 </h2>
                 <p className="text-[12px] text-gray-500 mt-0.5">
-                  School years run August–July (1st Semester, 2nd Semester, and
-                  Summer), derived from officer account creation dates. Limit: 1
-                  officer account per academic year.
+                  School years run August–July and officers cover the full
+                  academic year (1st Semester, 2nd Semester, and Summer).
+                  Limit: 1 officer account per academic year.
                 </p>
               </div>
 
@@ -1416,7 +1421,7 @@ export default function Accounts() {
                         onClick={() => handleToggleSort('created_school_year')}
                         className="inline-flex items-center uppercase hover:text-gray-900"
                       >
-                        CREATION SY
+                        ACADEMIC YEAR &amp; COVERAGE
                         {renderSortIcon('created_school_year')}
                       </button>
                     </th>
@@ -1483,7 +1488,7 @@ export default function Accounts() {
                       >
                         No officer accounts found for this filter. Click
                         &ldquo;Create Officer Account&rdquo; to provision an
-                        account for an incoming officer.
+                        account covering 1st Semester, 2nd Semester, and Summer.
                       </td>
                     </tr>
                   ) : (
@@ -1520,9 +1525,14 @@ export default function Accounts() {
 
                           <td className="py-3 px-4 whitespace-nowrap">
                             {officer.created_school_year ? (
-                              <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-[#F2F7F4] text-[#1D4B2C] border border-[#DCE6DF]">
-                                {formatDisplaySY(officer.created_school_year)}
-                              </span>
+                              <div className="space-y-1">
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-[#F2F7F4] text-[#1D4B2C] border border-[#DCE6DF]">
+                                  {formatDisplaySY(officer.created_school_year)}
+                                </span>
+                                <div className="text-[10.5px] text-gray-500">
+                                  1st Sem · 2nd Sem · Summer
+                                </div>
+                              </div>
                             ) : (
                               <span className="text-gray-400">—</span>
                             )}
@@ -1650,13 +1660,12 @@ export default function Accounts() {
             <div className="mx-5 mb-5 px-4 py-3 rounded-xl bg-[#F2F7F4] border border-[#C5D9CE] flex items-center gap-2.5 text-[11.5px] text-[#0A400C]">
               <Info className="w-4 h-4 text-[#1D4B2C] shrink-0" />
               <span>
-                <strong className="font-bold">Officer term handover:</strong>{' '}
-                Only one officer account is permitted per academic year. School
-                years run August–July across 1st Semester, 2nd Semester, and
-                Summer based on when each officer account was created.
-                Inactivate outgoing officer accounts at term end and create a new
-                officer account while keeping the elected student&apos;s student
-                account separate.
+                <strong className="font-bold">Full academic year coverage:</strong>{' '}
+                Only one officer account is permitted per academic year, covering
+                all academic work across 1st Semester, 2nd Semester, and Summer.
+                Inactivate outgoing officer accounts when changing officers and
+                create a new officer account while keeping the elected
+                student&apos;s student account separate.
               </span>
             </div>
           </div>
@@ -1704,8 +1713,8 @@ export default function Accounts() {
 
             <p className="mt-4 text-xs sm:text-[13px] leading-relaxed text-gray-600">
               {isClosingTarget
-                ? 'This will mark the outgoing officer account as inactive at term end and revoke active officer access. Historical department records and certificates are preserved.'
-                : 'Restore active officer access for this account. Existing records and department assignment are retained.'}
+                ? 'This will mark the outgoing officer account as inactive and revoke active officer access across 1st Semester, 2nd Semester, and Summer. Historical department records and certificates are preserved.'
+                : 'Restore active officer access for this account across 1st Semester, 2nd Semester, and Summer. Existing records and department assignment are retained.'}
             </p>
 
             <div className="mt-4 rounded-xl border border-gray-200/80 bg-[#f6f8f7] px-3.5 py-2.5 text-xs text-gray-500">
@@ -1756,7 +1765,8 @@ export default function Accounts() {
                 </h3>
                 <p className="text-[12px] text-gray-500 mt-0.5">
                   Provision a new active officer account under {departmentName}{' '}
-                  for SY {formatDisplaySY(targetAcademicYearForCreation)} while
+                  for SY {formatDisplaySY(targetAcademicYearForCreation)}
+                  (covering 1st Semester, 2nd Semester, and Summer) while
                   keeping the student account separate.
                 </p>
               </div>

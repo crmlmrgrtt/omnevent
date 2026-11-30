@@ -1,8 +1,5 @@
 import { useEffect, useState } from 'react';
 import {
-  Calendar,
-  Award,
-  ClipboardCheck,
   CheckCircle2,
   X,
 } from 'lucide-react';
@@ -11,11 +8,19 @@ import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 import { generateCertificateForStudent } from '../../utils/CertificateGenerator';
 
-export const STUDENT_NAV_ITEMS = [
-  { label: 'Events', to: '/students/events', icon: Calendar },
-  { label: 'Evaluations', to: '/students/evaluations', icon: ClipboardCheck },
-  { label: 'Certificates', to: '/students/certificates', icon: Award },
-];
+import { STUDENT_NAV_ITEMS } from './BrowseEvents';
+
+const DEFAULT_CERTIFICATE_MESSAGE =
+  'Congratulations {{student_name}}! Thank you for participating in {{event_title}} on {{event_date}}. Your certificate is ready with verification code {{certificate_code}}.';
+
+function interpolateDeliveryMessage(templateText, values) {
+  const base = String(templateText || '').trim() || DEFAULT_CERTIFICATE_MESSAGE;
+  return base
+    .replace(/\{\{\s*student_name\s*\}\}/gi, values.studentName || '')
+    .replace(/\{\{\s*event_title\s*\}\}/gi, values.eventTitle || '')
+    .replace(/\{\{\s*event_date\s*\}\}/gi, values.eventDate || '')
+    .replace(/\{\{\s*certificate_code\s*\}\}/gi, values.certificateCode || '');
+}
 
 export default function MyEvaluations() {
   const { profile } = useAuth();
@@ -113,6 +118,48 @@ export default function MyEvaluations() {
     }
   };
 
+  const formatDate = (dateInput) => {
+    if (!dateInput) return 'Date TBA';
+    return new Date(dateInput).toLocaleDateString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+    });
+  };
+
+  const getCustomDeliveryMessage = async (ev, fullName, certCode) => {
+    let rawTemplate =
+      ev?.certificateTemplate?.delivery_message ??
+      ev?.delivery_message ??
+      ev?.certificateMessage ??
+      '';
+
+    if (!rawTemplate && ev?.event_id) {
+      try {
+        const setupData = await callProxy('getEventPublishSetup', {
+          eventId: ev.event_id,
+          templateId: ev.template_id || null,
+          approvalStatus: ev.approval_status,
+        });
+        rawTemplate =
+          setupData?.certificateTemplate?.delivery_message ??
+          setupData?.certificateMessage ??
+          '';
+      } catch {
+        // Fall back to default message if lookup isn't available
+      }
+    }
+
+    const formattedEventDate = formatDate(ev?.eventDate);
+
+    return interpolateDeliveryMessage(rawTemplate, {
+      studentName: fullName,
+      eventTitle: ev?.title || '',
+      eventDate: formattedEventDate,
+      certificateCode: certCode || '',
+    });
+  };
+
   const handleSubmitEvaluation = async (e) => {
     e.preventDefault();
     if (!activeEvent || !profile?.user_id) return;
@@ -140,7 +187,7 @@ export default function MyEvaluations() {
         profile?.email ||
         'DWCC Student';
 
-      // 1. Generate PDF certificate via client generator (passing optional proxy saver if used)
+      // 1. Generate PDF certificate via client generator
       const generatedCert = await generateCertificateForStudent({
         eventId: activeEvent.event_id,
         eventTitle: activeEvent.title,
@@ -148,6 +195,12 @@ export default function MyEvaluations() {
         studentId: profile.user_id,
         studentFullName: fullName,
       });
+
+      const resolvedEmailBody = await getCustomDeliveryMessage(
+        activeEvent,
+        fullName,
+        generatedCert?.certificate_code || ''
+      );
 
       // 2. Dispatch certificate email & finalize status via Worker proxy
       let emailStatusNote = '';
@@ -159,8 +212,12 @@ export default function MyEvaluations() {
           recipient_email: profile.email,
           student_name: fullName,
           event_title: activeEvent.title,
+          event_date: formatDate(activeEvent.eventDate),
           certificate_code: generatedCert.certificate_code,
           certificate_url: generatedCert.downloadUrl || '',
+          certificate_message: resolvedEmailBody,
+          certificateMessage: resolvedEmailBody,
+          email_body: resolvedEmailBody,
           pdf_base64: generatedCert.pdfBase64 || '',
         });
 
@@ -183,9 +240,12 @@ export default function MyEvaluations() {
         actionPerformed: auditAction,
       });
 
+      const submittedEventTitle = activeEvent.title;
+
       setFeedback(
-        `Evaluation submitted for "${activeEvent.title}"! Certificate (${generatedCert.certificate_code}) has been generated${emailStatusNote}.`
+        `Evaluation submitted for "${submittedEventTitle}"! Certificate (${generatedCert.certificate_code}) has been generated${emailStatusNote}.`
       );
+
       setActiveEvent(null);
       setAnswers({});
       await fetchAttendedEvaluations();
@@ -198,17 +258,11 @@ export default function MyEvaluations() {
     }
   };
 
-  const formatDate = (dateInput) => {
-    if (!dateInput) return 'Date TBA';
-    return new Date(dateInput).toLocaleDateString('en-US', {
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric',
-    });
-  };
-
   return (
-    <SidebarLayout portalLabel="DWCC STUDENT PORTAL" navItems={STUDENT_NAV_ITEMS}>
+    <SidebarLayout
+      portalLabel="DWCC STUDENT PORTAL"
+      navItems={STUDENT_NAV_ITEMS}
+    >
       <div className="space-y-6">
         {/* Hero Header */}
         <div>

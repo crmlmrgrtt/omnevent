@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
     ArrowLeft,
-    Bell,
     Lock,
     Info,
     ArrowRight,
@@ -523,14 +522,6 @@ export default function CreateEvent() {
                     )}
                 </select>
             </div>
-
-            <button
-                type="button"
-                className="relative p-2 rounded-xl text-gray-500 hover:bg-[#F2F7F4] hover:text-[#1D4B2C] transition-colors ml-2"
-                aria-label="Notifications"
-            >
-                <Bell className="w-4 h-4" />
-            </button>
         </div>
     );
 

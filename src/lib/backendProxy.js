@@ -1,8 +1,29 @@
 const DEFAULT_TIMEOUT_MS = 20000;
+const SESSION_TOKEN_STORAGE_KEY = 'omnevent_access_token';
 
 // ==========================================
 // INTERNAL TRANSPORT & RESPONSE HELPERS
 // ==========================================
+
+function getStoredAccessToken() {
+  try {
+    return sessionStorage.getItem(SESSION_TOKEN_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function setStoredAccessToken(token) {
+  try {
+    if (token) {
+      sessionStorage.setItem(SESSION_TOKEN_STORAGE_KEY, token);
+    } else {
+      sessionStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors in restricted browser modes
+  }
+}
 
 async function parseJsonSafe(response) {
   const text = await response.text();
@@ -17,11 +38,20 @@ async function parseJsonSafe(response) {
 async function fetchWithTimeout(url, options = {}, timeoutMs = DEFAULT_TIMEOUT_MS) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const token = getStoredAccessToken();
+
+  const mergedHeaders = {
+    ...(options.headers || {}),
+    ...(token && !options.headers?.Authorization
+      ? { Authorization: `Bearer ${token}` }
+      : {}),
+  };
 
   try {
     return await fetch(url, {
       ...options,
-      credentials: options.credentials ?? 'same-origin',
+      headers: mergedHeaders,
+      credentials: options.credentials ?? 'include',
       signal: controller.signal,
     });
   } catch (err) {
@@ -55,6 +85,9 @@ export async function callProxy(action, payload = {}, options = {}) {
 
   const result = await parseJsonSafe(response);
   if (!response.ok) {
+    if (response.status === 401) {
+      setStoredAccessToken('');
+    }
     const message =
       result?.error ||
       result?.message ||
@@ -84,10 +117,19 @@ export async function loginWithProxy(email, password, options = {}) {
   if (!response.ok) {
     const error = new Error(result?.error || result?.message || 'Login failed.');
     error.status = response.status;
+    error.code = result?.code;
+    error.requiresOtp = result?.requiresOtp;
+    error.redirectTo = result?.redirectTo;
+    error.email = result?.email;
     throw error;
   }
 
-  return result.profile;
+  if (result?.accessToken) {
+    setStoredAccessToken(result.accessToken);
+  }
+
+  // Worker returns { user: profile, accessToken }
+  return result.user ?? result.profile ?? null;
 }
 
 export async function getSessionProfile(options = {}) {
@@ -97,15 +139,20 @@ export async function getSessionProfile(options = {}) {
       { method: 'GET' },
       options.timeoutMs
     );
-    if (!response.ok) return null;
+    if (!response.ok) {
+      if (response.status === 401) setStoredAccessToken('');
+      return null;
+    }
     const result = await parseJsonSafe(response);
-    return result.profile || null;
+    // Worker returns { user: auth.profile }
+    return result.user ?? result.profile ?? null;
   } catch {
     return null;
   }
 }
 
 export async function logoutWithProxy(options = {}) {
+  setStoredAccessToken('');
   try {
     await fetchWithTimeout(
       '/api/auth/logout',
@@ -138,12 +185,28 @@ export async function signUpWithProxy(payload = {}, options = {}) {
   return callProxy('signUp', payload, options);
 }
 
+export async function verifySignUpOtpWithProxy(payload = {}, options = {}) {
+  return callProxy('verifySignUpOtp', payload, options);
+}
+
+export async function resendSignUpOtpWithProxy(payload = {}, options = {}) {
+  return callProxy('resendSignUpOtp', payload, options);
+}
+
 export async function requestPasswordResetWithProxy(email, redirectTo, options = {}) {
   return callProxy('resetPassword', { email, redirectTo }, options);
 }
 
 export async function submitAccountPetitionWithProxy(payload = {}, options = {}) {
   return callProxy('submitAccountPetition', payload, options);
+}
+
+export function getMyNotifications(payload = {}, options = {}) {
+  return callProxy('getMyNotifications', payload, options);
+}
+
+export function markNotificationsRead(notificationIds = [], options = {}) {
+  return callProxy('markNotificationsRead', { notification_ids: notificationIds }, options);
 }
 
 // ==========================================
@@ -171,7 +234,7 @@ export async function getOfficerEventsDirectory(payload = {}, options = {}) {
 }
 
 export async function getOfficerEventsList(payload = {}, options = {}) {
-  return callProxy('getOfficerEventsList', payload, options);
+  return callProxy('getOfficerDepartmentEvents', payload, options);
 }
 
 export async function cancelOfficerEvent(payload = {}, options = {}) {
@@ -179,7 +242,7 @@ export async function cancelOfficerEvent(payload = {}, options = {}) {
 }
 
 export async function getOfficerFacilitiesData(payload = {}, options = {}) {
-  return callProxy('getOfficerFacilitiesData', payload, options);
+  return callProxy('getFacilityScheduleAndRequests', payload, options);
 }
 
 export async function submitOfficerFacilityRequest(payload = {}, options = {}) {
@@ -191,7 +254,7 @@ export async function requestOfficerFacilityReschedule(payload = {}, options = {
 }
 
 export async function getOfficerPublishEvents(payload = {}, options = {}) {
-  return callProxy('getOfficerPublishEvents', payload, options);
+  return callProxy('getPublishableDepartmentEvents', payload, options);
 }
 
 export async function getOfficerEventPublishSetup(payload = {}, options = {}) {
@@ -203,23 +266,26 @@ export async function saveOfficerEventPublishSetup(payload = {}, options = {}) {
 }
 
 export async function getOfficerAttendanceEvents(payload = {}, options = {}) {
-  return callProxy('getOfficerAttendanceEvents', payload, options);
+  return callProxy('getOfficerDepartmentEvents', payload, options);
 }
 
 export async function getEventAttendanceConsole(payload = {}, options = {}) {
-  return callProxy('getEventAttendanceConsole', payload, options);
+  return callProxy('getEventAttendanceAndRegs', payload, options);
 }
 
 export async function checkInOfficerStudentAttendance(payload = {}, options = {}) {
-  return callProxy('checkInStudentAttendance', payload, options);
+  return callProxy('checkInAttendee', payload, options);
 }
 
 export async function unlockOfficerEventEvaluations(payload = {}, options = {}) {
   return callProxy('unlockEventEvaluations', payload, options);
 }
-//======================================================
+
+
+
+// ======================================================
 // ISSO (Super Admin) — Overview & Alumni Petitions
-//======================================================  
+// ======================================================
 export function getIssoOverviewData(payload = {}, options = {}) {
   return callProxy('getIssoOverviewData', payload, options);
 }
@@ -236,7 +302,7 @@ export function updateIssoAccount(payload = {}, options = {}) {
   return callProxy('updateIssoAccount', payload, options);
 }
 
-export function toggleIssoAccountStatus(payload = {}, option = {}) {
+export function toggleIssoAccountStatus(payload = {}, options = {}) {
   return callProxy('toggleIssoAccountStatus', payload, options);
 }
 

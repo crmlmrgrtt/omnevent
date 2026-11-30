@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Bell,
   CheckCircle2,
   Eye,
   ChevronLeft,
@@ -100,7 +99,10 @@ function formatTime12h(timeStr) {
 // Get Monday of the week for a given Date object or ISO date string
 function getMondayOfWeek(baseDate) {
   let d;
-  if (typeof baseDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(baseDate.slice(0, 10))) {
+  if (
+    typeof baseDate === 'string' &&
+    /^\d{4}-\d{2}-\d{2}$/.test(baseDate.slice(0, 10))
+  ) {
     const [y, m, dayNum] = baseDate.slice(0, 10).split('-').map(Number);
     d = new Date(y, m - 1, dayNum);
   } else {
@@ -210,7 +212,10 @@ export default function Facilities() {
         const res = await callProxy('getAcademicTerms', {
           departmentId: profile?.department_id ?? 0,
         });
-        const termData = res?.data || res || {};
+        const termData =
+          res && !Array.isArray(res) && res.data && !res.schoolYears
+            ? res.data
+            : res || {};
         const years = Array.isArray(termData.schoolYears)
           ? termData.schoolYears.map(normalizeSchoolYear).filter(Boolean)
           : [];
@@ -417,23 +422,29 @@ export default function Facilities() {
     setLoadingData(true);
 
     try {
-      const targetSY = normalizeSchoolYear(schoolYear);
-      const targetSem = String(semester || '').trim();
-
       const response = await callProxy('getFacilityScheduleAndRequests', {
         departmentId: profile.department_id,
-        department_id: profile.department_id,
-        schoolYear: targetSY || undefined,
-        school_year: targetSY || undefined,
-        semester: targetSem || undefined,
+        campusWide: true,
       });
-      const payload = response?.data ?? response ?? {};
 
-      const activeVenues = Array.isArray(payload?.venues) ? payload.venues : [];
+      const payload =
+        response &&
+        !Array.isArray(response) &&
+        response.data &&
+        !response.venues &&
+        !response.clearances
+          ? response.data
+          : response || {};
+
+      const activeVenues = Array.isArray(payload.venues) ? payload.venues : [];
       setVenues(activeVenues);
 
-      const allRows = Array.isArray(payload?.clearances)
+      const allRows = Array.isArray(payload.clearances)
         ? payload.clearances
+        : Array.isArray(payload.allClearances)
+        ? payload.allClearances
+        : Array.isArray(payload.campusClearances)
+        ? payload.campusClearances
         : [];
       setCampusClearances(allRows);
     } catch (err) {
@@ -444,7 +455,7 @@ export default function Facilities() {
     } finally {
       setLoadingData(false);
     }
-  }, [profile?.department_id, schoolYear, semester]);
+  }, [profile?.department_id]);
 
   useEffect(() => {
     if (!termsLoaded) return;
@@ -497,15 +508,6 @@ export default function Facilities() {
           ))}
         </select>
       </div>
-
-      <button
-        type="button"
-        onClick={fetchFacilitySchedule}
-        className="relative p-2 rounded-xl text-[#1D4B2C]/80 hover:bg-[#F2F7F4] hover:text-[#1D4B2C] transition-colors ml-2"
-        aria-label="Refresh schedule"
-      >
-        <Bell className="w-4 h-4" />
-      </button>
     </div>
   );
 
@@ -713,13 +715,26 @@ export default function Facilities() {
                         }
 
                         const cellBookings = approvedClearances.filter((c) => {
-                          const bookingVenueKey = String(
-                            c.venue_id ?? c.venues?.venue_name ?? ''
+                          const venueObj = Array.isArray(c.venues)
+                            ? c.venues[0]
+                            : c.venues;
+                          const bookingVenueId = String(
+                            c.venue_id ?? venueObj?.venue_id ?? ''
                           );
+                          const bookingVenueName = String(
+                            venueObj?.venue_name ?? ''
+                          )
+                            .trim()
+                            .toLowerCase();
+
                           const matchesVenue =
-                            bookingVenueKey === String(venue.venue_id) ||
-                            String(c.venues?.venue_name || '').toLowerCase() ===
-                              String(venue.venue_name || '').toLowerCase();
+                            (bookingVenueId &&
+                              bookingVenueId === String(venue.venue_id)) ||
+                            (bookingVenueName &&
+                              bookingVenueName ===
+                                String(venue.venue_name || '')
+                                  .trim()
+                                  .toLowerCase());
 
                           return (
                             matchesVenue &&

@@ -21,6 +21,8 @@ export const ISSO_NAV_ITEMS = [
   { label: 'Audit Logs', to: '/isso/audit-logs', icon: ShieldAlert },
 ];
 
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+
 function formatPetitionDate(isoString) {
   if (!isoString) return 'Date N/A';
   const date = new Date(isoString);
@@ -40,26 +42,24 @@ function formatPetitionDate(isoString) {
   return `${monthDayYear} · ${timePart}`;
 }
 
-function getBatchYear(acc) {
-  const createdYear = acc?.created_at
-    ? new Date(acc.created_at).getFullYear()
-    : null;
-  const idMatch = String(acc?.dwcc_id_number || '').match(/^(\d{4})/);
-  return idMatch
-    ? Number(idMatch[1]) + 4
-    : createdYear || new Date().getFullYear();
+function getDepartmentLabel(pet) {
+  const deptCode = pet?.department_code || 'DWCC';
+  const deptName = pet?.department_name;
+  if (deptName && deptName !== 'Campus' && deptName !== deptCode) {
+    return `${deptCode} · ${deptName}`;
+  }
+  return deptCode;
 }
 
-function getGraduationLabel(acc) {
-  const deptCode = acc?.department_code || 'DWCC';
-  const batchYear = getBatchYear(acc);
-  return `${deptCode} · Class of ${batchYear}`;
-}
-
-function formatAccessWindowLabel(startIsoString) {
+function formatAccessWindowLabel(startIsoString, endIsoString = null) {
   const startDate = startIsoString ? new Date(startIsoString) : new Date();
   const safeStart = Number.isNaN(startDate.getTime()) ? new Date() : startDate;
-  const endDate = new Date(safeStart.getTime() + 7 * 24 * 60 * 60 * 1000);
+
+  const parsedEnd = endIsoString ? new Date(endIsoString) : null;
+  const endDate =
+    parsedEnd && !Number.isNaN(parsedEnd.getTime())
+      ? parsedEnd
+      : new Date(safeStart.getTime() + SEVEN_DAYS_MS);
 
   const sameYear = safeStart.getFullYear() === endDate.getFullYear();
   const sameMonth = sameYear && safeStart.getMonth() === endDate.getMonth();
@@ -77,6 +77,55 @@ function formatAccessWindowLabel(startIsoString) {
   });
 
   return `${startLabel}–${endLabel} (7 days)`;
+}
+
+function buildPetitionDecisionEmail({
+  petition,
+  decision,
+  accessWindow,
+  rejectionReason,
+}) {
+  const recipientName = petition?.fullname || 'DWCC Alumnus/Alumna';
+  const idSuffix = petition?.dwcc_id_number
+    ? ` (${petition.dwcc_id_number})`
+    : '';
+  const portalUrl =
+    typeof window !== 'undefined' ? window.location.origin : '';
+
+  if (decision === 'Approved') {
+    const subject = 'DWCC Account Petition Approved — 7-Day Certificate Access';
+    const text = [
+      `Hello ${recipientName}${idSuffix},`,
+      '',
+      'Your petition for temporary account access has been APPROVED by the Information Systems & Security Office (ISSO).',
+      `Access Window: ${accessWindow}`,
+      'Scope: Read-only access to your existing certificates only. Event registration, profile edits, and new submissions remain disabled.',
+      'Your temporary access will expire automatically at the end of the 7-day window.',
+      portalUrl ? `Portal link: ${portalUrl}` : '',
+      '',
+      '— DWCC Information Systems & Security Office (ISSO)',
+    ]
+      .filter((line) => line !== '')
+      .join('\n');
+
+    return { subject, text };
+  }
+
+  const subject = 'DWCC Account Petition Update — Request Rejected';
+  const text = [
+    `Hello ${recipientName}${idSuffix},`,
+    '',
+    'Your petition for temporary account access has been REJECTED by the Information Systems & Security Office (ISSO).',
+    `Reason: ${rejectionReason}`,
+    'No temporary read-only certificate access was granted for this request. You may submit a new petition once the issue above is addressed.',
+    portalUrl ? `Portal link: ${portalUrl}` : '',
+    '',
+    '— DWCC Information Systems & Security Office (ISSO)',
+  ]
+    .filter((line) => line !== '')
+    .join('\n');
+
+  return { subject, text };
 }
 
 export default function Petitions() {
@@ -98,6 +147,49 @@ export default function Petitions() {
 
   const hasLoadedOnceRef = useRef(false);
   const fetchSeqRef = useRef(0);
+
+  // Outgoing petition decision email helper (non-blocking)
+  const dispatchPetitionDecisionEmail = useCallback(
+    async ({ petition, decision, accessWindow, rejectionReason: reason }) => {
+      const recipientEmail = String(
+        petition?.active_email || petition?.email || ''
+      ).trim();
+      if (!recipientEmail) {
+        return { sent: false, error: 'No email address on petition.' };
+      }
+
+      const { subject, text } = buildPetitionDecisionEmail({
+        petition,
+        decision,
+        accessWindow,
+        rejectionReason: reason,
+      });
+
+      try {
+        await callProxy('sendPetitionDecisionEmail', {
+          petition_id: petition.petition_id,
+          user_id: petition.user_id ?? null,
+          recipientEmail,
+          active_email: recipientEmail,
+          recipientName: petition.fullname || 'DWCC User',
+          dwcc_id_number: petition.dwcc_id_number || null,
+          decision,
+          access_window: decision === 'Approved' ? accessWindow : null,
+          rejection_reason: decision === 'Rejected' ? reason : null,
+          subject,
+          messageBody: text,
+          sent_by: profile?.user_id ?? null,
+        });
+        return { sent: true, error: null };
+      } catch (err) {
+        return {
+          sent: false,
+          error: err?.message || 'Failed to send email.',
+        };
+      }
+    },
+    [profile?.user_id]
+  );
 
   const fetchPetitions = useCallback(async () => {
     const userId = profile?.user_id;
@@ -158,7 +250,9 @@ export default function Petitions() {
         p.fullname,
         p.dwcc_id_number,
         p.email,
+        p.active_email,
         p.department_code,
+        p.department_name,
         p.reason,
         p.rejection_reason,
       ]
@@ -218,14 +312,39 @@ export default function Petitions() {
         payload.rejection_reason = trimmedReason;
       }
 
-      await callProxy('reviewIssoAccountPetition', payload);
+      const reviewResult = await callProxy('reviewIssoAccountPetition', payload);
+
+      const isApproved = decision === 'Approved';
+      const expiresAt =
+        reviewResult?.access_expires_at ||
+        new Date(Date.now() + SEVEN_DAYS_MS).toISOString();
+      const startIso = isApproved
+        ? new Date(new Date(expiresAt).getTime() - SEVEN_DAYS_MS).toISOString()
+        : new Date().toISOString();
+      const accessWindow = formatAccessWindowLabel(startIso, expiresAt);
+
+      const emailResult = await dispatchPetitionDecisionEmail({
+        petition,
+        decision,
+        accessWindow,
+        rejectionReason: trimmedReason,
+      });
+
+      const targetEmail = String(
+        petition?.active_email || petition?.email || ''
+      ).trim();
+
+      const emailNotice = targetEmail
+        ? emailResult.sent
+          ? ` Email sent to ${targetEmail}.`
+          : ` (Email notice failed: ${emailResult.error})`
+        : '';
 
       setBanner({
         type: 'success',
-        text:
-          decision === 'Approved'
-            ? `Approved reactivation petition for ${petition.fullname} (7-day read-only certificate access granted).`
-            : `Rejected reactivation petition for ${petition.fullname}.`,
+        text: isApproved
+          ? `Approved reactivation petition for ${petition.fullname} (7-day read-only certificate access granted).${emailNotice}`
+          : `Rejected reactivation petition for ${petition.fullname}.${emailNotice}`,
       });
 
       setReviewModal(null);
@@ -367,7 +486,7 @@ export default function Petitions() {
               <thead>
                 <tr className="bg-emerald-50/45 border-b border-gray-200/70 text-[11px] font-medium text-gray-500">
                   <th className="py-3 px-4 font-medium">Alumnus / Alumna</th>
-                  <th className="py-3 px-4 font-medium">Department / Graduation</th>
+                  <th className="py-3 px-4 font-medium">Department</th>
                   <th className="py-3 px-4 font-medium">Request details</th>
                   <th className="py-3 px-4 font-medium text-right pr-6">
                     Actions
@@ -391,7 +510,8 @@ export default function Petitions() {
                 ) : (
                   visiblePetitions.map((pet) => {
                     const isBusy = processingId === pet.petition_id;
-                    const isPending = (pet.petition_status || 'Pending') === 'Pending';
+                    const isPending =
+                      (pet.petition_status || 'Pending') === 'Pending';
 
                     return (
                       <tr
@@ -404,17 +524,27 @@ export default function Petitions() {
                             {pet.fullname}
                           </div>
                           <div className="text-[11px] text-gray-400 mt-0.5 tabular-nums">
-                            {pet.dwcc_id_number} · {pet.email}
+                            {pet.dwcc_id_number} ·{' '}
+                            {pet.active_email || pet.email}
                           </div>
+                          {pet.active_email &&
+                            pet.email &&
+                            pet.active_email !== pet.email && (
+                              <div className="text-[10px] text-gray-400 tabular-nums">
+                                Former DWCC: {pet.email}
+                              </div>
+                            )}
                         </td>
 
-                        {/* Department / Graduation */}
+                        {/* Department */}
                         <td className="py-4 px-4 whitespace-nowrap">
                           <div className="text-xs text-gray-700">
-                            {getGraduationLabel(pet)}
+                            {getDepartmentLabel(pet)}
                           </div>
                           <div className="text-[11px] font-medium text-emerald-700 mt-0.5">
-                            {pet.identity_verified ? 'Identity verified' : 'Unverified'}
+                            {pet.identity_verified
+                              ? 'Identity verified'
+                              : 'Unverified'}
                           </div>
                         </td>
 
@@ -425,10 +555,12 @@ export default function Petitions() {
                           </div>
                           <div className="text-[11px] text-gray-400 mt-0.5 tabular-nums">
                             {formatPetitionDate(pet.created_at)}
-                            {pet.petition_status === 'Approved' && pet.access_expires_at
+                            {pet.petition_status === 'Approved' &&
+                            pet.access_expires_at
                               ? ` · Access until ${formatPetitionDate(pet.access_expires_at)}`
                               : ''}
-                            {pet.petition_status === 'Rejected' && pet.rejection_reason
+                            {pet.petition_status === 'Rejected' &&
+                            pet.rejection_reason
                               ? ` · Reason: ${pet.rejection_reason}`
                               : ''}
                           </div>
@@ -523,9 +655,6 @@ export default function Petitions() {
                   {modalPetition.fullname || '—'}
                   {modalPetition.dwcc_id_number
                     ? ` · ${modalPetition.dwcc_id_number}`
-                    : ''}
-                  {isApprovingModal
-                    ? ` · Class of ${getBatchYear(modalPetition)}`
                     : ''}
                 </p>
               </div>

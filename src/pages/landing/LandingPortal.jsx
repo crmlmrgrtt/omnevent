@@ -93,6 +93,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
     const [signupPassword, setSignupPassword] = useState('');
     const [showSignupPass, setShowSignupPass] = useState(false);
     const [agreeTerms, setAgreeTerms] = useState(false);
+    const [showPrivacyModal, setShowPrivacyModal] = useState(false);
 
     // Verify state
     const [verifyCode, setVerifyCode] = useState('');
@@ -106,6 +107,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
     const [showPetitionModal, setShowPetitionModal] = useState(false);
     const [petitionId, setPetitionId] = useState('');
     const [petitionEmail, setPetitionEmail] = useState('');
+    const [petitionPersonalEmail, setPetitionPersonalEmail] = useState('');
     const [petitionReason, setPetitionReason] = useState('');
 
     const resetSignUpForm = () => {
@@ -117,6 +119,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
         setSignupPassword('');
         setShowSignupPass(false);
         setAgreeTerms(false);
+        setShowPrivacyModal(false);
         setSignupStep('form');
         setPendingOtpEmail('');
         setPendingDwccId('');
@@ -151,6 +154,17 @@ export default function LandingPortal({ initialTab = 'signin' }) {
         }
     }, [loading, profileError, currentUser, role, navigate]);
 
+    useEffect(() => {
+        if (!showPrivacyModal) return;
+        const onKeyDown = (e) => {
+            if (e.key === 'Escape') {
+                setShowPrivacyModal(false);
+            }
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, [showPrivacyModal]);
+
     const switchTab = (tab) => {
         setActiveTab(tab);
         setErrorMsg('');
@@ -160,6 +174,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
         if (tab !== 'signup') {
             setSignupStep('form');
             setOtpCode('');
+            setShowPrivacyModal(false);
         }
         if (typeof clearTimedOutMessage === 'function') {
             clearTimedOutMessage();
@@ -366,10 +381,15 @@ export default function LandingPortal({ initialTab = 'signin' }) {
         e.preventDefault();
         setSubmitting(true);
 
+        const cleanDwccEmail = petitionEmail.trim().toLowerCase();
+        const cleanPersonalEmail = petitionPersonalEmail.trim().toLowerCase();
+
         try {
             await callProxy('submitAccountPetition', {
                 dwcc_id_number: cleanText(petitionId),
-                email: petitionEmail.trim().toLowerCase(),
+                email: cleanDwccEmail,
+                former_dwcc_email: cleanDwccEmail,
+                personal_email: cleanPersonalEmail,
                 reason: cleanText(petitionReason),
             });
 
@@ -377,6 +397,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
             setShowPetitionModal(false);
             setPetitionId('');
             setPetitionEmail('');
+            setPetitionPersonalEmail('');
             setPetitionReason('');
         } catch (err) {
             alert(err?.message || 'Failed to submit reactivation petition.');
@@ -549,7 +570,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                                             <input
                                                 type={showPassword ? 'text' : 'password'}
                                                 required
-                                                placeholder="••••••••"
+                                                placeholder="e.g., password123#"
                                                 value={password}
                                                 onChange={(e) => setPassword(e.target.value)}
                                                 className="landing-field pr-10"
@@ -732,9 +753,17 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                                             className="text-[11px] text-gray-600 leading-snug"
                                         >
                                             I consent to department masterlist verification under the{' '}
-                                            <span className="font-semibold text-[#1D4B2C]">
+                                            <button
+                                                type="button"
+                                                onClick={(e) => {
+                                                    e.preventDefault();
+                                                    e.stopPropagation();
+                                                    setShowPrivacyModal(true);
+                                                }}
+                                                className="font-semibold text-[#1D4B2C] underline hover:text-[#153921]"
+                                            >
                                                 Data Privacy Act of 2012
-                                            </span>
+                                            </button>
                                             .
                                         </label>
                                     </div>
@@ -935,6 +964,203 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                 </div>
             </div>
 
+            {showPrivacyModal && (
+                <div
+                    className="fixed inset-0 bg-black/55 backdrop-blur-xs flex items-center justify-center p-4 z-50"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="dpa-modal-title"
+                    onClick={() => setShowPrivacyModal(false)}
+                >
+                    <div
+                        className="bg-white rounded-2xl max-w-2xl w-full max-h-[86vh] flex flex-col shadow-2xl overflow-hidden"
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        <div className="flex items-center justify-between border-b border-gray-100 px-6 py-4 shrink-0">
+                            <div>
+                                <p className="text-[11px] font-semibold uppercase tracking-wider text-[#1D4B2C]">
+                                    Republic Act No. 10173
+                                </p>
+                                <h3 id="dpa-modal-title" className="text-sm font-bold text-gray-900">
+                                    Data Privacy Act of 2012 — Privacy Notice
+                                </h3>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setShowPrivacyModal(false)}
+                                className="text-gray-400 hover:text-gray-700 text-xs font-bold"
+                                aria-label="Close Data Privacy Notice"
+                            >
+                                ✕
+                            </button>
+                        </div>
+
+                        <div className="overflow-y-auto px-6 py-4 space-y-4 text-xs text-gray-700 leading-relaxed">
+                            <p>
+                                This Privacy Notice explains how OmnEvent and Divine Word College of Calapan, Inc. (DWCC) collect, use, verify, and protect your personal data in compliance with the Data Privacy Act of 2012 (Republic Act No. 10173). It applies to students, event organizers, campus administrators, and graduated or inactive students accessing certificates through the platform.
+                            </p>
+
+                            <div>
+                                <p className="font-bold text-gray-900">
+                                    We take your privacy seriously. This Notice seeks to ensure that you know:
+                                </p>
+                                <ul className="list-disc pl-5 mt-1 space-y-0.5">
+                                    <li>What personal data we collect</li>
+                                    <li>Why we collect it and our legal basis for doing so</li>
+                                    <li>Who we share it with</li>
+                                    <li>How long we keep it</li>
+                                    <li>How we protect it</li>
+                                    <li>What rights you have and how to exercise them</li>
+                                </ul>
+                            </div>
+
+                            <div>
+                                <p className="font-bold text-gray-900">Our commitments to you:</p>
+                                <ul className="list-disc pl-5 mt-1 space-y-0.5">
+                                    <li>We will not send you unrelated promotional or marketing communications</li>
+                                    <li>We will not sell your personal data or share it with external third parties for commercial or advertising purposes</li>
+                                    <li>We will only share your personal data with authorized DWCC offices where necessary and with appropriate safeguards in place</li>
+                                    <li>We apply Privacy by Design and Data Minimisation principles across the OmnEvent system</li>
+                                    <li>We maintain appropriate technical and organisational measures to keep your personal data secure</li>
+                                </ul>
+                            </div>
+
+                            <div className="space-y-1">
+                                <p className="font-bold text-gray-900">1. ABOUT OMNEVENT &amp; DWCC</p>
+                                <p>
+                                    OmnEvent is the official campus event approval, RFID attendance cross-referencing, gated post-event evaluation, and automated digital certificate distribution platform of Divine Word College of Calapan, Inc. (DWCC), located in Calapan City, Oriental Mindoro, Philippines.
+                                </p>
+                                <p>
+                                    This Notice applies to the OmnEvent web portal and all institutional event workflows administered through it. For the purposes of this Notice, references to “OmnEvent”, “DWCC”, “we”, “us”, and “our” refer to Divine Word College of Calapan, Inc. acting as the Personal Information Controller (PIC).
+                                </p>
+                            </div>
+
+                            <div className="space-y-1">
+                                <p className="font-bold text-gray-900">2. CONTACT DETAILS</p>
+                                <p>
+                                    If you have any questions about this Privacy Notice, how we handle your personal data, or how to exercise your data privacy rights, please contact the OmnEvent System Administrator through your respective academic department office or via official institutional channels at Divine Word College of Calapan, Inc., Gov. Infantado St., Calapan City, Oriental Mindoro.
+                                </p>
+                            </div>
+
+                            <div className="space-y-1">
+                                <p className="font-bold text-gray-900">3. SCOPE OF THIS NOTICE</p>
+                                <p>This Notice applies to the following individuals whose personal data we process through OmnEvent:</p>
+                                <ul className="list-disc pl-5 mt-1 space-y-0.5">
+                                    <li><strong>Students</strong> — currently enrolled DWCC students creating accounts, verifying enrollment against department semester masterlists, logging RFID event attendance, submitting post-event evaluations, and claiming digital certificates</li>
+                                    <li><strong>Graduated or Inactive Students</strong> — former DWCC students requesting certificate access or verifying previously issued event certificates</li>
+                                    <li><strong>Student Organization Officers &amp; Event Organizers</strong> — authorized student leaders managing event proposals, attendance logs, and event evaluations</li>
+                                    <li><strong>Faculty Advisers &amp; Campus Administrators</strong> — DWCC personnel reviewing, approving, and auditing campus events and institutional records</li>
+                                </ul>
+                            </div>
+
+                            <div className="space-y-1">
+                                <p className="font-bold text-gray-900">4. PERSONAL DATA WE COLLECT</p>
+                                <p>
+                                    We collect and process the following categories of personal data, subject to the principle of data minimisation — we only collect what is strictly necessary for account verification, event participation, and certificate issuance:
+                                </p>
+                                <ul className="list-disc pl-5 mt-1 space-y-0.5">
+                                    <li><strong>Student Identification Details</strong> — DWCC Student ID number and Academic Department</li>
+                                    <li><strong>Personal Identity Details</strong> — First Name and Last Name</li>
+                                    <li><strong>Institutional Contact Details</strong> — Official DWCC Email Address (@dwcc.edu.ph)</li>
+                                    <li><strong>Account Security Credentials</strong> — Encrypted password (stored securely via cryptographic hashing; never stored in plain text)</li>
+                                    <li><strong>Event Participation &amp; Verification Logs</strong> — Department semester masterlist verification status, RFID attendance timestamps, post-event evaluation completion status, and generated digital certificate records (including unique certificate verification codes)</li>
+                                </ul>
+                            </div>
+
+                            <div className="space-y-1">
+                                <p className="font-bold text-gray-900">5. WHY WE COLLECT IT AND OUR LEGAL BASIS</p>
+                                <p>
+                                    Under Republic Act No. 10173 (Data Privacy Act of 2012), we process your personal data based on your explicit consent upon account registration and DWCC&apos;s legitimate institutional interest in managing academic and co-curricular records. Specifically, we use your data to:
+                                </p>
+                                <ul className="list-disc pl-5 mt-1 space-y-0.5">
+                                    <li><strong>Verify Enrollment Status</strong> — automatically cross-reference your DWCC Student ID, name, and department against your department&apos;s official semester masterlist prior to activating your account</li>
+                                    <li><strong>Authenticate &amp; Secure Access</strong> — create your student portal account, manage role-based dashboard permissions, and prevent unauthorized access</li>
+                                    <li><strong>Manage Event Attendance &amp; Evaluations</strong> — record accurate RFID attendance and gate digital certificate access behind required post-event feedback</li>
+                                    <li><strong>Issue &amp; Verify Digital Certificates</strong> — generate authentic, verifiable event certificates for current, graduated, or inactive students</li>
+                                </ul>
+                            </div>
+
+                            <div className="space-y-1">
+                                <p className="font-bold text-gray-900">6. WHO WE SHARE YOUR DATA WITH</p>
+                                <p>
+                                    DWCC does not sell, rent, or disclose your personal data to external commercial third parties. Access to your data within OmnEvent is strictly role-based and limited to:
+                                </p>
+                                <ul className="list-disc pl-5 mt-1 space-y-0.5">
+                                    <li><strong>Authorized DWCC Academic Departments &amp; Student Affairs Offices</strong> — for semester masterlist matching and institutional event oversight</li>
+                                    <li><strong>Authorized Student Organization Officers</strong> — limited strictly to participant lists and attendance records for approved events they manage</li>
+                                    <li><strong>Trusted Infrastructure Service Providers</strong> — secure cloud database and storage infrastructure providers (such as Supabase PostgreSQL and Supabase Storage) bound by strict confidentiality and data protection safeguards</li>
+                                </ul>
+                            </div>
+
+                            <div className="space-y-1">
+                                <p className="font-bold text-gray-900">7. HOW LONG WE KEEP YOUR DATA</p>
+                                <p>
+                                    We retain your personal data only for as long as necessary to fulfill the purposes outlined in this Notice and in accordance with DWCC&apos;s institutional retention policies:
+                                </p>
+                                <ul className="list-disc pl-5 mt-1 space-y-0.5">
+                                    <li><strong>Active Account &amp; Masterlist Verification Data</strong> — retained while you remain an active student at DWCC</li>
+                                    <li><strong>Certificate &amp; Attendance Verification Records</strong> — retained for institutional archival and certificate authenticity verification purposes (including via the Verify Certificate and Request Certificate Access features after graduation or inactivity)</li>
+                                </ul>
+                            </div>
+
+                            <div className="space-y-1">
+                                <p className="font-bold text-gray-900">8. HOW WE PROTECT YOUR DATA</p>
+                                <p>
+                                    We implement appropriate organizational, physical, and technical security measures to protect your personal data against unauthorized access, alteration, disclosure, or destruction, including:
+                                </p>
+                                <ul className="list-disc pl-5 mt-1 space-y-0.5">
+                                    <li>Encrypted data transmission (HTTPS/TLS) and hashed password storage</li>
+                                    <li>Role-based access control (RBAC) restricting administrative and masterlist views to authorized personnel</li>
+                                    <li>Automated semester masterlist validation to prevent fraudulent account creation</li>
+                                </ul>
+                            </div>
+
+                            <div className="space-y-1">
+                                <p className="font-bold text-gray-900">9. YOUR RIGHTS AS A DATA SUBJECT</p>
+                                <p>
+                                    Under Section 16 of the Data Privacy Act of 2012 (RA 10173), you are entitled to the following rights:
+                                </p>
+                                <ul className="list-disc pl-5 mt-1 space-y-0.5">
+                                    <li><strong>Right to be Informed</strong> — to know whether personal data pertaining to you is being, or has been, processed</li>
+                                    <li><strong>Right to Access</strong> — to request reasonable access to your personal data, attendance logs, and issued certificates</li>
+                                    <li><strong>Right to Rectification</strong> — to dispute and have corrected any inaccuracy or error in your student profile or masterlist record</li>
+                                    <li><strong>Right to Erasure or Blocking</strong> — to request the suspension, withdrawal, or removal of your personal data under conditions provided by law</li>
+                                    <li><strong>Right to Object</strong> — to withhold or withdraw consent to the processing of your personal data (note that withdrawing consent for masterlist verification prevents account activation on OmnEvent)</li>
+                                    <li><strong>Right to Damages &amp; File a Complaint</strong> — to be indemnified for damages due to inaccurate, incomplete, or unauthorized data use, and to file a complaint with the DWCC Data Protection Officer or the National Privacy Commission (NPC)</li>
+                                </ul>
+                            </div>
+
+                            <div className="space-y-1 rounded-xl bg-gray-50 border border-gray-200 p-3">
+                                <p className="font-bold text-gray-900">10. CONSENT DECLARATION</p>
+                                <p>
+                                    By checking the consent box and clicking &ldquo;Verify &amp; Create Account&rdquo;, you confirm that you have read and understood this Privacy Notice and voluntarily give your explicit consent to Divine Word College of Calapan, Inc. to collect, verify against your department&apos;s semester masterlist, and process your personal data through OmnEvent in accordance with the Data Privacy Act of 2012 (RA 10173).
+                                </p>
+                            </div>
+                        </div>
+
+                        <div className="flex justify-end gap-2 border-t border-gray-100 px-6 py-3.5 bg-gray-50 shrink-0">
+                            <button
+                                type="button"
+                                onClick={() => setShowPrivacyModal(false)}
+                                className="px-4 py-2 rounded-xl border border-gray-200 bg-white text-xs font-semibold text-gray-600 hover:bg-gray-100"
+                            >
+                                Close
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setAgreeTerms(true);
+                                    setShowPrivacyModal(false);
+                                }}
+                                className="px-4 py-2 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold"
+                            >
+                                I Agree
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
             {showPetitionModal && (
                 <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
                     <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
@@ -951,7 +1177,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                             </button>
                         </div>
                         <p className="text-xs text-gray-600">
-                            Submit a reactivation request to ISSO System Administration to temporarily download your previously earned certificates.
+                            Enter your former DWCC account email to locate your record and an active personal email where ISSO can send access updates and certificates.
                         </p>
                         <form onSubmit={handlePetitionSubmit} className="space-y-3">
                             <div>
@@ -969,14 +1195,27 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                             </div>
                             <div>
                                 <label className="block text-xs font-semibold text-gray-700 mb-1">
-                                    Registered DWCC Email
+                                    Former DWCC Email (Account Login)
                                 </label>
                                 <input
                                     type="email"
                                     required
-                                    placeholder="alumni@dwcc.edu.ph"
+                                    placeholder="former.student@dwcc.edu.ph"
                                     value={petitionEmail}
                                     onChange={(e) => setPetitionEmail(e.target.value)}
+                                    className="landing-field"
+                                />
+                            </div>
+                            <div>
+                                <label className="block text-xs font-semibold text-gray-700 mb-1">
+                                    Active Personal Email
+                                </label>
+                                <input
+                                    type="email"
+                                    required
+                                    placeholder="yourname@gmail.com"
+                                    value={petitionPersonalEmail}
+                                    onChange={(e) => setPetitionPersonalEmail(e.target.value)}
                                     className="landing-field"
                                 />
                             </div>

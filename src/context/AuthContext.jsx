@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { callProxy, getSessionProfile, logoutWithProxy } from '../lib/backendProxy';
+import { getSessionProfile, logoutWithProxy } from '../lib/backendProxy';
 
 const AuthContext = createContext({});
 
@@ -58,14 +58,9 @@ export const AuthProvider = ({ children }) => {
     try {
       setProfileError(null);
 
-      // Check active HttpOnly cookie session first so unauthenticated visitors don't trigger 401 errors
+      // GET /api/auth/session checks both HttpOnly cookie and Bearer token safely without 401s
       const sessionProfile = await getSessionProfile();
-      let normalized = normalizeProfileData(sessionProfile);
-
-      if (!normalized) {
-        const proxyData = await callProxy('getMyProfile', {});
-        normalized = normalizeProfileData(proxyData);
-      }
+      const normalized = normalizeProfileData(sessionProfile);
 
       if (!normalized) {
         setSession(null);

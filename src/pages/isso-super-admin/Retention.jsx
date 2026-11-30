@@ -90,6 +90,7 @@ export default function Retention() {
   const [purgeModalOpen, setPurgeModalOpen] = useState(false);
   const [purgeConfirmText, setPurgeConfirmText] = useState('');
   const [banner, setBanner] = useState(null);
+  const [notifRefreshKey, setNotifRefreshKey] = useState(0);
 
   const hasLoadedOnceRef = useRef(false);
   const fetchSeqRef = useRef(0);
@@ -301,6 +302,13 @@ export default function Retention() {
         type: 'success',
         text: `Exported ${rowsToExport.length} ${currentTabMeta.label.toLowerCase()} records as ${format.toUpperCase()} and logged to audit trail.`,
       });
+
+      await dispatchNotification({
+        userId: profile?.user_id ?? null,
+        channel: 'In-App',
+        title: `Retention Archive Exported (${format.toUpperCase()})`,
+        messageBody: `Exported ${rowsToExport.length} ${currentTabMeta.label.toLowerCase()} records (${format.toUpperCase()}) for 5-year retention compliance.`,
+      });
     } catch (err) {
       setBanner({
         type: 'error',
@@ -317,12 +325,20 @@ export default function Retention() {
 
     try {
       const res = await callProxy('purgeIssoExpiredData', { tab: activeTab });
+      const purgedTotal = Number(res?.purged_count ?? expiredInTabCount);
+
       setBanner({
         type: 'success',
-        text: `Purged ${Number(
-          res?.purged_count ?? expiredInTabCount
-        )} expired ${currentTabMeta.label.toLowerCase()} record(s).`,
+        text: `Purged ${purgedTotal} expired ${currentTabMeta.label.toLowerCase()} record(s).`,
       });
+
+      await dispatchNotification({
+        userId: profile?.user_id ?? null,
+        channel: 'In-App',
+        title: `Expired ${currentTabMeta.label} Purged`,
+        messageBody: `Permanently removed ${purgedTotal} expired ${currentTabMeta.label.toLowerCase()} record(s) past the 5-year retention window.`,
+      });
+
       setPurgeModalOpen(false);
       setPurgeConfirmText('');
       setCurrentPage(1);
@@ -341,6 +357,7 @@ export default function Retention() {
 
   return (
     <SidebarLayout
+      key={notifRefreshKey}
       portalLabel="ISSO WORKSPACE"
       sectionLabel="ADMINISTRATION"
       navItems={ISSO_NAV_ITEMS}

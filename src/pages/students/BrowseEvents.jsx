@@ -69,6 +69,19 @@ function formatFeeAmount(amount) {
   });
 }
 
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Failed to read receipt file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
 function getEventScheduleAndVenue(ev) {
   const clearances = Array.isArray(ev?.facility_clearances)
     ? ev.facility_clearances
@@ -128,11 +141,14 @@ export default function BrowseEvents() {
   const [registrations, setRegistrations] = useState([]);
   const [loadingEvents, setLoadingEvents] = useState(true);
   const [registeringId, setRegisteringId] = useState(null);
+  const [cancellingRegId, setCancellingRegId] = useState(null);
   const [feedback, setFeedback] = useState(null);
+  const [notifRefreshKey, setNotifRefreshKey] = useState(0);
 
   // Paid event modal state
   const [pendingPaidEvent, setPendingPaidEvent] = useState(null);
   const [paymentReferenceNo, setPaymentReferenceNo] = useState('');
+  const [receiptFile, setReceiptFile] = useState(null);
   const [receiptFilePath, setReceiptFilePath] = useState('');
   const [modalError, setModalError] = useState('');
 
@@ -203,7 +219,7 @@ export default function BrowseEvents() {
     setModalError('');
 
     try {
-      const res = await callProxy('registerForEvent', {
+      const res = await callProxy('registerForStudentEvent', {
         eventId: ev.event_id,
         event_id: ev.event_id,
         studentId: profile.user_id,
@@ -223,8 +239,10 @@ export default function BrowseEvents() {
           : 'Successfully registered! Present your DWCC ID at the RFID station on event day.',
       });
 
+      setNotifRefreshKey((k) => k + 1);
       setPendingPaidEvent(null);
       setPaymentReferenceNo('');
+      setReceiptFile(null);
       setReceiptFilePath('');
       await fetchEventsAndRegistrations();
     } catch (err) {
@@ -246,6 +264,7 @@ export default function BrowseEvents() {
     if (isPaid) {
       setPendingPaidEvent({ ...ev, feeAmount: fee });
       setPaymentReferenceNo('');
+      setReceiptFile(null);
       setReceiptFilePath('');
       setModalError('');
       return;
@@ -254,35 +273,109 @@ export default function BrowseEvents() {
     await submitRegistration(ev);
   };
 
+  const handleCancelRegistration = async (reg) => {
+    const regKey = reg?.registration_id ?? reg?.event_id;
+    if (!profile?.user_id || !regKey) return;
+
+    const eventTitle = reg?.event?.title || reg?.event_id || 'this event';
+    const confirmed = window.confirm(
+      `Cancel your registration for "${eventTitle}"?`
+    );
+    if (!confirmed) return;
+
+    setCancellingRegId(regKey);
+    setFeedback(null);
+
+    try {
+      await callProxy('cancelStudentRegistration', {
+        registrationId: reg.registration_id,
+        registration_id: reg.registration_id,
+        eventId: reg.event_id,
+        studentId: profile.user_id,
+      });
+
+      setFeedback({
+        type: 'success',
+        text: `Registration for "${eventTitle}" has been cancelled.`,
+      });
+      setNotifRefreshKey((k) => k + 1);
+      await fetchEventsAndRegistrations();
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: `Failed to cancel registration: ${err?.message || 'Unknown error'}`,
+      });
+    } finally {
+      setCancellingRegId(null);
+    }
+  };
+
   const handlePaidModalSubmit = async (e) => {
     e.preventDefault();
     if (!pendingPaidEvent) return;
 
     const cleanRef = paymentReferenceNo.trim();
-    const cleanReceipt = receiptFilePath.trim();
 
-    if (!cleanRef && !cleanReceipt) {
+    if (!cleanRef && !receiptFile) {
       setModalError(
-        'Please enter a payment reference number or provide a proof-of-payment receipt.'
+        'Please enter a payment reference number or upload a proof-of-payment receipt.'
       );
       return;
     }
 
-    await submitRegistration(pendingPaidEvent, {
-      paymentReferenceNo: cleanRef,
-      receiptFilePath: cleanReceipt,
-    });
+    setRegisteringId(pendingPaidEvent.event_id);
+    setModalError('');
+
+    try {
+      let uploadedStoragePath = null;
+
+      if (receiptFile) {
+        const base64Data = await fileToBase64(receiptFile);
+        const uploadRes = await callProxy('uploadPaymentReceipt', {
+          eventId: pendingPaidEvent.event_id,
+          studentId: profile.user_id,
+          fileName: receiptFile.name,
+          contentType: receiptFile.type || 'application/octet-stream',
+          base64Data,
+        });
+        uploadedStoragePath = uploadRes?.filePath || null;
+      }
+
+      await submitRegistration(pendingPaidEvent, {
+        paymentReferenceNo: cleanRef,
+        receiptFilePath: uploadedStoragePath,
+      });
+    } catch (err) {
+      setModalError(`Registration failed: ${err?.message || 'Unknown error'}`);
+      setRegisteringId(null);
+    }
   };
 
   const handleReceiptFileChange = (e) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    // Stores a local/receipt reference label if no bucket upload URL is provided yet
-    setReceiptFilePath(`receipts/${profile?.user_id || 'student'}/${file.name}`);
+    if (!file) {
+      setReceiptFile(null);
+      setReceiptFilePath('');
+      return;
+    }
+
+    if (file.size > 5 * 1024 * 1024) {
+      setModalError('Receipt file must be 5 MB or smaller.');
+      e.target.value = '';
+      return;
+    }
+
+    setModalError('');
+    setReceiptFile(file);
+    setReceiptFilePath(file.name);
   };
 
   return (
-    <SidebarLayout portalLabel="DWCC STUDENT PORTAL" navItems={STUDENT_NAV_ITEMS}>
+    <SidebarLayout
+      key={notifRefreshKey}
+      portalLabel="DWCC STUDENT PORTAL"
+      navItems={STUDENT_NAV_ITEMS}
+    >
       <div className="space-y-6">
         {/* Hero Header */}
         <div>
@@ -563,6 +656,13 @@ export default function BrowseEvents() {
                   reg.registrationFee ?? ev.registration_fee ?? 0
                 );
                 const isPaid = Boolean(reg.isPaidEvent) || fee > 0;
+                const statusLower = String(reg.registration_status || '')
+                  .trim()
+                  .toLowerCase();
+                const isCancelled = statusLower === 'cancelled';
+                const canCancel =
+                  !isCancelled && !reg.hasAttended && !reg.isPastEvent;
+                const regKey = reg.registration_id ?? reg.event_id;
 
                 return (
                   <article
@@ -636,6 +736,19 @@ export default function BrowseEvents() {
                           ? `Registered ${formatDateDisplay(reg.registration_timestamp)}`
                           : ''}
                       </span>
+
+                      {canCancel && (
+                        <button
+                          type="button"
+                          disabled={cancellingRegId === regKey}
+                          onClick={() => handleCancelRegistration(reg)}
+                          className="px-3 py-1.5 rounded-lg border border-red-200 text-red-700 hover:bg-red-50 text-[11px] font-semibold transition-colors disabled:opacity-50"
+                        >
+                          {cancellingRegId === regKey
+                            ? 'Cancelling...'
+                            : 'Cancel Registration'}
+                        </button>
+                      )}
                     </div>
                   </article>
                 );

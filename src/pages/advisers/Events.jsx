@@ -5,7 +5,6 @@ import {
   ArrowRight,
   ChevronLeft,
   ChevronRight,
-  Bell,
   LayoutGrid,
   UserCheck,
   Calendar,
@@ -227,6 +226,7 @@ export default function Events() {
     DEFAULT_SEMESTER_OPTIONS
   );
   const [termsLoaded, setTermsLoaded] = useState(false);
+  const [notifRefreshKey, setNotifRefreshKey] = useState(0);
 
   const [departmentInfo, setDepartmentInfo] = useState(null);
   const [events, setEvents] = useState([]);
@@ -250,6 +250,7 @@ export default function Events() {
     departmentInfo?.department_name ||
     profile?.departments?.department_name ||
     'School of Information Technology';
+
 
   const handleSchoolYearChange = useCallback((val) => {
     userSelectedSYRef.current = true;
@@ -476,11 +477,25 @@ export default function Events() {
       });
 
       const updatedTitle = statusModalEvent.title || statusModalEvent.event_id;
+      const updatedEventId = statusModalEvent.event_id;
+      const targetOrganizerUserId =
+        statusModalEvent.created_by || statusModalEvent.user_id || null;
+
       setStatusModalEvent(null);
       setReviewRemarks('');
       setSuccessMsg(
         `Updated "${updatedTitle}" status to ${nextApprovalStatus}.`
       );
+
+      await dispatchNotification({
+        userId: targetOrganizerUserId,
+        channel: 'In-App',
+        title: `Event Status: ${nextApprovalStatus}`,
+        messageBody: `"${updatedTitle}" (${updatedEventId}) was marked as ${nextApprovalStatus}.${
+          trimmedRemarks ? ` Notes: ${trimmedRemarks}` : ''
+        }`,
+      });
+
       await loadDepartmentEvents();
     } catch (err) {
       setErrorMsg(
@@ -633,21 +648,12 @@ export default function Events() {
           ))}
         </select>
       </div>
-
-      <button
-        type="button"
-        onClick={loadDepartmentEvents}
-        className="p-2 rounded-xl text-gray-500 hover:bg-[#F2F7F4] hover:text-[#1D4B2C] transition-colors"
-        aria-label="Refresh events"
-        title="Refresh department events"
-      >
-        <Bell className="w-4 h-4" />
-      </button>
     </div>
   );
 
   return (
     <SidebarLayout
+      key={notifRefreshKey}
       portalLabel="DEPARTMENT ADVISER"
       navItems={ADVISER_NAV_ITEMS}
       headerCenter={headerSelectors}

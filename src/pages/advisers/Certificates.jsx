@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Search,
   Lock,
-  Bell,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -188,6 +187,7 @@ export default function AdviserCertificates() {
     DEFAULT_SEMESTER_OPTIONS
   );
   const [termsLoaded, setTermsLoaded] = useState(false);
+  const [notifRefreshKey, setNotifRefreshKey] = useState(0);
 
   const [departmentInfo, setDepartmentInfo] = useState(null);
   const [certificates, setCertificates] = useState([]);
@@ -276,77 +276,97 @@ export default function AdviserCertificates() {
     };
   }, [departmentId]);
 
-  const loadCertificates = useCallback(async () => {
-    if (!departmentId) {
-      setLoading(false);
-      return;
-    }
-
-    setLoading(true);
-    setErrorMsg('');
-
-    try {
-      const data = await callProxy('getAdviserDepartmentCertificates', {
-        department_id: departmentId,
-        departmentId,
-        school_year: schoolYear || undefined,
-        schoolYear: schoolYear || undefined,
-        semester: semester || undefined,
-      });
-
-      const payload = data?.data ?? data ?? {};
-
-      setDepartmentInfo(payload?.department || null);
-      setCertificates(
-        Array.isArray(payload?.certificates) ? payload.certificates : []
-      );
-      setEventOptions(
-        Array.isArray(payload?.eventOptions) ? payload.eventOptions : []
-      );
-
-      if (
-        Array.isArray(payload?.availableSchoolYears) &&
-        payload.availableSchoolYears.length > 0
-      ) {
-        setAvailableSchoolYears((prev) =>
-          Array.from(
-            new Set([
-              ...prev,
-              ...payload.availableSchoolYears
-                .map(normalizeSchoolYear)
-                .filter(Boolean),
-            ])
-          ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
-        );
+  const loadCertificates = useCallback(
+    async ({ notifyOnRefresh = false } = {}) => {
+      if (!departmentId) {
+        setLoading(false);
+        return;
       }
 
-      if (
-        Array.isArray(payload?.availableSemesters) &&
-        payload.availableSemesters.length > 0
-      ) {
-        setAvailableSemesters((prev) =>
-          Array.from(
-            new Set([
-              ...DEFAULT_SEMESTER_OPTIONS,
-              ...prev,
-              ...payload.availableSemesters
-                .map((s) => String(s || '').trim())
-                .filter(Boolean),
-            ])
-          )
+      setLoading(true);
+      setErrorMsg('');
+
+      try {
+        const data = await callProxy('getAdviserDepartmentCertificates', {
+          department_id: departmentId,
+          departmentId,
+          school_year: schoolYear || undefined,
+          schoolYear: schoolYear || undefined,
+          semester: semester || undefined,
+        });
+
+        const payload = data?.data ?? data ?? {};
+
+        setDepartmentInfo(payload?.department || null);
+        const nextCerts = Array.isArray(payload?.certificates)
+          ? payload.certificates
+          : [];
+        setCertificates(nextCerts);
+        setEventOptions(
+          Array.isArray(payload?.eventOptions) ? payload.eventOptions : []
         );
+
+        if (notifyOnRefresh && profile?.user_id) {
+          const syLabel = formatDisplaySchoolYear(schoolYear);
+          const semLabel = semester || 'All Semesters';
+          await dispatchNotification({
+            userId: profile.user_id,
+            title: 'Certificate Distribution Log Synced',
+            messageBody: `Refreshed ${nextCerts.length} distributed certificate record(s) for ${syLabel} · ${semLabel}.`,
+          });
+        }
+
+        if (
+          Array.isArray(payload?.availableSchoolYears) &&
+          payload.availableSchoolYears.length > 0
+        ) {
+          setAvailableSchoolYears((prev) =>
+            Array.from(
+              new Set([
+                ...prev,
+                ...payload.availableSchoolYears
+                  .map(normalizeSchoolYear)
+                  .filter(Boolean),
+              ])
+            ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+          );
+        }
+
+        if (
+          Array.isArray(payload?.availableSemesters) &&
+          payload.availableSemesters.length > 0
+        ) {
+          setAvailableSemesters((prev) =>
+            Array.from(
+              new Set([
+                ...DEFAULT_SEMESTER_OPTIONS,
+                ...prev,
+                ...payload.availableSemesters
+                  .map((s) => String(s || '').trim())
+                  .filter(Boolean),
+              ])
+            )
+          );
+        }
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : 'Failed to load distributed certificates.'
+        );
+        setCertificates([]);
+      } finally {
+        setLoading(false);
       }
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : 'Failed to load distributed certificates.'
-      );
-      setCertificates([]);
-    } finally {
-      setLoading(false);
-    }
-  }, [departmentId, schoolYear, semester]);
+    },
+    [
+      departmentId,
+      schoolYear,
+      semester,
+      profile?.user_id,
+      dispatchNotification,
+    ]
+  );
 
   useEffect(() => {
     if (!termsLoaded) return;
@@ -532,21 +552,12 @@ export default function AdviserCertificates() {
           ))}
         </select>
       </div>
-
-      <button
-        type="button"
-        onClick={loadCertificates}
-        className="p-2 rounded-xl text-gray-500 hover:bg-[#F2F7F4] hover:text-[#1D4B2C] transition-colors"
-        aria-label="Refresh certificates"
-        title="Refresh distributed certificates"
-      >
-        <Bell className="w-4 h-4" />
-      </button>
     </div>
   );
 
   return (
     <SidebarLayout
+      key={notifRefreshKey}
       portalLabel="DEPARTMENT ADVISER"
       navItems={ADVISER_NAV_ITEMS}
       headerCenter={headerSelectors}

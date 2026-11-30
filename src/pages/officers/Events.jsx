@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-    Bell,
     Plus,
     Search,
     Calendar,
@@ -655,15 +654,6 @@ export default function Events() {
                     ))}
                 </select>
             </div>
-
-            <button
-                type="button"
-                onClick={() => navigate('/officers/facilities')}
-                className="relative p-2 rounded-xl text-[#1D4B2C]/80 hover:bg-[#F2F7F4] hover:text-[#1D4B2C] transition-colors ml-2"
-                aria-label="Notifications"
-            >
-                <Bell className="w-4 h-4" />
-            </button>
         </div>
     );
 

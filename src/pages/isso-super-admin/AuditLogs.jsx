@@ -7,6 +7,7 @@ import {
   ShieldAlert,
   Search,
   ArrowUpDown,
+  RefreshCw,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
@@ -236,6 +237,7 @@ export default function AuditLogs() {
 
   const [logs, setLogs] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [banner, setBanner] = useState(null);
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -299,6 +301,22 @@ export default function AuditLogs() {
   useEffect(() => {
     fetchAuditLogs();
   }, [fetchAuditLogs]);
+
+  const handleManualSync = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    setBanner(null);
+
+    try {
+      await fetchAuditLogs();
+      setBanner({
+        type: 'success',
+        text: 'Audit log stream synced with latest PHT entries.',
+      });
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   const userOptions = useMemo(() => {
     return Array.from(
@@ -388,8 +406,8 @@ export default function AuditLogs() {
       footerTagline="DWCC · Information Systems & Security Office"
     >
       <div className="space-y-5">
-        {/* Page Heading + Read-only Badge */}
-        <div className="flex items-start justify-between gap-4">
+        {/* Page Heading + Read-only Badge & Sync */}
+        <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900">
               System Audit Logs
@@ -399,9 +417,23 @@ export default function AuditLogs() {
             </p>
           </div>
 
-          <span className="inline-flex shrink-0 items-center rounded-md border border-gray-200/80 bg-gray-100/85 px-2.5 py-1 text-xs font-medium text-gray-500">
-            Read-only
-          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleManualSync}
+              disabled={refreshing || loading}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50 transition"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`}
+              />
+              <span>{refreshing ? 'Syncing...' : 'Sync Logs'}</span>
+            </button>
+
+            <span className="inline-flex shrink-0 items-center rounded-md border border-gray-200/80 bg-gray-100/85 px-2.5 py-1.5 text-xs font-medium text-gray-500">
+              Read-only
+            </span>
+          </div>
         </div>
 
         {/* Feedback Banner */}

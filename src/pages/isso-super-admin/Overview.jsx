@@ -33,7 +33,7 @@ const DEFAULT_RETENTION_ROWS = [
 ];
 
 const DEFAULT_ROLE_ROWS = [
-  { role: 'Department Adviser', active: 0, inactive: 0},
+  { role: 'Department Adviser', active: 0, inactive: 0 },
   { role: 'Department Officer', active: 0, inactive: 0 },
   { role: 'Student', active: 0, inactive: 0 },
 ];
@@ -158,7 +158,11 @@ function formatCompactAuditRow(rawAction = '') {
       const [listId, fileName, , , rowCount] = values;
       return {
         actionText: fileName ? `Uploaded ${fileName}` : 'Uploaded masterlist',
-        reference: rowCount ? `${rowCount} records` : listId ? `List #${listId}` : 'Masterlist',
+        reference: rowCount
+          ? `${rowCount} records`
+          : listId
+          ? `List #${listId}`
+          : 'Masterlist',
         raw,
       };
     }
@@ -260,7 +264,9 @@ function buildActivitySeries(recentAuditLogs, auditEventsCount) {
   return { points, polylinePoints, maxVal, totalShown };
 }
 
-export default function Overview() {
+export default function Overview({
+  notificationsRoute = '/isso/notifications',
+}) {
   const { profile } = useAuth();
   const navigate = useNavigate();
 
@@ -553,10 +559,6 @@ export default function Overview() {
     overviewData.auditEventsCount
   );
 
-  const suspendedTotal = overviewData.roleSummary.reduce(
-    (sum, r) => sum + Number(r.suspended || 0),
-    0
-  );
   const inactiveTotal = overviewData.roleSummary.reduce(
     (sum, r) => sum + Number(r.inactive || 0),
     0
@@ -565,10 +567,8 @@ export default function Overview() {
   return (
     <SidebarLayout
       portalLabel="ISSO WORKSPACE"
-      sectionLabel="ADMINISTRATION"
       navItems={navItemsWithBadges}
-      headerTitle="ISSO Dashboard"
-      headerSubtitle="System health, account lifecycle, and governance at a glance."
+      notificationsRoute={notificationsRoute}
       footerTagline="DWCC · Information Systems & Security Office"
     >
       <div className="space-y-6">

@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Star,
   Lock,
-  Bell,
   ChevronDown,
   LayoutGrid,
   UserCheck,
@@ -226,6 +225,7 @@ export default function AdviserEvaluations() {
     DEFAULT_SEMESTER_OPTIONS
   );
   const [termsLoaded, setTermsLoaded] = useState(false);
+  const [notifRefreshKey, setNotifRefreshKey] = useState(0);
 
   const [departmentInfo, setDepartmentInfo] = useState(null);
   const [completedEvents, setCompletedEvents] = useState([]);
@@ -317,7 +317,11 @@ export default function AdviserEvaluations() {
   }, []);
 
   const loadEvaluations = useCallback(
-    async (overrideEventId = null, overrideRatingFilter = null) => {
+    async (
+      overrideEventId = null,
+      overrideRatingFilter = null,
+      { notifyOnAction = false, actionNote = '' } = {}
+    ) => {
       if (!departmentId) {
         setCompletedEvents([]);
         clearEvaluationDetails(false);
@@ -420,6 +424,21 @@ export default function AdviserEvaluations() {
               : []
           );
           setComments(nextComments);
+
+          if (notifyOnAction && profile?.user_id) {
+            const eventTitle = candidateEvent.title || candidateEvent.event_id;
+            await dispatchNotification({
+              userId: profile.user_id,
+              title: 'Department Evaluation Reviewed',
+              messageBody:
+                actionNote ||
+                `Loaded evaluation results for "${eventTitle}" (${
+                  activeRatingFilter === 'all'
+                    ? 'All ratings'
+                    : `${activeRatingFilter} stars`
+                }).`,
+            });
+          }
         }
 
         if (
@@ -470,6 +489,8 @@ export default function AdviserEvaluations() {
       selectedEventId,
       ratingFilter,
       clearEvaluationDetails,
+      profile?.user_id,
+      dispatchNotification,
     ]
   );
 
@@ -573,21 +594,12 @@ export default function AdviserEvaluations() {
           ))}
         </select>
       </div>
-
-      <button
-        type="button"
-        onClick={() => loadEvaluations()}
-        className="p-2 rounded-xl text-gray-500 hover:bg-[#F2F7F4] hover:text-[#1D4B2C] transition-colors"
-        aria-label="Refresh evaluations"
-        title="Refresh evaluations"
-      >
-        <Bell className="w-4 h-4" />
-      </button>
     </div>
   );
 
   return (
     <SidebarLayout
+      key={notifRefreshKey}
       portalLabel="DEPARTMENT ADVISER"
       navItems={ADVISER_NAV_ITEMS}
       headerCenter={headerSelectors}
@@ -641,7 +653,9 @@ export default function AdviserEvaluations() {
                     return;
                   }
                   setSelectedEventId(nextId);
-                  loadEvaluations(nextId, ratingFilter);
+                  loadEvaluations(nextId, ratingFilter, {
+                    notifyOnAction: true,
+                  });
                 }}
                 disabled={termScopedCompletedEvents.length === 0}
                 className="w-full appearance-none rounded-xl border border-gray-200 bg-white pl-3.5 pr-28 py-2.5 text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C] disabled:bg-gray-50 disabled:text-gray-400"
@@ -684,7 +698,9 @@ export default function AdviserEvaluations() {
                 onChange={(e) => {
                   const nextRating = e.target.value;
                   setRatingFilter(nextRating);
-                  loadEvaluations(selectedEventId, nextRating);
+                  loadEvaluations(selectedEventId, nextRating, {
+                    notifyOnAction: true,
+                  });
                 }}
                 className="w-full appearance-none rounded-xl border border-gray-200 bg-white pl-9 pr-9 py-2.5 text-xs font-semibold text-gray-900 focus:outline-none focus:border-[#1D4B2C] disabled:bg-gray-50 disabled:text-gray-400"
               >

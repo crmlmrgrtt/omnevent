@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
-  Bell,
   CheckCircle2,
   CornerDownLeft,
   Search,
@@ -9,6 +9,7 @@ import {
   Lock,
   Unlock,
   AlertTriangle,
+  Users,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
@@ -160,8 +161,41 @@ function isPublishedStatus(status) {
   return PUBLISHED_STATUSES.has(String(status || '').trim().toLowerCase());
 }
 
+function resolveAttendeeIdentity(log, masterlistMap) {
+  const u = Array.isArray(log?.users) ? log.users[0] : log?.users;
+  const dwccId = String(
+    log?.dwcc_id_number ||
+      u?.dwcc_id_number ||
+      log?.masterlist_entry?.dwcc_id_number ||
+      ''
+  ).trim();
+  const mlEntry =
+    log?.masterlist_entry ||
+    (dwccId ? masterlistMap?.get(dwccId.toLowerCase()) : null) ||
+    null;
+
+  const fullName =
+    String(u?.fullname || '').trim() ||
+    [u?.first_name, u?.last_name].filter(Boolean).join(' ').trim() ||
+    String(mlEntry?.full_name || '').trim() ||
+    String(log?.fullname || '').trim() ||
+    dwccId ||
+    'Student';
+
+  const courseAndYear =
+    String(mlEntry?.course_and_year || log?.course_and_year || '').trim() ||
+    'Enrolled Student';
+
+  return {
+    fullName,
+    dwccId: dwccId || '—',
+    courseAndYear,
+  };
+}
+
 export default function Attendance() {
   const { profile } = useAuth();
+  const navigate = useNavigate();
   const scanInputRef = useRef(null);
   const userSelectedSYRef = useRef(false);
   const userSelectedSemRef = useRef(false);
@@ -198,7 +232,8 @@ export default function Attendance() {
   const [scanError, setScanError] = useState(null);
 
   // Event Control State
-  const [unlockingEval, setUnlockingEval] = useState(false);
+  const [togglingEval, setTogglingEval] = useState(false);
+  const [evalBanner, setEvalBanner] = useState(null);
 
   // Real-Time Attendee Log Search & Filter State
   const [logSearch, setLogSearch] = useState('');
@@ -213,6 +248,7 @@ export default function Attendance() {
     setStatusFilter('all');
     setLastCheckInBanner(null);
     setScanError(null);
+    setEvalBanner(null);
   }, []);
 
   const handleSemesterChange = useCallback((val) => {
@@ -221,6 +257,7 @@ export default function Attendance() {
     setStatusFilter('all');
     setLastCheckInBanner(null);
     setScanError(null);
+    setEvalBanner(null);
   }, []);
 
   const scopeSummaryLabel = useMemo(() => {
@@ -285,6 +322,35 @@ export default function Attendance() {
     [filteredTermEvents, selectedEventId]
   );
 
+  const registeredParticipantsUrl = useMemo(() => {
+    if (!activeEvent?.event_id) return '';
+    const params = new URLSearchParams({
+      eventId: String(activeEvent.event_id),
+    });
+    if (normalizeSchoolYear(schoolYear)) {
+      params.set('sy', normalizeSchoolYear(schoolYear));
+    }
+    if (String(semester || '').trim()) {
+      params.set('sem', String(semester || '').trim());
+    }
+    return `/officers/attendance/registered-participants?${params.toString()}`;
+  }, [activeEvent?.event_id, schoolYear, semester]);
+
+  const handleOpenRegisteredParticipants = useCallback(() => {
+    if (!registeredParticipantsUrl) return;
+    navigate(registeredParticipantsUrl);
+  }, [navigate, registeredParticipantsUrl]);
+
+  const pendingRegistrationsCount = useMemo(
+    () =>
+      registrations.filter((r) =>
+        String(r?.registration_status || '')
+          .toLowerCase()
+          .includes('pending')
+      ).length,
+    [registrations]
+  );
+
   const normalizedApprovalStatus = String(activeEvent?.approval_status || '')
     .trim()
     .toLowerCase();
@@ -293,17 +359,21 @@ export default function Attendance() {
     activeEvent && isPublishedStatus(activeEvent.approval_status)
   );
 
+  const isEvaluationUnlocked = Boolean(activeEvent?.evaluation_unlocked);
+
   const isEventCompleted = useMemo(() => {
     if (!activeEvent) return false;
-    return (
-      Boolean(activeEvent.evaluation_unlocked) ||
-      normalizedApprovalStatus === 'completed'
-    );
-  }, [activeEvent, normalizedApprovalStatus]);
+    return isEvaluationUnlocked || normalizedApprovalStatus === 'completed';
+  }, [activeEvent, isEvaluationUnlocked, normalizedApprovalStatus]);
 
-  // Attendance and event actions are disabled unless the event status is "Published" and not completed
-  const areActionsDisabled =
+  // Live RFID check-in is active only when event is "Published" and not yet completed
+  const isCheckInDisabled =
     !activeEvent || !isEventPublished || isEventCompleted;
+
+  // Evaluation toggle is allowed whenever the event is either "Published" or "Completed"
+  const canToggleEvaluation = Boolean(
+    activeEvent && (isEventPublished || isEventCompleted)
+  );
 
   useEffect(() => {
     let active = true;
@@ -425,11 +495,18 @@ export default function Attendance() {
         semester: targetSem || undefined,
       });
 
+      const snapshotData =
+        data?.data && !Array.isArray(data.data) ? data.data : data || {};
+
       const excludedIds = new Set(
-        (data?.excludedIds || []).map((id) => String(id).trim().toLowerCase())
+        (snapshotData?.excludedIds || []).map((id) =>
+          String(id).trim().toLowerCase()
+        )
       );
-      const activeMl = data?.masterlist || null;
-      const entries = Array.isArray(data?.entries) ? data.entries : [];
+      const activeMl = snapshotData?.masterlist || null;
+      const entries = Array.isArray(snapshotData?.entries)
+        ? snapshotData.entries
+        : [];
 
       if (!activeMl && entries.length === 0) {
         setMasterlistInfo({
@@ -488,12 +565,62 @@ export default function Attendance() {
           semester: String(semester || '').trim() || undefined,
         });
 
+        const payloadObj =
+          data?.data && !Array.isArray(data.data) ? data.data : data || {};
+
         setRegistrations(
-          Array.isArray(data?.registrations) ? data.registrations : []
+          Array.isArray(payloadObj?.registrations) ? payloadObj.registrations : []
         );
-        setAttendanceLogs(
-          Array.isArray(data?.attendanceLogs) ? data.attendanceLogs : []
-        );
+
+        setAttendanceLogs((prev) => {
+          const incoming = Array.isArray(payloadObj?.attendanceLogs)
+            ? payloadObj.attendanceLogs
+            : [];
+          const prevById = new Map(
+            prev.map((item) => [String(item.attendance_id), item])
+          );
+
+          return incoming.map((item) => {
+            const cached = prevById.get(String(item.attendance_id));
+            const u = Array.isArray(item?.users) ? item.users[0] : item?.users;
+            const idNum = String(
+              item?.dwcc_id_number ||
+                u?.dwcc_id_number ||
+                cached?.dwcc_id_number ||
+                ''
+            ).trim();
+            const mlEntry =
+              item?.masterlist_entry ||
+              (idNum
+                ? masterlistInfo.entryByStudentId.get(idNum.toLowerCase())
+                : null) ||
+              cached?.masterlist_entry ||
+              null;
+
+            const resolvedName =
+              String(u?.fullname || '').trim() ||
+              String(mlEntry?.full_name || '').trim() ||
+              String(item?.fullname || '').trim() ||
+              String(cached?.fullname || '').trim() ||
+              idNum ||
+              'Student';
+
+            return {
+              ...cached,
+              ...item,
+              dwcc_id_number: idNum || '—',
+              fullname: resolvedName,
+              course_and_year:
+                String(
+                  mlEntry?.course_and_year ||
+                    item?.course_and_year ||
+                    cached?.course_and_year ||
+                    ''
+                ).trim() || 'Enrolled Student',
+              masterlist_entry: mlEntry,
+            };
+          });
+        });
       } catch {
         if (!silent) {
           setRegistrations([]);
@@ -505,7 +632,7 @@ export default function Attendance() {
         }
       }
     },
-    [selectedEventId, schoolYear, semester]
+    [selectedEventId, schoolYear, semester, masterlistInfo.entryByStudentId]
   );
 
   useEffect(() => {
@@ -539,15 +666,15 @@ export default function Attendance() {
 
   // Focus scanner input automatically when console loads and event is published
   useEffect(() => {
-    if (!loadingConsole && !areActionsDisabled && scanInputRef.current) {
+    if (!loadingConsole && !isCheckInDisabled && scanInputRef.current) {
       scanInputRef.current.focus();
     }
-  }, [loadingConsole, areActionsDisabled]);
+  }, [loadingConsole, isCheckInDisabled]);
 
   // Handle RFID Scan or Manual DWCC ID Check-In
   const handleCheckInSubmit = async (e) => {
     e.preventDefault();
-    if (areActionsDisabled || !isEventPublished) return;
+    if (isCheckInDisabled || !isEventPublished) return;
     const rawIdentifier = scanInput.trim();
     if (!rawIdentifier || !selectedEventId || !profile?.user_id) return;
 
@@ -555,7 +682,7 @@ export default function Attendance() {
     setScanError(null);
 
     try {
-      const result = await callProxy('checkInAttendee', {
+      const rawRes = await callProxy('checkInAttendee', {
         eventId: selectedEventId,
         identifier: rawIdentifier,
         officerId: profile.user_id,
@@ -564,6 +691,9 @@ export default function Attendance() {
         schoolYear: normalizeSchoolYear(schoolYear) || undefined,
         semester: String(semester || '').trim() || undefined,
       });
+
+      const result =
+        rawRes?.data && !Array.isArray(rawRes.data) ? rawRes.data : rawRes || {};
 
       if (result?.error) {
         setScanError(result.error);
@@ -574,26 +704,42 @@ export default function Attendance() {
       }
 
       const studentUser = result?.student;
+      const insertedLog = result?.attendanceLog;
+
+      const resolvedDwccId = String(
+        studentUser?.dwcc_id_number ||
+          result?.masterlistMatch?.dwcc_id_number ||
+          insertedLog?.dwcc_id_number ||
+          rawIdentifier
+      ).trim();
+
       const masterlistMatch =
         result?.masterlistMatch ||
-        masterlistInfo.entryByStudentId.get(
-          (studentUser?.dwcc_id_number || '').trim().toLowerCase()
-        );
+        masterlistInfo.entryByStudentId.get(resolvedDwccId.toLowerCase()) ||
+        null;
 
       const deptObj = Array.isArray(studentUser?.departments)
         ? studentUser.departments[0]
         : studentUser?.departments;
 
       const courseYearLabel =
-        masterlistMatch?.course_and_year ||
-        deptObj?.department_code ||
+        String(masterlistMatch?.course_and_year || '').trim() ||
+        String(deptObj?.department_code || '').trim() ||
         'Enrolled Student';
 
+      const displayFullName =
+        String(studentUser?.fullname || '').trim() ||
+        [studentUser?.first_name, studentUser?.last_name]
+          .filter(Boolean)
+          .join(' ')
+          .trim() ||
+        String(masterlistMatch?.full_name || '').trim() ||
+        String(insertedLog?.fullname || '').trim() ||
+        resolvedDwccId;
+
       setLastCheckInBanner({
-        fullName: `${studentUser?.first_name || ''} ${
-          studentUser?.last_name || ''
-        }`.trim(),
-        dwccId: studentUser?.dwcc_id_number || rawIdentifier,
+        fullName: displayFullName,
+        dwccId: resolvedDwccId,
         courseYear: courseYearLabel,
         masterlistStatus: masterlistMatch
           ? 'Masterlist matched'
@@ -601,54 +747,90 @@ export default function Attendance() {
         isWalkIn: Boolean(result?.isWalkIn),
       });
 
+      const optimisticLog = {
+        ...(insertedLog || {}),
+        attendance_id: insertedLog?.attendance_id || `temp-${Date.now()}`,
+        event_id: selectedEventId,
+        student_id: studentUser?.user_id ?? null,
+        dwcc_id_number: resolvedDwccId,
+        fullname: displayFullName,
+        course_and_year: courseYearLabel,
+        participant_type: result?.isWalkIn
+          ? 'Walk-in Attendee'
+          : 'Pre-Registered Attendee',
+        check_in_timestamp:
+          insertedLog?.check_in_timestamp || new Date().toISOString(),
+        masterlist_entry: masterlistMatch,
+      };
+
+      setAttendanceLogs((prev) => [optimisticLog, ...prev]);
       setScanInput('');
       await fetchEventAttendanceAndRegs({ silent: true });
     } catch (err) {
       setScanError(`Check-in failed: ${err?.message || 'Unknown error'}`);
     } finally {
       setCheckingIn(false);
-      if (!areActionsDisabled) {
+      if (!isCheckInDisabled) {
         scanInputRef.current?.focus();
       }
     }
   };
 
-  // Finish Event, Mark as Completed & Unlock Evaluations
-  const handleUnlockEvaluations = async () => {
-    if (!activeEvent || !profile?.user_id || areActionsDisabled || !isEventPublished) {
+  // Toggle Evaluation Unlock / Lock (marks Published event as Completed on first unlock)
+  const handleToggleEvaluations = async () => {
+    if (!activeEvent || !profile?.user_id || !canToggleEvaluation) {
       return;
     }
 
-    setUnlockingEval(true);
+    const nextUnlocked = !isEvaluationUnlocked;
+
+    setTogglingEval(true);
     setScanError(null);
+    setEvalBanner(null);
 
     try {
-      await callProxy('unlockEventEvaluations', {
+      const res = await callProxy('toggleEventEvaluations', {
         eventId: activeEvent.event_id,
         eventTitle: activeEvent.title,
         officerId: profile.user_id,
-        markCompleted: true,
+        unlock: nextUnlocked,
+        markCompleted: nextUnlocked,
       });
+
+      const payload = res?.data ?? res ?? {};
+      const resolvedUnlocked =
+        typeof payload.evaluationUnlocked === 'boolean'
+          ? payload.evaluationUnlocked
+          : nextUnlocked;
+      const resolvedStatus =
+        payload.approvalStatus ||
+        (nextUnlocked ? 'Completed' : activeEvent.approval_status);
 
       setDeptEvents((prev) =>
         prev.map((ev) =>
           ev.event_id === activeEvent.event_id
             ? {
                 ...ev,
-                evaluation_unlocked: true,
-                approval_status: 'Completed',
+                evaluation_unlocked: resolvedUnlocked,
+                approval_status: resolvedStatus,
               }
             : ev
         )
       );
 
+      setEvalBanner(
+        resolvedUnlocked
+          ? 'Post-event evaluations unlocked and attendees notified.'
+          : 'Post-event evaluations locked.'
+      );
+
       await fetchDepartmentEvents();
     } catch (err) {
       setScanError(
-        `Could not unlock evaluations: ${err?.message || 'Unknown error'}`
+        `Could not update evaluation status: ${err?.message || 'Unknown error'}`
       );
     } finally {
-      setUnlockingEval(false);
+      setTogglingEval(false);
     }
   };
 
@@ -712,14 +894,15 @@ export default function Attendance() {
         return false;
       }
       if (!q) return true;
-      const u = Array.isArray(log.users) ? log.users[0] : log.users;
-      const fullName = `${u?.first_name || ''} ${
-        u?.last_name || ''
-      }`.toLowerCase();
-      const dwccId = (u?.dwcc_id_number || '').toLowerCase();
-      return fullName.includes(q) || dwccId.includes(q);
+      const { fullName, dwccId } = resolveAttendeeIdentity(
+        log,
+        masterlistInfo.entryByStudentId
+      );
+      return (
+        fullName.toLowerCase().includes(q) || dwccId.toLowerCase().includes(q)
+      );
     });
-  }, [attendanceLogs, statusFilter, logSearch]);
+  }, [attendanceLogs, statusFilter, logSearch, masterlistInfo.entryByStudentId]);
 
   const latestCheckInTime =
     attendanceLogs.length > 0
@@ -765,14 +948,6 @@ export default function Attendance() {
           ))}
         </select>
       </div>
-
-      <button
-        type="button"
-        className="relative p-2 rounded-xl text-gray-500 hover:bg-[#F2F7F4] hover:text-[#1D4B2C] transition-colors ml-2"
-        aria-label="Notifications"
-      >
-        <Bell className="w-4 h-4" />
-      </button>
     </div>
   );
 
@@ -819,6 +994,7 @@ export default function Attendance() {
                       setSelectedEventId(e.target.value);
                       setLastCheckInBanner(null);
                       setScanError(null);
+                      setEvalBanner(null);
                     }}
                     className="ml-2 px-2.5 py-1 rounded-lg border border-gray-200 bg-white text-[11px] font-semibold text-gray-700 focus:outline-none focus:border-[#1D4B2C]"
                   >
@@ -833,23 +1009,46 @@ export default function Attendance() {
             )}
           </div>
 
-          <div className="flex flex-col items-start md:items-end gap-1.5 shrink-0">
-            {isEventCompleted ? (
-              <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#E1EFE6] text-[#1D4B2C] text-xs font-semibold">
-                <span className="w-2 h-2 rounded-full bg-[#1D4B2C]" />
-                <span>Event completed</span>
-              </span>
-            ) : isEventPublished ? (
-              <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#E1EFE6] text-[#1D4B2C] text-xs font-semibold">
-                <span className="w-2 h-2 rounded-full bg-[#1D4B2C]" />
-                <span>Event in progress</span>
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200/70 text-xs font-semibold">
-                <Lock className="w-3.5 h-3.5" />
-                <span>{activeEvent?.approval_status || 'Not Published'}</span>
-              </span>
-            )}
+          <div className="flex flex-col items-start md:items-end gap-2 shrink-0">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <button
+                type="button"
+                disabled={!activeEvent}
+                onClick={handleOpenRegisteredParticipants}
+                title={
+                  activeEvent
+                    ? `View registered & pending participants for ${activeEvent.event_id}`
+                    : 'Select an event first'
+                }
+                className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl border border-[#C6DFCF] bg-[#F2F7F4] hover:bg-[#E1EFE6] text-[#1D4B2C] text-xs font-bold transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+              >
+                <Users className="w-3.5 h-3.5 shrink-0" />
+                <span>Registered Participants</span>
+                {pendingRegistrationsCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-md bg-amber-100 text-amber-900 border border-amber-200 text-[10px] font-bold">
+                    {pendingRegistrationsCount} pending
+                  </span>
+                )}
+              </button>
+
+              {isEventCompleted ? (
+                <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#E1EFE6] text-[#1D4B2C] text-xs font-semibold">
+                  <span className="w-2 h-2 rounded-full bg-[#1D4B2C]" />
+                  <span>Event completed</span>
+                </span>
+              ) : isEventPublished ? (
+                <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#E1EFE6] text-[#1D4B2C] text-xs font-semibold">
+                  <span className="w-2 h-2 rounded-full bg-[#1D4B2C]" />
+                  <span>Event in progress</span>
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200/70 text-xs font-semibold">
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>{activeEvent?.approval_status || 'Not Published'}</span>
+                </span>
+              )}
+            </div>
+
             <span className="text-[11px] text-gray-400">
               {isEventCompleted
                 ? 'Check-in closed'
@@ -887,255 +1086,302 @@ export default function Attendance() {
 
             <div className="flex items-center gap-2 text-xs">
               <span className="font-bold text-[#1D4B2C]">
-                {checkedInPreRegCount} checked in
+                {loadingConsole ? '—' : checkedInPreRegCount} checked in
               </span>
               <span className="text-gray-300">·</span>
-              <span className="text-gray-400">
-                {notYetArrivedCount} not yet arrived
+              <span className="text-gray-500">
+                {loadingConsole ? '—' : notYetArrivedCount} not yet arrived
               </span>
             </div>
           </div>
 
-          {/* KPI 2: Checked-In Count */}
+          {/* KPI 2: Total Checked-In Attendees */}
           <div className="rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs flex flex-col justify-between gap-4">
             <div className="flex items-start justify-between gap-3">
               <p className="text-xs font-semibold text-gray-600">
-                Checked-In Count
+                Total Checked-In Attendees
               </p>
-              <span className="text-xs font-bold text-[#1D4B2C]">
+              <span className="text-[11px] font-medium text-gray-400">
                 {participantCap > 0
-                  ? `${capacityPercent}% of event capacity`
-                  : `${totalCheckedIn} total attendees`}
+                  ? `${capacityPercent}% of cap`
+                  : 'Live count'}
               </span>
             </div>
 
-            <div className="flex items-baseline gap-3">
+            <div className="flex items-baseline gap-2.5">
               <span className="text-4xl font-extrabold tracking-tight text-gray-900">
                 {loadingConsole ? '—' : totalCheckedIn.toLocaleString()}
               </span>
-              <span className="text-xs text-gray-500">
-                {checkedInPreRegCount} pre-registered{' '}
-                <span className="text-gray-300 mx-1">+</span>{' '}
-                {checkedInWalkInCount} walk-ins
+              <span className="text-xs text-gray-400">
+                {checkedInPreRegCount} pre-registered · {checkedInWalkInCount}{' '}
+                walk-in
               </span>
             </div>
 
-            {/* Capacity Progress Bar */}
-            <div className="w-full h-1.5 rounded-full bg-gray-100 overflow-hidden">
-              <div
-                className="h-full rounded-full bg-[#1D4B2C] transition-all duration-300"
-                style={{
-                  width: `${
-                    participantCap > 0
-                      ? capacityPercent
-                      : totalCheckedIn > 0
-                      ? 100
-                      : 0
-                  }%`,
-                }}
-              />
+            <div className="flex items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-2">
+                <span className="font-bold text-[#1D4B2C]">
+                  {checkedInWalkInCount} walk-ins recorded
+                </span>
+                <span className="text-gray-300">·</span>
+                <span className="text-gray-500">
+                  Last scan: {latestCheckInTime}
+                </span>
+              </div>
+
+              {participantCap > 0 && (
+                <div className="w-24 h-1.5 rounded-full bg-gray-100 overflow-hidden shrink-0">
+                  <div
+                    className="h-full rounded-full bg-[#1D4B2C] transition-all duration-300"
+                    style={{ width: `${capacityPercent}%` }}
+                  />
+                </div>
+              )}
             </div>
           </div>
         </div>
 
-        {/* MIDDLE SECTION: LIVE CHECK-IN (LEFT) + EVENT CONTROL (RIGHT) */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-          {/* Live Check-In Console (8 Cols) */}
-          <section className="lg:col-span-8 rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs space-y-4">
-            <div className="flex items-start justify-between gap-4">
-              <div>
-                <h2 className="text-base font-bold text-gray-900">
-                  Live Check-In
-                </h2>
-                <p className="text-xs text-gray-500 mt-0.5">
-                  {isEventCompleted
-                    ? 'This event is completed. Check-in actions are disabled.'
-                    : !isEventPublished
-                    ? `Attendance is disabled while event status is "${activeEvent?.approval_status || 'Not Published'}".`
-                    : 'Tap an RFID card or type a student ID to check in.'}
-                </p>
-              </div>
+        {/* LIVE RFID CHECK-IN CONSOLE */}
+        <section className="rounded-2xl border border-gray-200/90 bg-white p-6 sm:p-7 shadow-2xs space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-bold text-gray-900">
+                Live RFID Check-In Console
+              </h2>
+              <p className="text-xs text-gray-500 mt-0.5">
+                Tap student RFID card on USB reader or enter DWCC ID number and
+                press Enter.
+              </p>
+            </div>
+            <span className="text-xs font-medium text-gray-400">
+              Auto-submits on scan
+            </span>
+          </div>
 
-              <span
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold shrink-0 ${
-                  areActionsDisabled
-                    ? 'bg-gray-100 text-gray-500'
-                    : 'bg-[#E1EFE6]/80 text-[#1D4B2C]'
-                }`}
-              >
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    areActionsDisabled ? 'bg-gray-400' : 'bg-[#1D4B2C]'
-                  }`}
-                />
-                <span>
-                  {isEventCompleted
-                    ? 'Completed'
-                    : !isEventPublished
-                    ? 'Disabled'
-                    : 'Reader ready'}
-                </span>
+          {!loadingEvents && !activeEvent && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 flex items-center gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+              <span>
+                No events found for {scopeSummaryLabel}. Select another school
+                year or semester, or create and publish an event first.
               </span>
             </div>
+          )}
 
-            <form onSubmit={handleCheckInSubmit} className="space-y-2.5">
-              <label className="block text-xs font-semibold text-gray-800">
-                Scan RFID / Manual DWCC ID Entry
-              </label>
-
-              <div className="flex flex-col sm:flex-row gap-3">
-                <input
-                  ref={scanInputRef}
-                  type="text"
-                  disabled={areActionsDisabled || checkingIn}
-                  value={scanInput}
-                  onChange={(e) => setScanInput(e.target.value)}
-                  placeholder={
-                    isEventCompleted
-                      ? 'Event completed — check-in disabled'
-                      : !isEventPublished
-                      ? 'Attendance disabled until event status is Published'
-                      : 'Scan a card or enter DWCC ID'
-                  }
-                  className="flex-1 px-4 py-3 rounded-xl border-2 border-[#1D4B2C] text-sm font-medium text-gray-900 placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-[#1D4B2C]/20 disabled:opacity-50 disabled:cursor-not-allowed"
-                />
-
-                <button
-                  type="submit"
-                  disabled={
-                    areActionsDisabled || !scanInput.trim() || checkingIn
-                  }
-                  className="inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-bold transition-colors disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
-                >
-                  <span>{checkingIn ? 'Checking in...' : 'Check In'}</span>
-                  <CornerDownLeft className="w-3.5 h-3.5" />
-                </button>
-              </div>
-
-              <p className="text-[11px] text-gray-400">
-                Walk-ins are verified against the imported department masterlist.
-              </p>
-            </form>
-
-            {scanError && (
-              <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-medium flex items-center gap-2.5">
-                <AlertTriangle className="w-4 h-4 shrink-0" />
-                <span>{scanError}</span>
-              </div>
-            )}
-
-            {lastCheckInBanner && (
-              <div className="px-4 py-3.5 rounded-xl bg-[#E1EFE6]/70 border border-[#C6DFCF] flex items-center justify-between gap-4">
-                <div className="flex items-center gap-3 min-w-0">
-                  <CheckCircle2 className="w-4 h-4 text-[#1D4B2C] shrink-0" />
-                  <div className="min-w-0">
-                    <p className="text-xs font-bold text-[#1D4B2C] truncate">
-                      Check-in confirmed · {lastCheckInBanner.fullName}
-                    </p>
-                    <p className="text-[11px] text-[#1D4B2C]/80 mt-0.5 truncate">
-                      {lastCheckInBanner.dwccId} ·{' '}
-                      {lastCheckInBanner.courseYear} ·{' '}
-                      {lastCheckInBanner.masterlistStatus}
-                    </p>
-                  </div>
-                </div>
-
-                {lastCheckInBanner.isWalkIn ? (
-                  <span className="px-2.5 py-1 rounded-md bg-amber-50 text-amber-800 border border-amber-200/80 text-[11px] font-semibold shrink-0">
-                    Walk-In
-                  </span>
-                ) : (
-                  <span className="px-2.5 py-1 rounded-md bg-[#E1EFE6] text-[#1D4B2C] border border-[#C6DFCF] text-[11px] font-semibold shrink-0">
-                    Pre-Registered
-                  </span>
-                )}
-              </div>
-            )}
-          </section>
-
-          {/* Event Control Card (4 Cols) */}
-          <section className="lg:col-span-4 rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs flex flex-col justify-between gap-4">
-            <div className="space-y-3">
-              <h2 className="text-base font-bold text-gray-900">
-                Event Control
-              </h2>
-
-              {isEventCompleted ? (
-                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-semibold">
-                  <Unlock className="w-3 h-3" />
-                  <span>Completed · Evaluations unlocked</span>
+          {activeEvent && !isEventPublished && !isEventCompleted && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 flex items-center gap-2.5">
+              <Lock className="w-4 h-4 text-amber-700 shrink-0" />
+              <span>
+                Attendance check-in is disabled because{' '}
+                <span className="font-bold">{activeEvent.title}</span> is
+                currently{' '}
+                <span className="font-semibold">
+                  {activeEvent.approval_status}
                 </span>
-              ) : (
-                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-amber-50 text-amber-800 border border-amber-200/70 text-[11px] font-semibold">
-                  <Lock className="w-3 h-3" />
-                  <span>Evaluations locked</span>
-                </span>
-              )}
+                . Publish the event first to enable live check-in.
+              </span>
+            </div>
+          )}
 
-              <p className="text-xs text-gray-600 leading-relaxed pt-1">
-                {isEventCompleted
-                  ? 'Event is marked as completed and evaluations are live for attendees.'
-                  : !isEventPublished
-                  ? 'Event must be Published before attendance or evaluations can be managed.'
-                  : 'Keep evaluations hidden while your event is in progress.'}
-              </p>
+          {activeEvent && isEventCompleted && (
+            <div className="rounded-xl border border-[#C6DFCF] bg-[#F2F7F4] px-4 py-3 text-xs text-[#1D4B2C] flex items-center gap-2.5">
+              <CheckCircle2 className="w-4 h-4 text-[#1D4B2C] shrink-0" />
+              <span>
+                This event is marked as{' '}
+                <span className="font-bold">Completed</span>. Live attendance
+                check-in is closed, and post-event evaluations are{' '}
+                <span className="font-bold">
+                  {isEvaluationUnlocked ? 'unlocked' : 'locked'}
+                </span>
+                .
+              </span>
+            </div>
+          )}
+
+          <form
+            onSubmit={handleCheckInSubmit}
+            className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3"
+          >
+            <div className="relative flex-1">
+              <input
+                ref={scanInputRef}
+                type="text"
+                value={scanInput}
+                onChange={(e) => setScanInput(e.target.value)}
+                disabled={isCheckInDisabled || checkingIn}
+                placeholder={
+                  isEventCompleted
+                    ? 'Event completed — check-in closed'
+                    : !isEventPublished
+                    ? 'Publish event to enable check-in...'
+                    : 'Scan RFID tag or type DWCC ID (e.g., 2023-00142)...'
+                }
+                className="w-full h-12 pl-4 pr-11 rounded-xl border border-[#8BB89A] bg-white text-sm text-gray-900 placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-[#1D4B2C]/20 focus:border-[#1D4B2C] disabled:bg-gray-50 disabled:border-gray-200 disabled:text-gray-400"
+              />
+              <CornerDownLeft className="w-4 h-4 text-gray-400 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             </div>
 
-            <div className="space-y-2.5">
+            <button
+              type="submit"
+              disabled={
+                isCheckInDisabled || checkingIn || !scanInput.trim()
+              }
+              className="h-12 px-6 rounded-xl bg-[#1D4B2C] hover:bg-[#163B22] disabled:bg-gray-200 disabled:text-gray-400 text-white text-sm font-semibold transition-colors shrink-0 cursor-pointer disabled:cursor-not-allowed"
+            >
+              {checkingIn ? 'Checking in...' : 'Check in'}
+            </button>
+          </form>
+
+          {scanError && (
+            <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-700 flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-red-600" />
+              <span>{scanError}</span>
+            </div>
+          )}
+
+          {lastCheckInBanner && (
+            <div className="rounded-xl border border-[#C6DFCF] bg-[#F2F7F4] px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <CheckCircle2 className="w-5 h-5 text-[#1D4B2C] shrink-0" />
+                <div className="flex items-center gap-2 flex-wrap text-sm">
+                  <span className="font-bold text-gray-900">
+                    {lastCheckInBanner.fullName}
+                  </span>
+                  <span className="text-xs font-mono text-gray-500">
+                    {lastCheckInBanner.dwccId}
+                  </span>
+                  <span className="text-xs text-gray-500">
+                    · {lastCheckInBanner.courseYear}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 self-start sm:self-auto">
+                <span className="px-2.5 py-1 rounded-md bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-semibold">
+                  {lastCheckInBanner.masterlistStatus}
+                </span>
+                <span
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold ${
+                    lastCheckInBanner.isWalkIn
+                      ? 'bg-amber-100 text-amber-800'
+                      : 'bg-[#E1EFE6] text-[#1D4B2C]'
+                  }`}
+                >
+                  {lastCheckInBanner.isWalkIn
+                    ? 'Walk-in attendee'
+                    : 'Pre-registered'}
+                </span>
+              </div>
+            </div>
+          )}
+
+          {/* MASTERLIST & EVALUATION CONTROL FOOTER ROW */}
+          <div className="pt-4 border-t border-gray-100 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="flex items-center gap-2.5 text-xs text-gray-500 flex-wrap">
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  masterlistInfo.connected ? 'bg-[#1D4B2C]' : 'bg-gray-300'
+                }`}
+              />
+              <span>
+                Masterlist ({scopeSummaryLabel}):{' '}
+                <strong className="font-semibold text-gray-700">
+                  {masterlistInfo.studentCount.toLocaleString()} students
+                </strong>
+              </span>
+              <span>·</span>
+              <span>{masterlistInfo.updatedLabel}</span>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+              <span className="text-xs text-gray-500">
+                {!activeEvent
+                  ? 'Select an event to manage evaluations'
+                  : !canToggleEvaluation
+                  ? `Evaluations locked while event is ${activeEvent.approval_status}`
+                  : isEvaluationUnlocked
+                  ? 'Evaluations unlocked — students may submit feedback'
+                  : isEventCompleted
+                  ? 'Event completed — evaluations currently locked'
+                  : 'Unlocking marks event Completed and opens evaluations'}
+              </span>
+
               <button
                 type="button"
-                disabled={areActionsDisabled || unlockingEval}
-                onClick={handleUnlockEvaluations}
-                className="w-full py-3 px-4 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-bold leading-snug text-center transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+                onClick={handleToggleEvaluations}
+                disabled={togglingEval || !canToggleEvaluation}
+                className={`inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold border transition-colors shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                  isEvaluationUnlocked
+                    ? 'border-[#1D4B2C] bg-[#1D4B2C] text-white hover:bg-[#163B22]'
+                    : 'border-gray-200 bg-white text-gray-800 hover:bg-gray-50'
+                }`}
               >
-                {unlockingEval
-                  ? 'Completing & Unlocking...'
-                  : isEventCompleted
-                  ? 'Event Completed · Evaluations Live'
-                  : 'Finish Event & Unlock Evaluations'}
+                {isEvaluationUnlocked ? (
+                  <>
+                    <Unlock className="w-3.5 h-3.5" />
+                    <span>
+                      {togglingEval ? 'Updating...' : 'Evaluations unlocked'}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Lock className="w-3.5 h-3.5 text-gray-600" />
+                    <span>
+                      {togglingEval
+                        ? 'Unlocking...'
+                        : 'Unlock evaluations'}
+                    </span>
+                  </>
+                )}
               </button>
-
-              <p className="text-[11px] text-gray-400 leading-relaxed">
-                Marks the event as completed, ends check-in, and unlocks evaluations.
-              </p>
             </div>
-          </section>
-        </div>
+          </div>
 
-        {/* REAL-TIME ATTENDEE LOG TABLE */}
-        <section className="rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs space-y-5">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          {evalBanner && (
+            <div className="rounded-xl border border-[#C6DFCF] bg-[#F2F7F4] px-4 py-2.5 text-xs font-medium text-[#1D4B2C]">
+              {evalBanner}
+            </div>
+          )}
+        </section>
+
+        {/* REAL-TIME ATTENDEE LOG */}
+        <section className="rounded-2xl border border-gray-200/90 bg-white shadow-2xs overflow-hidden">
+          <div className="p-6 flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-gray-100">
             <div>
               <h2 className="text-base font-bold text-gray-900">
                 Real-Time Attendee Log
               </h2>
               <p className="text-xs text-gray-500 mt-0.5">
-                Latest check-ins appear first. All times are in PHT.
+                Live check-in stream for {activeEvent?.title || 'selected event'}{' '}
+                ({scopeSummaryLabel}). Most recent arrivals appear first.
               </p>
             </div>
 
-            <div className="flex items-center gap-3">
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#E1EFE6]/80 text-[#1D4B2C] text-[11px] font-semibold shrink-0">
-                <span className="w-1.5 h-1.5 rounded-full bg-[#1D4B2C]" />
-                <span>
-                  {isEventCompleted
-                    ? 'Completed'
-                    : isEventPublished
-                    ? 'Live'
-                    : 'Disabled'}
-                </span>
-              </span>
-
-              <div className="relative w-full sm:w-64">
-                <Search className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="text"
-                  disabled={areActionsDisabled}
                   value={logSearch}
                   onChange={(e) => setLogSearch(e.target.value)}
-                  placeholder="Search name or School ID"
-                  className="w-full pl-8 pr-3 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 placeholder:text-gray-400 focus:outline-none focus:border-[#1D4B2C] disabled:opacity-50 disabled:cursor-not-allowed"
+                  placeholder="Search name or ID..."
+                  className="h-9 pl-8 pr-3 rounded-lg border border-gray-200 bg-white text-xs text-gray-800 placeholder:text-gray-400 focus:outline-none focus:border-[#1D4B2C] w-full sm:w-48"
                 />
+              </div>
+
+              <div className="relative flex items-center">
+                <Filter className="w-3.5 h-3.5 text-gray-500 absolute left-3 pointer-events-none" />
+                <select
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value)}
+                  className="h-9 pl-8 pr-7 rounded-lg border border-gray-200 bg-white text-xs font-medium text-gray-700 focus:outline-none focus:border-[#1D4B2C] cursor-pointer appearance-none"
+                >
+                  <option value="all">All statuses</option>
+                  <option value="Pre-Registered Attendee">
+                    Pre-registered
+                  </option>
+                  <option value="Walk-in Attendee">Walk-in attendee</option>
+                </select>
               </div>
             </div>
           </div>
@@ -1143,94 +1389,77 @@ export default function Attendance() {
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="bg-[#FAFDFB] text-[11px] font-semibold text-gray-500 border-y border-gray-100">
-                  <th className="py-3 px-4">Student Name</th>
-                  <th className="py-3 px-3">School ID</th>
-                  <th className="py-3 px-3">
-                    <span className="inline-flex items-center gap-1">
-                      Check-In Time
-                      <ArrowDown className="w-3 h-3 text-gray-400" />
+                <tr className="border-b border-gray-100 bg-gray-50/50 text-[11px] font-semibold text-gray-400">
+                  <th className="py-3 px-6">Student</th>
+                  <th className="py-3 px-4">DWCC ID</th>
+                  <th className="py-3 px-4">Course &amp; Year</th>
+                  <th className="py-3 px-4">Status</th>
+                  <th className="py-3 px-6 text-right">
+                    <span className="inline-flex items-center justify-end gap-1 text-[#1D4B2C] font-bold">
+                      <span>Check-in time</span>
+                      <ArrowDown className="w-3 h-3" />
                     </span>
-                  </th>
-                  <th className="py-3 px-4">
-                    <div className="inline-flex items-center gap-1.5">
-                      <span>Status</span>
-                      <Filter className="w-3 h-3 text-gray-400" />
-                      <select
-                        disabled={areActionsDisabled}
-                        value={statusFilter}
-                        onChange={(e) => setStatusFilter(e.target.value)}
-                        className="ml-1 text-[11px] font-semibold text-gray-600 bg-transparent focus:outline-none cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-                        aria-label="Filter by attendee status"
-                      >
-                        <option value="all">(All)</option>
-                        <option value="Pre-Registered Attendee">
-                          Pre-Registered
-                        </option>
-                        <option value="Walk-in Attendee">Walk-In</option>
-                      </select>
-                    </div>
                   </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100 text-xs">
                 {loadingConsole ? (
                   <tr>
-                    <td colSpan="4" className="py-8 text-center text-gray-400">
-                      Loading live attendance log...
-                    </td>
-                  </tr>
-                ) : !isEventPublished && !isEventCompleted ? (
-                  <tr>
-                    <td colSpan="4" className="py-8 text-center text-gray-400">
-                      Attendance is disabled because this event is not Published yet.
+                    <td
+                      colSpan={5}
+                      className="py-10 px-6 text-center text-gray-400"
+                    >
+                      Loading attendance log...
                     </td>
                   </tr>
                 ) : filteredAttendanceLogs.length === 0 ? (
                   <tr>
-                    <td colSpan="4" className="py-8 text-center text-gray-400">
-                      No check-ins recorded yet for this event. Scan an RFID card or enter a DWCC ID above to begin.
+                    <td
+                      colSpan={5}
+                      className="py-10 px-6 text-center text-gray-400"
+                    >
+                      {attendanceLogs.length === 0
+                        ? 'No attendees checked in yet. Scan an RFID tag or enter a DWCC ID above.'
+                        : 'No matching attendee records found for the current filter.'}
                     </td>
                   </tr>
                 ) : (
-                  filteredAttendanceLogs.map((row, idx) => {
-                    const u = Array.isArray(row.users)
-                      ? row.users[0]
-                      : row.users;
-                    const fullName = u
-                      ? `${u.first_name} ${u.last_name}`
-                      : `Student #${row.student_id}`;
+                  filteredAttendanceLogs.map((log) => {
+                    const { fullName, dwccId, courseAndYear } =
+                      resolveAttendeeIdentity(
+                        log,
+                        masterlistInfo.entryByStudentId
+                      );
                     const isWalkIn =
-                      row.participant_type === 'Walk-in Attendee';
+                      log.participant_type === 'Walk-in Attendee';
 
                     return (
                       <tr
-                        key={row.attendance_id}
-                        className={
-                          idx === 0
-                            ? 'bg-[#E1EFE6]/45 transition-colors'
-                            : 'hover:bg-[#F7FAF8] transition-colors'
-                        }
+                        key={log.attendance_id}
+                        className="hover:bg-gray-50/70 transition-colors"
                       >
-                        <td className="py-3.5 px-4 font-bold text-gray-900">
+                        <td className="py-3.5 px-6 font-bold text-gray-900 whitespace-nowrap">
                           {fullName}
                         </td>
-                        <td className="py-3.5 px-3 font-mono text-gray-600">
-                          {u?.dwcc_id_number || '—'}
+                        <td className="py-3.5 px-4 font-mono text-gray-600 whitespace-nowrap">
+                          {dwccId}
                         </td>
-                        <td className="py-3.5 px-3 font-mono text-gray-600 whitespace-nowrap">
-                          {formatTimePHT(row.check_in_timestamp)}
+                        <td className="py-3.5 px-4 text-gray-600 whitespace-nowrap">
+                          {courseAndYear}
                         </td>
                         <td className="py-3.5 px-4 whitespace-nowrap">
-                          {isWalkIn ? (
-                            <span className="inline-flex items-center px-3 py-1 rounded-md bg-amber-50 text-amber-800 border border-amber-200/70 text-[11px] font-semibold">
-                              Walk-In
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center px-3 py-1 rounded-md bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-semibold">
-                              Pre-Registered
-                            </span>
-                          )}
+                          <span
+                            className={`inline-flex items-center px-2.5 py-0.5 rounded-md text-[11px] font-semibold ${
+                              isWalkIn
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-[#E1EFE6] text-[#1D4B2C]'
+                            }`}
+                          >
+                            {isWalkIn ? 'Walk-in attendee' : 'Pre-registered'}
+                          </span>
+                        </td>
+                        <td className="py-3.5 px-6 text-right font-mono text-gray-700 whitespace-nowrap">
+                          {formatTimePHT(log.check_in_timestamp)}
                         </td>
                       </tr>
                     );
@@ -1239,32 +1468,7 @@ export default function Attendance() {
               </tbody>
             </table>
           </div>
-
-          <div className="pt-1 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-gray-400">
-            <span>
-              Showing {filteredAttendanceLogs.length} of {totalCheckedIn}{' '}
-              {totalCheckedIn === 1 ? 'attendee' : 'attendees'}
-            </span>
-            <span>Auto-updating · Last check-in {latestCheckInTime}</span>
-          </div>
         </section>
-
-        {/* BOTTOM MASTERLIST CONNECTION FOOTER */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1 text-[11px]">
-          <div className="flex items-center gap-1.5 font-semibold text-[#1D4B2C]">
-            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-            <span>
-              {masterlistInfo.connected
-                ? 'Department masterlist connected'
-                : 'No department masterlist connected for this term'}
-            </span>
-          </div>
-
-          <span className="text-gray-400">
-            {masterlistInfo.studentCount.toLocaleString()} students ·{' '}
-            {scopeSummaryLabel} · {masterlistInfo.updatedLabel}
-          </span>
-        </div>
       </div>
     </SidebarLayout>
   );

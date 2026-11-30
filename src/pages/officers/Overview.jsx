@@ -1,43 +1,30 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  LayoutGrid,
   Users,
   Plus,
   CalendarDays,
-  Send,
   ClipboardCheck,
-  Bell,
   Clock,
   Calendar,
   CheckCircle2,
   ChevronRight,
   ArrowRight,
   Building2,
+    LayoutDashboard, CalendarCheck, ScanLine, ClipboardList,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 
 export const OFFICER_NAV_ITEMS = [
-  { label: 'Overview', to: '/officers/overview', icon: LayoutGrid },
-  { label: 'Student Masterlist', to: '/officers/masterlist', icon: Users },
-  { label: 'Events', to: '/officers/events', icon: CalendarDays },
-  {
-    label: 'Facility Requests & Schedule',
-    to: '/officers/facilities',
-    icon: CalendarDays,
-  },
-  {
-    label: 'Publish & Event Setup',
-    to: '/officers/publish-event',
-    icon: Send,
-  },
-  {
-    label: 'Attendance & Evaluation Control',
-    to: '/officers/attendance',
-    icon: ClipboardCheck,
-  },
+        { label: 'Overview', to: '/officers/overview', icon: LayoutDashboard },
+      { label: 'Student Masterlist', to: '/officers/masterlist', icon: Users },
+      { label: 'Events', to: '/officers/events', icon: CalendarCheck },
+      { label: 'Facility Schedule', to: '/officers/facilities', icon: Calendar, },
+      { label: 'Publish & Event Setup', to: '/officers/publish-event', icon: ScanLine, },
+      { label: 'Attendance', to: '/officers/attendance', icon: ClipboardCheck, },
+      { label: 'Evaluations', to: '/officers/evaluations', icon: ClipboardList },
 ];
 
 const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
@@ -145,7 +132,24 @@ function matchesAcademicTerm(
   return true;
 }
 
-export default function Overview() {
+function formatRelativePreviewTime(isoString) {
+  if (!isoString) return '';
+  const dt = new Date(isoString);
+  if (Number.isNaN(dt.getTime())) return '';
+  const diffSec = Math.floor((Date.now() - dt.getTime()) / 1000);
+  if (diffSec < 60) return 'Just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 7) return `${diffDay}d ago`;
+  return dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+}
+
+export default function Overview({
+  notificationsRoute = '/officers/notifications',
+}) {
   const { profile } = useAuth();
   const navigate = useNavigate();
 
@@ -652,15 +656,6 @@ export default function Overview() {
           ))}
         </select>
       </div>
-
-      <button
-        type="button"
-        onClick={() => navigate('/officers/facilities')}
-        className="relative p-2 rounded-xl text-[#1D4B2C]/80 hover:bg-[#F2F7F4] hover:text-[#1D4B2C] transition-colors ml-2"
-        aria-label="Notifications"
-      >
-        <Bell className="w-4 h-4" />
-      </button>
     </div>
   );
 
