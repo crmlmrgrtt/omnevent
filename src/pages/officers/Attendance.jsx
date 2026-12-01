@@ -161,6 +161,67 @@ function isPublishedStatus(status) {
   return PUBLISHED_STATUSES.has(String(status || '').trim().toLowerCase());
 }
 
+const PRE_REGISTERED_REG_STATUSES = new Set([
+  'registered',
+  'walk-in pre-added',
+]);
+
+function resolveAttendeeParticipantType(
+  log,
+  registrations = [],
+  explicitIsWalkIn = null
+) {
+  const rawType = String(log?.participant_type || '')
+    .trim()
+    .toLowerCase();
+
+  if (rawType.includes('walk-in') || rawType.includes('walk in')) {
+    return 'Walk-in Attendee';
+  }
+
+  const u = Array.isArray(log?.users) ? log.users[0] : log?.users;
+  const logStudentId = log?.student_id ?? u?.user_id ?? null;
+  const logDwccId = String(
+    log?.dwcc_id_number || u?.dwcc_id_number || ''
+  )
+    .trim()
+    .toLowerCase();
+
+  const matchedReg = (registrations || []).find((reg) => {
+    const regUser = Array.isArray(reg?.users) ? reg.users[0] : reg?.users;
+    const sameStudentId =
+      logStudentId != null &&
+      reg?.student_id != null &&
+      Number(reg.student_id) === Number(logStudentId);
+    const sameDwccId =
+      Boolean(logDwccId) &&
+      String(reg?.dwcc_id_number || regUser?.dwcc_id_number || '')
+        .trim()
+        .toLowerCase() === logDwccId;
+    return sameStudentId || sameDwccId;
+  });
+
+  if (matchedReg) {
+    const regStatus = String(matchedReg.registration_status || '')
+      .trim()
+      .toLowerCase();
+    if (PRE_REGISTERED_REG_STATUSES.has(regStatus)) {
+      return 'Pre-Registered Attendee';
+    }
+    return 'Walk-in Attendee';
+  }
+
+  if (typeof explicitIsWalkIn === 'boolean') {
+    return explicitIsWalkIn ? 'Walk-in Attendee' : 'Pre-Registered Attendee';
+  }
+
+  if (rawType.includes('pre-registered') || rawType.includes('pre registered')) {
+    return 'Pre-Registered Attendee';
+  }
+
+  return 'Walk-in Attendee';
+}
+
 function resolveAttendeeIdentity(log, masterlistMap) {
   const u = Array.isArray(log?.users) ? log.users[0] : log?.users;
   const dwccId = String(
@@ -737,6 +798,36 @@ export default function Attendance() {
         String(insertedLog?.fullname || '').trim() ||
         resolvedDwccId;
 
+      const explicitWalkIn =
+        typeof result?.isWalkIn === 'boolean' ? result.isWalkIn : null;
+
+      const candidateLog = {
+        ...(insertedLog || {}),
+        attendance_id: insertedLog?.attendance_id || `temp-${Date.now()}`,
+        event_id: selectedEventId,
+        student_id: studentUser?.user_id ?? insertedLog?.student_id ?? null,
+        dwcc_id_number: resolvedDwccId,
+        fullname: displayFullName,
+        course_and_year: courseYearLabel,
+        participant_type:
+          insertedLog?.participant_type ||
+          (explicitWalkIn === true
+            ? 'Walk-in Attendee'
+            : explicitWalkIn === false
+            ? 'Pre-Registered Attendee'
+            : 'Walk-in Attendee'),
+        check_in_timestamp:
+          insertedLog?.check_in_timestamp || new Date().toISOString(),
+        masterlist_entry: masterlistMatch,
+      };
+
+      const resolvedParticipantType = resolveAttendeeParticipantType(
+        candidateLog,
+        registrations,
+        explicitWalkIn
+      );
+      const isWalkInCheckIn = resolvedParticipantType === 'Walk-in Attendee';
+
       setLastCheckInBanner({
         fullName: displayFullName,
         dwccId: resolvedDwccId,
@@ -744,23 +835,12 @@ export default function Attendance() {
         masterlistStatus: masterlistMatch
           ? 'Masterlist matched'
           : 'Verified account',
-        isWalkIn: Boolean(result?.isWalkIn),
+        isWalkIn: isWalkInCheckIn,
       });
 
       const optimisticLog = {
-        ...(insertedLog || {}),
-        attendance_id: insertedLog?.attendance_id || `temp-${Date.now()}`,
-        event_id: selectedEventId,
-        student_id: studentUser?.user_id ?? null,
-        dwcc_id_number: resolvedDwccId,
-        fullname: displayFullName,
-        course_and_year: courseYearLabel,
-        participant_type: result?.isWalkIn
-          ? 'Walk-in Attendee'
-          : 'Pre-Registered Attendee',
-        check_in_timestamp:
-          insertedLog?.check_in_timestamp || new Date().toISOString(),
-        masterlist_entry: masterlistMatch,
+        ...candidateLog,
+        participant_type: resolvedParticipantType,
       };
 
       setAttendanceLogs((prev) => [optimisticLog, ...prev]);
@@ -837,27 +917,43 @@ export default function Attendance() {
   // Computed KPI Metrics
   const preRegisteredOnlyCount = useMemo(
     () =>
-      registrations.filter((r) => r.registration_status === 'Registered')
-        .length,
+      registrations.filter((r) =>
+        PRE_REGISTERED_REG_STATUSES.has(
+          String(r?.registration_status || '').trim().toLowerCase()
+        )
+      ).length,
     [registrations]
+  );
+
+  const normalizedAttendanceLogs = useMemo(
+    () =>
+      attendanceLogs.map((log) => ({
+        ...log,
+        resolved_participant_type: resolveAttendeeParticipantType(
+          log,
+          registrations
+        ),
+      })),
+    [attendanceLogs, registrations]
   );
 
   const checkedInPreRegCount = useMemo(
     () =>
-      attendanceLogs.filter(
-        (a) => a.participant_type === 'Pre-Registered Attendee'
+      normalizedAttendanceLogs.filter(
+        (a) => a.resolved_participant_type === 'Pre-Registered Attendee'
       ).length,
-    [attendanceLogs]
+    [normalizedAttendanceLogs]
   );
 
   const checkedInWalkInCount = useMemo(
     () =>
-      attendanceLogs.filter((a) => a.participant_type === 'Walk-in Attendee')
-        .length,
-    [attendanceLogs]
+      normalizedAttendanceLogs.filter(
+        (a) => a.resolved_participant_type === 'Walk-in Attendee'
+      ).length,
+    [normalizedAttendanceLogs]
   );
 
-  const totalCheckedIn = attendanceLogs.length;
+  const totalCheckedIn = normalizedAttendanceLogs.length;
   const notYetArrivedCount = Math.max(
     0,
     preRegisteredOnlyCount - checkedInPreRegCount
@@ -889,8 +985,11 @@ export default function Attendance() {
   // Filtered Real-Time Attendee Log Rows
   const filteredAttendanceLogs = useMemo(() => {
     const q = logSearch.trim().toLowerCase();
-    return attendanceLogs.filter((log) => {
-      if (statusFilter !== 'all' && log.participant_type !== statusFilter) {
+    return normalizedAttendanceLogs.filter((log) => {
+      if (
+        statusFilter !== 'all' &&
+        log.resolved_participant_type !== statusFilter
+      ) {
         return false;
       }
       if (!q) return true;
@@ -902,11 +1001,16 @@ export default function Attendance() {
         fullName.toLowerCase().includes(q) || dwccId.toLowerCase().includes(q)
       );
     });
-  }, [attendanceLogs, statusFilter, logSearch, masterlistInfo.entryByStudentId]);
+  }, [
+    normalizedAttendanceLogs,
+    statusFilter,
+    logSearch,
+    masterlistInfo.entryByStudentId,
+  ]);
 
   const latestCheckInTime =
-    attendanceLogs.length > 0
-      ? formatTimePHT(attendanceLogs[0].check_in_timestamp)
+    normalizedAttendanceLogs.length > 0
+      ? formatTimePHT(normalizedAttendanceLogs[0].check_in_timestamp)
       : '—';
 
   const headerSelectors = (
@@ -1431,7 +1535,7 @@ export default function Attendance() {
                         masterlistInfo.entryByStudentId
                       );
                     const isWalkIn =
-                      log.participant_type === 'Walk-in Attendee';
+                      log.resolved_participant_type === 'Walk-in Attendee';
 
                     return (
                       <tr

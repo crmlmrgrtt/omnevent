@@ -33,9 +33,10 @@ const DEFAULT_RETENTION_ROWS = [
 ];
 
 const DEFAULT_ROLE_ROWS = [
-  { role: 'Department Adviser', active: 0, inactive: 0 },
-  { role: 'Department Officer', active: 0, inactive: 0 },
-  { role: 'Student', active: 0, inactive: 0 },
+  { role: 'ISSO System Admin', active: 0, inactive: 0, total: 0 },
+  { role: 'Department Adviser', active: 0, inactive: 0, total: 0 },
+  { role: 'Department Officer', active: 0, inactive: 0, total: 0 },
+  { role: 'Student', active: 0, inactive: 0, total: 0 },
 ];
 
 function isIssoSystemAdmin(profile) {
@@ -50,6 +51,51 @@ function isIssoSystemAdmin(profile) {
     roleName === 'isso admin' ||
     roleName === 'system admin'
   );
+}
+
+function normalizeRoleSummaryRows(payload) {
+  // Prefer structured accountSummary.byRole if present from getIssoOverviewData
+  const byRole = payload?.accountSummary?.byRole;
+  if (Array.isArray(byRole) && byRole.length > 0) {
+    return byRole.map((item) => {
+      const roleLabel =
+        item.role_name || item.role || item.roleName || 'Unassigned';
+      const active =
+        item.active !== undefined ? Number(item.active || 0) : Number(item.count || 0);
+      const inactive =
+        item.inactive !== undefined ? Number(item.inactive || 0) : 0;
+      const total =
+        item.total !== undefined
+          ? Number(item.total || 0)
+          : item.count !== undefined
+            ? Number(item.count || 0)
+            : active + inactive;
+
+      return {
+        role: roleLabel,
+        active,
+        inactive,
+        total,
+      };
+    });
+  }
+
+  // Fallback to payload.roleSummary if provided
+  if (Array.isArray(payload?.roleSummary) && payload.roleSummary.length > 0) {
+    return payload.roleSummary.map((r) => {
+      const active = Number(r.active || 0);
+      const inactive = Number(r.inactive || 0);
+      return {
+        role: r.role || r.role_name || 'Unassigned',
+        active,
+        inactive,
+        total: r.total !== undefined ? Number(r.total || 0) : active + inactive,
+      };
+    });
+  }
+
+  // Never dump global account totals into a single role when per-role counts are absent
+  return DEFAULT_ROLE_ROWS.map((r) => ({ ...r }));
 }
 
 function formatCompactTime(ts) {
@@ -315,19 +361,7 @@ export default function Overview({
       if (payload) {
         const activeTotal = Number(payload.activeAccountsCount ?? 0);
         const totalAccounts = Number(payload.totalAccountsCount ?? 0);
-
-        const derivedRoleRows =
-          Array.isArray(payload.roleSummary) && payload.roleSummary.length > 0
-            ? payload.roleSummary
-            : DEFAULT_ROLE_ROWS.map((r) =>
-                r.role === 'Student'
-                  ? {
-                      ...r,
-                      active: activeTotal,
-                      inactive: Math.max(totalAccounts - activeTotal, 0),
-                    }
-                  : r
-              );
+        const derivedRoleRows = normalizeRoleSummaryRows(payload);
 
         setOverviewData((prev) => ({
           ...prev,
@@ -744,10 +778,17 @@ export default function Overview({
               </div>
             </section>
 
-            {/* Account Summary Table */}
+            {/* Account Summary Table (By Role) */}
             <section className="rounded-xl border border-gray-200/85 bg-white p-5 sm:p-6">
               <div className="flex items-center justify-between gap-3 mb-4">
-                <h2 className="text-base font-semibold text-gray-900">Account summary</h2>
+                <div>
+                  <h2 className="text-base font-semibold text-gray-900">
+                    Account summary by role
+                  </h2>
+                  <p className="text-xs text-gray-400 mt-0.5">
+                    Distribution of active and inactive accounts across roles
+                  </p>
+                </div>
                 <span className="text-xs text-gray-400 tabular-nums">
                   {loading
                     ? '—'
@@ -762,22 +803,35 @@ export default function Overview({
                       <th className="py-2 pr-3 font-medium text-left">Role</th>
                       <th className="py-2 px-2 font-medium text-right">Active</th>
                       <th className="py-2 px-2 font-medium text-right">Inactive</th>
+                      <th className="py-2 pl-2 font-medium text-right">Total</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100">
-                    {overviewData.roleSummary.map((row) => (
-                      <tr key={row.role} className="text-gray-700">
-                        <td className="py-2.5 pr-3 font-medium text-gray-800">
-                          {row.role}
-                        </td>
-                        <td className="py-2.5 px-2 tabular-nums text-right">
-                          {loading ? '—' : Number(row.active || 0).toLocaleString()}
-                        </td>
-                        <td className="py-2.5 px-2 text-gray-500 tabular-nums text-right">
-                          {loading ? '—' : Number(row.inactive || 0).toLocaleString()}
-                        </td>
-                      </tr>
-                    ))}
+                    {overviewData.roleSummary.map((row) => {
+                      const activeNum = Number(row.active || 0);
+                      const inactiveNum = Number(row.inactive || 0);
+                      const roleTotal =
+                        row.total !== undefined
+                          ? Number(row.total || 0)
+                          : activeNum + inactiveNum;
+
+                      return (
+                        <tr key={row.role} className="text-gray-700">
+                          <td className="py-2.5 pr-3 font-medium text-gray-800">
+                            {row.role}
+                          </td>
+                          <td className="py-2.5 px-2 tabular-nums text-right text-emerald-700 font-medium">
+                            {loading ? '—' : activeNum.toLocaleString()}
+                          </td>
+                          <td className="py-2.5 px-2 text-gray-500 tabular-nums text-right">
+                            {loading ? '—' : inactiveNum.toLocaleString()}
+                          </td>
+                          <td className="py-2.5 pl-2 font-semibold text-gray-900 tabular-nums text-right">
+                            {loading ? '—' : roleTotal.toLocaleString()}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -1128,4 +1182,4 @@ export default function Overview({
       </div>
     </SidebarLayout>
   );
-}
+} 

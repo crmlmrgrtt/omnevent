@@ -23,6 +23,70 @@ const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
 const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
 const DEFAULT_SEMESTERS = ['1st Semester', '2nd Semester', 'Summer'];
 
+const PENDING_STATUSES = new Set([
+    'pending',
+    'pending queue',
+    'pending review',
+]);
+
+const CANCELLED_STATUSES = new Set([
+    'cancelled',
+    'canceled',
+]);
+
+const STATUS_COLOR_STYLES = {
+    Published: {
+        badge: 'bg-emerald-50 text-emerald-800 border border-emerald-200',
+        dot: 'bg-emerald-600',
+        activeTab: 'bg-emerald-50 text-emerald-800 border border-emerald-200',
+    },
+    Approved: {
+        badge: 'bg-[#E1EFE6] text-[#1D4B2C] border border-[#C6DFCF]',
+        dot: 'bg-[#1D4B2C]',
+        activeTab: 'bg-[#E1EFE6] text-[#1D4B2C] border border-[#C6DFCF]',
+    },
+    'Project Proposal Approved': {
+        badge: 'bg-teal-50 text-teal-800 border border-teal-200',
+        dot: 'bg-teal-600',
+        activeTab: 'bg-teal-50 text-teal-800 border border-teal-200',
+    },
+    Pending: {
+        badge: 'bg-amber-50 text-amber-800 border border-amber-200',
+        dot: 'bg-amber-500',
+        activeTab: 'bg-amber-50 text-amber-800 border border-amber-200',
+    },
+    Completed: {
+        badge: 'bg-sky-50 text-sky-800 border border-sky-200',
+        dot: 'bg-sky-600',
+        activeTab: 'bg-sky-50 text-sky-800 border border-sky-200',
+    },
+    Rejected: {
+        badge: 'bg-red-50 text-red-700 border border-red-200',
+        dot: 'bg-red-600',
+        activeTab: 'bg-red-50 text-red-700 border border-red-200',
+    },
+    Cancelled: {
+        badge: 'bg-rose-50 text-rose-800 border border-rose-200',
+        dot: 'bg-rose-600',
+        activeTab: 'bg-rose-50 text-rose-800 border border-rose-200',
+    },
+    Draft: {
+        badge: 'bg-gray-100 text-gray-700 border border-gray-200',
+        dot: 'bg-gray-500',
+        activeTab: 'bg-gray-100 text-gray-800 border border-gray-200',
+    },
+};
+
+const DEFAULT_STATUS_STYLE = {
+    badge: 'bg-gray-100 text-gray-700 border border-gray-200',
+    dot: 'bg-gray-500',
+    activeTab: 'bg-[#E1EFE6] text-[#1D4B2C] border border-[#C6DFCF]',
+};
+
+function getStatusColor(status) {
+    return STATUS_COLOR_STYLES[status] || DEFAULT_STATUS_STYLE;
+}
+
 function normalizeSchoolYear(sy = '') {
     return String(sy || '')
         .replace(/\s*[–—-]\s*/g, '-')
@@ -182,27 +246,24 @@ function extractCancellationReason(ev, logs = []) {
     return '';
 }
 
-function resolveEventWorkflowStatus(ev, isPublished, logs = []) {
-    const raw = String(ev?.approval_status || 'Pending').trim();
+/**
+ * Returns the exact status stored on events.approval_status in the database,
+ * normalizing only spelling variants ('Canceled' -> 'Cancelled', 'Declined' -> 'Rejected').
+ */
+function resolveExactDbStatus(ev) {
+    const raw = String(ev?.approval_status ?? '').trim();
+    if (!raw) return 'Pending';
+
     const lower = raw.toLowerCase();
+    if (CANCELLED_STATUSES.has(lower)) return 'Cancelled';
+    if (lower === 'rejected' || lower === 'declined') return 'Rejected';
+    if (PENDING_STATUSES.has(lower)) return 'Pending';
+    if (lower === 'project proposal approved') return 'Project Proposal Approved';
+    if (lower === 'approved') return 'Approved';
+    if (lower === 'published') return 'Published';
+    if (lower === 'completed') return 'Completed';
+    if (lower === 'draft') return 'Draft';
 
-    const hasDeptCancelLog = (logs || []).some((log) => {
-        const text = String(log?.action_performed || '');
-        return (
-            text === `EVENT_CANCELLED_BY_DEPT|${ev?.event_id}` ||
-            text.startsWith(`EVENT_CANCELLED_BY_DEPT|${ev?.event_id}|`)
-        );
-    });
-
-    if (lower === 'cancelled' || lower === 'canceled' || hasDeptCancelLog) {
-        return 'Cancelled';
-    }
-    if (lower === 'rejected') {
-        return 'Rejected';
-    }
-    if (isPublished) {
-        return 'Published';
-    }
     return raw;
 }
 
@@ -262,7 +323,7 @@ export default function Events() {
     const [actionError, setActionError] = useState('');
 
     // Filters
-    const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'Published' | 'Approved' | 'Pending' | 'Rejected' | 'Cancelled'
+    const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'Published' | 'Approved' | 'Project Proposal Approved' | 'Pending' | 'Completed' | 'Rejected' | 'Cancelled'
     const [searchQuery, setSearchQuery] = useState('');
 
     const departmentName =
@@ -361,19 +422,14 @@ export default function Events() {
                 semester: targetSem || undefined,
             });
 
-            const deptEvents = Array.isArray(payload?.events) ? payload.events : [];
-            const pubLogs = Array.isArray(payload?.publishedLogs)
-                ? payload.publishedLogs
+            const data = payload?.data || payload || {};
+            const deptEvents = Array.isArray(data?.events) ? data.events : [];
+            const pubLogs = Array.isArray(data?.publishedLogs)
+                ? data.publishedLogs
                 : [];
-            const allLogs = Array.isArray(payload?.auditLogs)
-                ? payload.auditLogs
+            const allLogs = Array.isArray(data?.auditLogs)
+                ? data.auditLogs
                 : pubLogs;
-
-            const publishedSet = new Set();
-            pubLogs.forEach((log) => {
-                const parts = String(log.action_performed || '').split('|');
-                if (parts[1]) publishedSet.add(parts[1]);
-            });
 
             const mapped = deptEvents.map((ev) => {
                 const clearances = Array.isArray(ev.facility_clearances)
@@ -382,14 +438,15 @@ export default function Events() {
                         ? [ev.facility_clearances]
                         : [];
                 const primaryFc =
-                    clearances.find((c) => c.clearance_status === 'Approved') ||
+                    clearances.find(
+                        (c) => String(c.clearance_status || '').toLowerCase() === 'approved'
+                    ) ||
                     clearances[0] ||
                     null;
                 const venueObj = Array.isArray(primaryFc?.venues)
                     ? primaryFc.venues[0]
                     : primaryFc?.venues;
 
-                const isPublished = publishedSet.has(String(ev.event_id));
                 const regCount = (ev.event_registrations || []).filter((r) =>
                     ['Registered', 'Walk-In Pre-Added'].includes(r.registration_status)
                 ).length;
@@ -398,13 +455,15 @@ export default function Events() {
                 const anchorDate =
                     primaryFc?.event_date || ev.registration_deadline || ev.created_at || null;
 
-                const displayStatus = resolveEventWorkflowStatus(ev, isPublished, allLogs);
+                // Exact status from database column events.approval_status
+                const dbStatus = resolveExactDbStatus(ev);
+                const isPublished = dbStatus === 'Published';
                 const rejectionReason =
-                    displayStatus === 'Rejected'
+                    dbStatus === 'Rejected'
                         ? extractRejectionReason(ev, allLogs)
                         : '';
                 const cancellationReason =
-                    displayStatus === 'Cancelled'
+                    dbStatus === 'Cancelled'
                         ? extractCancellationReason(ev, allLogs)
                         : '';
 
@@ -419,7 +478,8 @@ export default function Events() {
                     attCount,
                     isPublished,
                     anchorDate,
-                    displayStatus,
+                    dbStatus,
+                    displayStatus: dbStatus,
                     rejectionReason,
                     cancellationReason,
                 };
@@ -481,26 +541,11 @@ export default function Events() {
         [events, schoolYear, semester]
     );
 
-    // Filter by Status Pill & Search Query (Rejected and Cancelled are strictly separate)
+    // Filter by Status Pill & Search Query using exact database status
     const filteredEvents = useMemo(() => {
         const q = searchQuery.trim().toLowerCase();
         return semesterScopedEvents.filter((ev) => {
-            if (statusFilter === 'Published' && ev.displayStatus !== 'Published') {
-                return false;
-            }
-            if (statusFilter === 'Approved' && ev.displayStatus !== 'Approved') {
-                return false;
-            }
-            if (
-                statusFilter === 'Pending' &&
-                !['Pending', 'Pending Queue', 'Pending Review'].includes(ev.displayStatus)
-            ) {
-                return false;
-            }
-            if (statusFilter === 'Rejected' && ev.displayStatus !== 'Rejected') {
-                return false;
-            }
-            if (statusFilter === 'Cancelled' && ev.displayStatus !== 'Cancelled') {
+            if (statusFilter !== 'all' && ev.dbStatus !== statusFilter) {
                 return false;
             }
 
@@ -510,6 +555,7 @@ export default function Events() {
                 ev.title.toLowerCase().includes(q) ||
                 String(ev.event_id).toLowerCase().includes(q) ||
                 ev.venueName.toLowerCase().includes(q) ||
+                ev.dbStatus.toLowerCase().includes(q) ||
                 feeInfo.label.toLowerCase().includes(q) ||
                 (feeInfo.isPaid ? 'paid' : 'free').includes(q) ||
                 (ev.rejectionReason || '').toLowerCase().includes(q) ||
@@ -518,33 +564,33 @@ export default function Events() {
         });
     }, [semesterScopedEvents, statusFilter, searchQuery]);
 
-    // Semester KPI & Filter Tab Counts
+    // Semester KPI & Filter Tab Counts based on exact database status
     const kpiCounts = useMemo(() => {
         let published = 0;
         let approved = 0;
+        let proposalApproved = 0;
         let pending = 0;
+        let completed = 0;
         let rejected = 0;
         let cancelled = 0;
 
         semesterScopedEvents.forEach((ev) => {
-            if (ev.displayStatus === 'Published') published += 1;
-            else if (ev.displayStatus === 'Approved') approved += 1;
-            else if (
-                ['Pending', 'Pending Queue', 'Pending Review'].includes(ev.displayStatus)
-            ) {
-                pending += 1;
-            } else if (ev.displayStatus === 'Rejected') {
-                rejected += 1;
-            } else if (ev.displayStatus === 'Cancelled') {
-                cancelled += 1;
-            }
+            if (ev.dbStatus === 'Published') published += 1;
+            else if (ev.dbStatus === 'Approved') approved += 1;
+            else if (ev.dbStatus === 'Project Proposal Approved') proposalApproved += 1;
+            else if (ev.dbStatus === 'Pending') pending += 1;
+            else if (ev.dbStatus === 'Completed') completed += 1;
+            else if (ev.dbStatus === 'Rejected') rejected += 1;
+            else if (ev.dbStatus === 'Cancelled') cancelled += 1;
         });
 
         return {
             total: semesterScopedEvents.length,
             published,
             approved,
+            proposalApproved,
             pending,
+            completed,
             rejected,
             cancelled,
         };
@@ -588,24 +634,7 @@ export default function Events() {
         }
     };
 
-    const getStatusBadgeStyle = (status) => {
-        switch (status) {
-            case 'Published':
-                return 'bg-[#E1EFE6] text-[#1D4B2C] border border-[#C6DFCF]';
-            case 'Approved':
-                return 'bg-[#F2F7F4] text-[#1D4B2C] border border-[#C6DFCF]';
-            case 'Pending':
-            case 'Pending Queue':
-            case 'Pending Review':
-                return 'bg-amber-50 text-amber-800 border border-amber-200/80';
-            case 'Rejected':
-                return 'bg-red-50 text-red-700 border border-red-200/80';
-            case 'Cancelled':
-                return 'bg-rose-50/80 text-rose-800 border border-rose-200/80';
-            default:
-                return 'bg-gray-100 text-gray-600 border border-gray-200/80';
-        }
-    };
+    const getStatusBadgeStyle = (status) => getStatusColor(status).badge;
 
     const scopeSummaryLabel = useMemo(() => {
         const syPart = schoolYear
@@ -656,6 +685,21 @@ export default function Events() {
             </div>
         </div>
     );
+
+    const filterTabs = [
+        { id: 'all', label: `All (${kpiCounts.total})`, statusKey: null },
+        { id: 'Published', label: `Published (${kpiCounts.published})`, statusKey: 'Published' },
+        { id: 'Approved', label: `Approved (${kpiCounts.approved})`, statusKey: 'Approved' },
+        {
+            id: 'Project Proposal Approved',
+            label: `Proposal Approved (${kpiCounts.proposalApproved})`,
+            statusKey: 'Project Proposal Approved',
+        },
+        { id: 'Pending', label: `Pending (${kpiCounts.pending})`, statusKey: 'Pending' },
+        { id: 'Completed', label: `Completed (${kpiCounts.completed})`, statusKey: 'Completed' },
+        { id: 'Rejected', label: `Rejected (${kpiCounts.rejected})`, statusKey: 'Rejected' },
+        { id: 'Cancelled', label: `Cancelled (${kpiCounts.cancelled})`, statusKey: 'Cancelled' },
+    ];
 
     return (
         <SidebarLayout
@@ -709,14 +753,14 @@ export default function Events() {
                         </div>
                     </div>
 
-                    <div className="rounded-2xl border border-[#C6DFCF]/70 bg-white p-5 shadow-2xs flex items-center justify-between">
+                    <div className="rounded-2xl border border-emerald-200/80 bg-white p-5 shadow-2xs flex items-center justify-between">
                         <div>
                             <p className="text-xs font-medium text-gray-500">Published Live</p>
-                            <p className="text-2xl font-bold text-[#1D4B2C] mt-1">
+                            <p className="text-2xl font-bold text-emerald-700 mt-1">
                                 {loading ? '—' : kpiCounts.published}
                             </p>
                         </div>
-                        <div className="w-9 h-9 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center">
+                        <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200/70 flex items-center justify-center">
                             <CheckCircle2 className="w-4 h-4" />
                         </div>
                     </div>
@@ -724,23 +768,23 @@ export default function Events() {
                     <div className="rounded-2xl border border-[#C6DFCF]/70 bg-white p-5 shadow-2xs flex items-center justify-between">
                         <div>
                             <p className="text-xs font-medium text-gray-500">Ready to Publish</p>
-                            <p className="text-2xl font-bold text-gray-900 mt-1">
+                            <p className="text-2xl font-bold text-[#1D4B2C] mt-1">
                                 {loading ? '—' : kpiCounts.approved}
                             </p>
                         </div>
-                        <div className="w-9 h-9 rounded-xl bg-[#F2F7F4] text-[#1D4B2C] border border-[#C6DFCF]/60 flex items-center justify-center">
+                        <div className="w-9 h-9 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] border border-[#C6DFCF]/60 flex items-center justify-center">
                             <ArrowUpRight className="w-4 h-4" />
                         </div>
                     </div>
 
-                    <div className="rounded-2xl border border-[#C6DFCF]/70 bg-white p-5 shadow-2xs flex items-center justify-between">
+                    <div className="rounded-2xl border border-amber-200/80 bg-white p-5 shadow-2xs flex items-center justify-between">
                         <div>
                             <p className="text-xs font-medium text-gray-500">Pending Approval</p>
-                            <p className="text-2xl font-bold text-gray-900 mt-1">
+                            <p className="text-2xl font-bold text-amber-700 mt-1">
                                 {loading ? '—' : kpiCounts.pending}
                             </p>
                         </div>
-                        <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-700 flex items-center justify-center">
+                        <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-700 border border-amber-200/70 flex items-center justify-center">
                             <Clock className="w-4 h-4" />
                         </div>
                     </div>
@@ -751,26 +795,34 @@ export default function Events() {
                     {/* Filter Tabs + Search */}
                     <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-[#E1EFE6]">
                         <div className="flex items-center gap-2 flex-wrap">
-                            {[
-                                { id: 'all', label: `All (${kpiCounts.total})` },
-                                { id: 'Published', label: `Published (${kpiCounts.published})` },
-                                { id: 'Approved', label: `Approved (${kpiCounts.approved})` },
-                                { id: 'Pending', label: `Pending (${kpiCounts.pending})` },
-                                { id: 'Rejected', label: `Rejected (${kpiCounts.rejected})` },
-                                { id: 'Cancelled', label: `Cancelled (${kpiCounts.cancelled})` },
-                            ].map((tab) => (
-                                <button
-                                    key={tab.id}
-                                    type="button"
-                                    onClick={() => setStatusFilter(tab.id)}
-                                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${statusFilter === tab.id
-                                            ? 'bg-[#E1EFE6] text-[#1D4B2C] border border-[#C6DFCF]'
-                                            : 'text-gray-500 hover:bg-[#F2F7F4] hover:text-[#1D4B2C]'
+                            {filterTabs.map((tab) => {
+                                const isActive = statusFilter === tab.id;
+                                const colorSpec = tab.statusKey
+                                    ? getStatusColor(tab.statusKey)
+                                    : null;
+
+                                return (
+                                    <button
+                                        key={tab.id}
+                                        type="button"
+                                        onClick={() => setStatusFilter(tab.id)}
+                                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                                            isActive
+                                                ? colorSpec
+                                                    ? colorSpec.activeTab
+                                                    : 'bg-[#E1EFE6] text-[#1D4B2C] border border-[#C6DFCF]'
+                                                : 'text-gray-500 hover:bg-[#F2F7F4] hover:text-[#1D4B2C] border border-transparent'
                                         }`}
-                                >
-                                    {tab.label}
-                                </button>
-                            ))}
+                                    >
+                                        {colorSpec && (
+                                            <span
+                                                className={`w-1.5 h-1.5 rounded-full shrink-0 ${colorSpec.dot}`}
+                                            />
+                                        )}
+                                        <span>{tab.label}</span>
+                                    </button>
+                                );
+                            })}
                         </div>
 
                         <div className="relative w-full md:w-64">
@@ -823,9 +875,11 @@ export default function Events() {
                                 ) : (
                                     filteredEvents.map((ev) => {
                                         const feeInfo = formatFeeBadge(ev);
+                                        const statusStyle = getStatusColor(ev.dbStatus);
                                         const canCancel =
-                                            ev.displayStatus !== 'Rejected' &&
-                                            ev.displayStatus !== 'Cancelled';
+                                            ev.dbStatus !== 'Rejected' &&
+                                            ev.dbStatus !== 'Cancelled' &&
+                                            ev.dbStatus !== 'Completed';
 
                                         return (
                                             <tr
@@ -837,13 +891,13 @@ export default function Events() {
                                                     <p className="text-[11px] font-mono text-gray-400 mt-0.5">
                                                         {ev.event_id} · {ev.audience_scope}
                                                     </p>
-                                                    {ev.displayStatus === 'Rejected' && (
+                                                    {ev.dbStatus === 'Rejected' && (
                                                         <div className="mt-2 rounded-lg border border-red-200 bg-red-50/90 px-2.5 py-1.5 text-[11px] text-red-800 max-w-md">
                                                             <span className="font-semibold">Admin Rejection Reason: </span>
                                                             <span>{ev.rejectionReason}</span>
                                                         </div>
                                                     )}
-                                                    {ev.displayStatus === 'Cancelled' && (
+                                                    {ev.dbStatus === 'Cancelled' && (
                                                         <div className="mt-2 rounded-lg border border-rose-200/80 bg-rose-50/70 px-2.5 py-1.5 text-[11px] text-rose-900 max-w-md">
                                                             <span className="font-semibold">Cancelled by Department</span>
                                                             {ev.cancellationReason ? ` · ${ev.cancellationReason}` : ''}
@@ -899,21 +953,24 @@ export default function Events() {
 
                                                 <td className="py-4 px-3 whitespace-nowrap">
                                                     <span
-                                                        className={`inline-flex items-center px-2.5 py-1 rounded-md text-[11px] font-semibold ${getStatusBadgeStyle(
-                                                            ev.displayStatus
+                                                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold ${getStatusBadgeStyle(
+                                                            ev.dbStatus
                                                         )}`}
                                                     >
-                                                        {ev.displayStatus}
+                                                        <span
+                                                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${statusStyle.dot}`}
+                                                        />
+                                                        <span>{ev.dbStatus}</span>
                                                     </span>
                                                 </td>
 
                                                 <td className="py-4 px-4 text-right whitespace-nowrap">
                                                     <div className="inline-flex items-center gap-2">
-                                                        {ev.isPublished && ev.displayStatus === 'Published' ? (
+                                                        {ev.dbStatus === 'Published' ? (
                                                             <button
                                                                 type="button"
                                                                 onClick={() => navigate('/officers/attendance')}
-                                                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-[11px] font-semibold transition-colors"
+                                                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-semibold transition-colors"
                                                             >
                                                                 <ClipboardCheck className="w-3.5 h-3.5" />
                                                                 <span>Attendance</span>
@@ -921,14 +978,12 @@ export default function Events() {
                                                         ) : (
                                                             <button
                                                                 type="button"
-                                                                disabled={ev.approval_status !== 'Approved' || !canCancel}
+                                                                disabled={ev.dbStatus !== 'Approved'}
                                                                 onClick={() => navigate('/officers/publish-event')}
                                                                 title={
-                                                                    !canCancel
-                                                                        ? `Setup unavailable for ${ev.displayStatus.toLowerCase()} events`
-                                                                        : ev.approval_status !== 'Approved'
-                                                                            ? 'Setup is locked because this event is not yet Approved'
-                                                                            : 'Configure event setup'
+                                                                    ev.dbStatus !== 'Approved'
+                                                                        ? `Setup is locked because event status is ${ev.dbStatus}`
+                                                                        : 'Configure event setup'
                                                                 }
                                                                 className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-[#C6DFCF] bg-[#FAFDFB] hover:bg-[#E1EFE6]/60 hover:border-[#1D4B2C] text-[#1D4B2C] text-[11px] font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed disabled:hover:border-[#C6DFCF] disabled:hover:bg-[#FAFDFB]"
                                                             >

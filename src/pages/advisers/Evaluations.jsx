@@ -424,21 +424,6 @@ export default function AdviserEvaluations() {
               : []
           );
           setComments(nextComments);
-
-          if (notifyOnAction && profile?.user_id) {
-            const eventTitle = candidateEvent.title || candidateEvent.event_id;
-            await dispatchNotification({
-              userId: profile.user_id,
-              title: 'Department Evaluation Reviewed',
-              messageBody:
-                actionNote ||
-                `Loaded evaluation results for "${eventTitle}" (${
-                  activeRatingFilter === 'all'
-                    ? 'All ratings'
-                    : `${activeRatingFilter} stars`
-                }).`,
-            });
-          }
         }
 
         if (
@@ -490,7 +475,6 @@ export default function AdviserEvaluations() {
       ratingFilter,
       clearEvaluationDetails,
       profile?.user_id,
-      dispatchNotification,
     ]
   );
 

@@ -11,7 +11,6 @@ import {
   Search,
   ShieldCheck,
   UserPlus,
-  RotateCcw,
   ChevronUp,
   ChevronDown,
   ChevronLeft,
@@ -25,6 +24,7 @@ import {
   Check,
   RefreshCw,
   Loader2,
+  Lock,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
@@ -276,9 +276,9 @@ export default function Accounts() {
   const [errorMsg, setErrorMsg] = useState('');
   const [bannerNotice, setBannerNotice] = useState(null);
   const [busyUserId, setBusyUserId] = useState(null);
-  const [notifRefreshKey, setNotifRefreshKey] = useState(0);
+  const [notifRefreshKey] = useState(0);
 
-  // Status confirmation modal state
+  // Status confirmation modal state (only used when inactivating an Active officer)
   const [statusModalTarget, setStatusModalTarget] = useState(null);
 
   // Issued credentials card shown after creating an officer account for handoff
@@ -293,18 +293,17 @@ export default function Accounts() {
   const [pageSize, setPageSize] = useState(8);
   const [currentPage, setCurrentPage] = useState(1);
 
-  // Create Officer Account modal state (position stored in fullname)
+  // Create Officer Account modal state: ID Number, Name, DWCC Email, Password, Academic Year
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [creatingAccount, setCreatingAccount] = useState(false);
-  const [showPassword, setShowPassword] = useState(true);
+  const [showPassword, setShowPassword] = useState(false);
   const [formError, setFormError] = useState('');
   const [newOfficerForm, setNewOfficerForm] = useState({
     dwcc_id_number: '',
-    position: '',
+    fullname: '',
     email: '',
     password: '',
-    year_and_section: '',
-    rfid_tag_uid: '',
+    academic_year: '',
   });
 
   const fetchSeqRef = useRef(0);
@@ -443,10 +442,8 @@ export default function Accounts() {
       const response = await callProxy('getAdviserOfficerDirectory', {
         departmentId,
         department_id: departmentId,
-        schoolYear: schoolYear || undefined,
-        school_year: schoolYear || undefined,
-        semester: semester || undefined,
         fullAcademicYearCoverage: true,
+        includeInactive: true,
       });
       if (seq !== fetchSeqRef.current) return;
 
@@ -524,7 +521,7 @@ export default function Accounts() {
         setLoading(false);
       }
     }
-  }, [departmentId, schoolYear, semester]);
+  }, [departmentId]);
 
   useEffect(() => {
     if (!termsLoaded) return;
@@ -555,43 +552,47 @@ export default function Accounts() {
     [allDirectoryAccounts, officers]
   );
 
-  // Active academic year to check for existing officer account (1 per academic year, covering 1st Sem, 2nd Sem, and Summer)
+  // Active academic year to check for existing ACTIVE officer account (1 active per academic year, covering 1st Sem, 2nd Sem, and Summer)
   const targetAcademicYearForCreation = useMemo(() => {
-    const selected = normalizeSchoolYear(schoolYear);
-    if (selected) return selected;
-
     const fromStorage = normalizeSchoolYear(
       localStorage.getItem(SHARED_ACTIVE_SY_KEY) || ''
     );
     if (fromStorage) return fromStorage;
 
     if (backendActiveSY) return backendActiveSY;
+
+    const selected = normalizeSchoolYear(schoolYear);
+    if (selected) return selected;
+
     if (combinedSchoolYearOptions[0]) return combinedSchoolYearOptions[0];
     return getSchoolYearFromCreatedAt(new Date());
   }, [schoolYear, backendActiveSY, combinedSchoolYearOptions]);
 
-  const existingOfficerForAcademicYear = useMemo(() => {
+  const existingActiveOfficerForAcademicYear = useMemo(() => {
     if (!targetAcademicYearForCreation) return null;
     return (
       officers.find(
         (o) =>
+          o.is_active &&
           normalizeSchoolYear(o.created_school_year) ===
-          targetAcademicYearForCreation
+            targetAcademicYearForCreation
       ) || null
     );
   }, [officers, targetAcademicYearForCreation]);
 
-  const isCreateDisabledForActiveYear = Boolean(existingOfficerForAcademicYear);
+  const isCreateDisabledForActiveYear = Boolean(
+    existingActiveOfficerForAcademicYear
+  );
 
   const openCreateOfficerModal = () => {
     if (isCreateDisabledForActiveYear) {
       setBannerNotice({
         type: 'error',
-        text: `Only one officer account is allowed per academic year (covering 1st Semester, 2nd Semester, and Summer). School Year ${formatDisplaySY(
+        text: `Only one active officer account is allowed per academic year (covering 1st Semester, 2nd Semester, and Summer). School Year ${formatDisplaySY(
           targetAcademicYearForCreation
-        )} already has an officer account (${
-          existingOfficerForAcademicYear.fullname
-        } · ${existingOfficerForAcademicYear.dwcc_id_number}).`,
+        )} already has an active officer account (${
+          existingActiveOfficerForAcademicYear.fullname
+        } · ${existingActiveOfficerForAcademicYear.dwcc_id_number}).`,
       });
       return;
     }
@@ -601,14 +602,13 @@ export default function Accounts() {
       idSourceAccounts
     );
     setFormError('');
-    setShowPassword(true);
+    setShowPassword(false);
     setNewOfficerForm({
       dwcc_id_number: autoDwccId,
-      position: '',
+      fullname: '',
       email: '',
       password: generateInitialPassword(12),
-      year_and_section: '',
-      rfid_tag_uid: '',
+      academic_year: targetAcademicYearForCreation,
     });
     setCreateModalOpen(true);
   };
@@ -625,19 +625,24 @@ export default function Accounts() {
     }));
   };
 
-  // Scope by school year while allowing officers to cover the whole academic year (1st Sem, 2nd Sem, Summer)
+  // Inactive / Past Term officer accounts are NOT filtered out by School Year or Academic Term View;
+  // Active officer accounts are scoped by the selected School Year and Academic Term View.
   const termScopedOfficers = useMemo(() => {
     const targetSY = normalizeSchoolYear(schoolYear);
     const targetSem = String(semester || '').trim().toLowerCase();
 
     return officers.filter((o) => {
+      if (!o.is_active) {
+        return true;
+      }
       if (targetSY && normalizeSchoolYear(o.created_school_year) !== targetSY) {
         return false;
       }
       if (targetSem) {
-        const covered = Array.isArray(o.covered_terms) && o.covered_terms.length > 0
-          ? o.covered_terms.map((t) => String(t).toLowerCase())
-          : ACADEMIC_TERM_COVERAGE.map((t) => t.toLowerCase());
+        const covered =
+          Array.isArray(o.covered_terms) && o.covered_terms.length > 0
+            ? o.covered_terms.map((t) => String(t).toLowerCase())
+            : ACADEMIC_TERM_COVERAGE.map((t) => t.toLowerCase());
         if (!covered.includes(targetSem)) {
           return false;
         }
@@ -648,13 +653,13 @@ export default function Accounts() {
 
   const counts = useMemo(() => {
     const activeCount = termScopedOfficers.filter((o) => o.is_active).length;
-    const inactiveCount = termScopedOfficers.filter((o) => !o.is_active).length;
+    const inactiveCount = officers.filter((o) => !o.is_active).length;
     return {
       totalOfficers: termScopedOfficers.length,
       activeCount,
       inactiveCount,
     };
-  }, [termScopedOfficers]);
+  }, [termScopedOfficers, officers]);
 
   const filteredAndSortedOfficers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -748,8 +753,9 @@ export default function Accounts() {
 
   const openStatusConfirmModal = (officer) => {
     if (!officer?.user_id || busyUserId) return;
-    const nextStatus = officer.is_active ? 'Inactive' : 'Active';
-    setStatusModalTarget({ officer, nextStatus });
+    // Once inactivated, an officer account cannot be activated again
+    if (!officer.is_active) return;
+    setStatusModalTarget({ officer, nextStatus: 'Inactive' });
   };
 
   const closeStatusConfirmModal = () => {
@@ -761,9 +767,9 @@ export default function Accounts() {
 
   const handleConfirmToggleOfficerStatus = async () => {
     const officer = statusModalTarget?.officer;
-    const nextStatus = statusModalTarget?.nextStatus;
-    if (!officer?.user_id || !nextStatus || busyUserId) return;
+    if (!officer?.user_id || !officer.is_active || busyUserId) return;
 
+    const nextStatus = 'Inactive';
     setBusyUserId(officer.user_id);
     setBannerNotice(null);
 
@@ -775,7 +781,7 @@ export default function Accounts() {
         department_id: departmentId,
         account_status: nextStatus,
         accountStatus: nextStatus,
-        grantAccess: nextStatus === 'Active',
+        grantAccess: false,
         targetRole: 'Department Officer',
         schoolYear: schoolYear || officer.created_school_year || undefined,
         school_year: schoolYear || officer.created_school_year || undefined,
@@ -788,7 +794,7 @@ export default function Accounts() {
             ? {
                 ...row,
                 account_status: nextStatus,
-                is_active: nextStatus === 'Active',
+                is_active: false,
               }
             : row
         )
@@ -797,23 +803,7 @@ export default function Accounts() {
       setStatusModalTarget(null);
       setBannerNotice({
         type: 'success',
-        text:
-          nextStatus === 'Inactive'
-            ? `Inactivated outgoing officer account for ${officer.fullname} (${officer.dwcc_id_number}). Create a new officer account for the incoming officer.`
-            : `Reactivated officer account for ${officer.fullname} (${officer.dwcc_id_number}) covering 1st Semester, 2nd Semester, and Summer.`,
-      });
-
-      await dispatchNotification({
-        userId: officer.user_id,
-        channel: 'In-App',
-        title:
-          nextStatus === 'Inactive'
-            ? 'Officer Account Inactivated'
-            : 'Officer Account Reactivated',
-        messageBody:
-          nextStatus === 'Inactive'
-            ? `Officer account ${officer.fullname} (${officer.dwcc_id_number}) under ${departmentCode} was marked inactive at academic year end.`
-            : `Officer account ${officer.fullname} (${officer.dwcc_id_number}) under ${departmentCode} was reactivated for full academic year coverage (1st Semester, 2nd Semester, and Summer).`,
+        text: `Inactivated outgoing officer account for ${officer.fullname} (${officer.dwcc_id_number}). Inactive accounts cannot be reactivated; you may now create a new officer account and reuse the email.`,
       });
     } catch (err) {
       setBannerNotice({
@@ -821,7 +811,7 @@ export default function Accounts() {
         text:
           err instanceof Error
             ? err.message
-            : 'Failed to update officer account status.',
+            : 'Failed to inactivate officer account.',
       });
     } finally {
       setBusyUserId(null);
@@ -832,11 +822,14 @@ export default function Accounts() {
     e.preventDefault();
     setFormError('');
 
+    const activeSY =
+      targetAcademicYearForCreation || getSchoolYearFromCreatedAt(new Date());
+
     if (isCreateDisabledForActiveYear) {
       setFormError(
-        `Only one officer account is allowed per academic year (covering 1st Semester, 2nd Semester, and Summer). School Year ${formatDisplaySY(
-          targetAcademicYearForCreation
-        )} already has an officer account.`
+        `Only one active officer account is allowed per academic year (covering 1st Semester, 2nd Semester, and Summer). School Year ${formatDisplaySY(
+          activeSY
+        )} already has an active officer account (${existingActiveOfficerForAcademicYear.fullname}).`
       );
       return;
     }
@@ -844,27 +837,22 @@ export default function Accounts() {
     const finalDwccId =
       newOfficerForm.dwcc_id_number.trim() ||
       generateNextOfficerDwccId(departmentCode, idSourceAccounts);
-    const positionTitle = newOfficerForm.position.trim();
+    const officerName = newOfficerForm.fullname.trim();
     const email = newOfficerForm.email.trim().toLowerCase();
     const password =
       newOfficerForm.password.trim() || generateInitialPassword(12);
-    const yearAndSection = newOfficerForm.year_and_section.trim();
-    const rfidTagUid = newOfficerForm.rfid_tag_uid.trim();
 
-    if (!finalDwccId || !positionTitle || !email) {
+    if (!finalDwccId || !officerName || !email || !activeSY) {
       setFormError(
-        'DWCC ID, officer position, and officer login email are required.'
+        'ID number, name, DWCC email, and active academic year are required.'
       );
       return;
     }
 
     if (password.length < 8) {
-      setFormError('Initial password must be at least 8 characters.');
+      setFormError('Password must be at least 8 characters long.');
       return;
     }
-
-    const effectiveSY =
-      targetAcademicYearForCreation || getSchoolYearFromCreatedAt(new Date());
 
     setCreatingAccount(true);
     try {
@@ -872,16 +860,13 @@ export default function Accounts() {
         departmentId,
         department_id: departmentId,
         dwcc_id_number: finalDwccId,
-        fullname: positionTitle,
-        position: positionTitle,
+        fullname: officerName,
         email,
         password,
         account_status: 'Active',
-        year_and_section: yearAndSection || null,
-        rfid_tag_uid: rfidTagUid || null,
         role_name: 'Department Officer',
-        schoolYear: effectiveSY || undefined,
-        school_year: effectiveSY || undefined,
+        schoolYear: activeSY,
+        school_year: activeSY,
         covered_terms: ACADEMIC_TERM_COVERAGE,
         semester: semester || undefined,
       });
@@ -898,7 +883,7 @@ export default function Accounts() {
         new Date().toISOString();
       const derivedSY = normalizeSchoolYear(
         createdRecord?.school_year ||
-          effectiveSY ||
+          activeSY ||
           getSchoolYearFromCreatedAt(createdAt)
       );
       const coveredTerms = resolveOfficerCoverage({
@@ -909,10 +894,9 @@ export default function Accounts() {
       const newRow = {
         user_id: createdRecord?.user_id,
         dwcc_id_number: createdRecord?.dwcc_id_number || finalDwccId,
-        fullname: createdRecord?.fullname || positionTitle,
+        fullname: createdRecord?.fullname || officerName,
         email: createdRecord?.email || email,
-        year_and_section:
-          createdRecord?.year_and_section || yearAndSection || '—',
+        year_and_section: createdRecord?.year_and_section || '—',
         account_status: normalizedStatus,
         is_active: normalizedStatus === 'Active',
         role_name: createdRecord?.role_name || 'Department Officer',
@@ -932,30 +916,21 @@ export default function Accounts() {
         dwcc_id_number: newRow.dwcc_id_number,
         email: newRow.email,
         password: created?.temporary_password || password,
+        academic_year: derivedSY,
       });
       setCopiedCreds(false);
 
       setNewOfficerForm({
         dwcc_id_number: '',
-        position: '',
+        fullname: '',
         email: '',
         password: '',
-        year_and_section: '',
-        rfid_tag_uid: '',
+        academic_year: '',
       });
       setCreateModalOpen(false);
       setBannerNotice({
         type: 'success',
-        text: `Created new active officer account (${newRow.dwcc_id_number}) for position "${positionTitle}" covering School Year ${formatDisplaySY(
-          derivedSY
-        )} (1st Semester, 2nd Semester, and Summer).`,
-      });
-
-      await dispatchNotification({
-        userId: createdRecord?.user_id ?? null,
-        channel: 'In-App',
-        title: 'New Officer Account Created',
-        messageBody: `Provisioned active officer account ${newRow.dwcc_id_number} (${positionTitle}) under ${departmentCode} for SY ${formatDisplaySY(
+        text: `Created new active officer account (${newRow.dwcc_id_number}) for "${officerName}" covering School Year ${formatDisplaySY(
           derivedSY
         )} (1st Semester, 2nd Semester, and Summer).`,
       });
@@ -973,10 +948,11 @@ export default function Accounts() {
   const handleCopyCredentials = async () => {
     if (!issuedCredentials) return;
     const summary = [
-      `Position: ${issuedCredentials.fullname}`,
-      `Officer ID: ${issuedCredentials.dwcc_id_number}`,
-      `Email: ${issuedCredentials.email}`,
+      `Name: ${issuedCredentials.fullname}`,
+      `ID Number: ${issuedCredentials.dwcc_id_number}`,
+      `DWCC Email: ${issuedCredentials.email}`,
       `Password: ${issuedCredentials.password}`,
+      `Academic Year: ${formatDisplaySY(issuedCredentials.academic_year || '')}`,
       `Coverage: 1st Semester, 2nd Semester, and Summer`,
     ].join('\n');
 
@@ -1018,7 +994,6 @@ export default function Accounts() {
   );
 
   const statusTargetOfficer = statusModalTarget?.officer || null;
-  const isClosingTarget = statusModalTarget?.nextStatus === 'Inactive';
   const isTogglingTarget =
     statusTargetOfficer && busyUserId === statusTargetOfficer.user_id;
 
@@ -1136,7 +1111,7 @@ export default function Accounts() {
                   isCreateDisabledForActiveYear
                     ? `School Year ${formatDisplaySY(
                         targetAcademicYearForCreation
-                      )} already has an officer account`
+                      )} already has an active officer account`
                     : `Create officer account for SY ${formatDisplaySY(
                         targetAcademicYearForCreation
                       )} (1st Sem, 2nd Sem, Summer)`
@@ -1150,7 +1125,7 @@ export default function Accounts() {
               {!loading && isCreateDisabledForActiveYear && (
                 <span className="text-[11px] font-medium text-gray-500">
                   SY {formatDisplaySY(targetAcademicYearForCreation)} already has
-                  an officer account
+                  an active officer account
                 </span>
               )}
             </div>
@@ -1191,15 +1166,16 @@ export default function Accounts() {
                 <div className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0A400C]">
                   <KeyRound className="w-3.5 h-3.5 text-[#1D4B2C]" />
                   <span>
-                    New Officer Credentials Ready for Handoff — Position:{' '}
+                    New Officer Credentials Ready for Handoff — Name:{' '}
                     {issuedCredentials.fullname}
                   </span>
                 </div>
                 <p className="text-[12px] text-gray-700 font-mono">
-                  Officer ID: {issuedCredentials.dwcc_id_number} · Email:{' '}
+                  ID Number: {issuedCredentials.dwcc_id_number} · DWCC Email:{' '}
                   {issuedCredentials.email} · Password:{' '}
-                  {issuedCredentials.password} · Covers: 1st Sem, 2nd Sem &amp;
-                  Summer
+                  {issuedCredentials.password} · A.Y.:{' '}
+                  {formatDisplaySY(issuedCredentials.academic_year || '')} ·
+                  Covers: 1st Sem, 2nd Sem &amp; Summer
                 </p>
               </div>
 
@@ -1277,7 +1253,7 @@ export default function Accounts() {
 
               <div className="mt-4 pt-3 border-t border-[#EAF2ED] flex items-center justify-between gap-2">
                 <span className="text-[11.5px] text-gray-500 truncate">
-                  {departmentName}
+                  {departmentName} · Unaffected by term filter
                 </span>
                 <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-[#F2F7F4] text-gray-600 border border-[#DCE6DF] shrink-0">
                   {counts.totalOfficers} officer accounts in view
@@ -1296,7 +1272,8 @@ export default function Accounts() {
                 <p className="text-[12px] text-gray-500 mt-0.5">
                   School years run August–July and officers cover the full
                   academic year (1st Semester, 2nd Semester, and Summer).
-                  Limit: 1 officer account per academic year.
+                  Inactive accounts remain visible across term filters and cannot
+                  be reactivated once inactivated.
                 </p>
               </div>
 
@@ -1310,7 +1287,7 @@ export default function Accounts() {
                       setSearchQuery(e.target.value);
                       setCurrentPage(1);
                     }}
-                    placeholder="Search by position, email, DWCC ID, or SY"
+                    placeholder="Search by name, email, ID number, or SY"
                     className="w-full pl-8.5 pr-3 py-1.5 text-[12.5px] rounded-xl border border-[#DCE6DF] bg-white text-gray-900 placeholder:text-gray-400 focus:outline-none focus:border-[#1D4B2C]"
                   />
                 </div>
@@ -1401,7 +1378,7 @@ export default function Accounts() {
                         onClick={() => handleToggleSort('dwcc_id_number')}
                         className="inline-flex items-center uppercase hover:text-gray-900"
                       >
-                        DWCC ID
+                        ID NUMBER
                         {renderSortIcon('dwcc_id_number')}
                       </button>
                     </th>
@@ -1411,7 +1388,7 @@ export default function Accounts() {
                         onClick={() => handleToggleSort('fullname')}
                         className="inline-flex items-center uppercase hover:text-gray-900"
                       >
-                        POSITION &amp; EMAIL
+                        NAME &amp; DWCC EMAIL
                         {renderSortIcon('fullname')}
                       </button>
                     </th>
@@ -1573,15 +1550,13 @@ export default function Accounts() {
                                   : 'Inactivate Account'}
                               </button>
                             ) : (
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => openStatusConfirmModal(officer)}
-                                className="inline-flex items-center justify-center gap-1.5 min-w-[144px] px-3 py-1.5 rounded-xl text-[11.5px] font-semibold bg-white hover:bg-[#F2F7F4] text-[#1D4B2C] border border-[#C5D9CE] transition-colors disabled:opacity-50"
+                              <span
+                                title="Inactive officer accounts cannot be reactivated"
+                                className="inline-flex items-center justify-center gap-1.5 min-w-[144px] px-3 py-1.5 rounded-xl text-[11.5px] font-medium bg-[#F4F7F5] text-gray-400 border border-[#DCE6DF] cursor-not-allowed select-none"
                               >
-                                <RotateCcw className="w-3.5 h-3.5" />
-                                {isBusy ? 'Activating...' : 'Set Active'}
-                              </button>
+                                <Lock className="w-3 h-3" />
+                                Permanently Inactive
+                              </span>
                             )}
                           </td>
                         </tr>
@@ -1661,18 +1636,18 @@ export default function Accounts() {
               <Info className="w-4 h-4 text-[#1D4B2C] shrink-0" />
               <span>
                 <strong className="font-bold">Full academic year coverage:</strong>{' '}
-                Only one officer account is permitted per academic year, covering
-                all academic work across 1st Semester, 2nd Semester, and Summer.
-                Inactivate outgoing officer accounts when changing officers and
-                create a new officer account while keeping the elected
-                student&apos;s student account separate.
+                Only one active officer account is permitted per academic year,
+                covering 1st Semester, 2nd Semester, and Summer. Once
+                inactivated, an officer account cannot be reactivated; create a
+                new officer account for the incoming officer while keeping student
+                accounts separate.
               </span>
             </div>
           </div>
         </div>
       </SidebarLayout>
 
-      {/* Inactivate / Reactivate Officer Confirmation Modal */}
+      {/* Inactivate Officer Confirmation Modal */}
       {statusTargetOfficer && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4"
@@ -1687,9 +1662,7 @@ export default function Accounts() {
                   id="adviser-status-modal-title"
                   className="text-lg font-bold tracking-tight text-gray-900"
                 >
-                  {isClosingTarget
-                    ? 'Inactivate officer account?'
-                    : 'Reactivate officer account?'}
+                  Inactivate officer account?
                 </h3>
                 <p className="text-xs text-gray-400 mt-0.5">
                   {statusTargetOfficer.fullname || '—'}
@@ -1712,9 +1685,10 @@ export default function Accounts() {
             </div>
 
             <p className="mt-4 text-xs sm:text-[13px] leading-relaxed text-gray-600">
-              {isClosingTarget
-                ? 'This will mark the outgoing officer account as inactive and revoke active officer access across 1st Semester, 2nd Semester, and Summer. Historical department records and certificates are preserved.'
-                : 'Restore active officer access for this account across 1st Semester, 2nd Semester, and Summer. Existing records and department assignment are retained.'}
+              This will permanently mark the officer account as inactive and
+              revoke active officer access across 1st Semester, 2nd Semester, and
+              Summer. Inactive accounts cannot be reactivated later, though
+              historical department records and certificates are preserved.
             </p>
 
             <div className="mt-4 rounded-xl border border-gray-200/80 bg-[#f6f8f7] px-3.5 py-2.5 text-xs text-gray-500">
@@ -1736,18 +1710,12 @@ export default function Accounts() {
                 type="button"
                 onClick={handleConfirmToggleOfficerStatus}
                 disabled={isTogglingTarget}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-medium text-white disabled:opacity-50 transition ${
-                  isClosingTarget
-                    ? 'bg-[#c53b2b] hover:bg-[#a93022]'
-                    : 'bg-[#1D4B2C] hover:bg-[#0A400C]'
-                }`}
+                className="inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-medium text-white bg-[#c53b2b] hover:bg-[#a93022] disabled:opacity-50 transition"
               >
                 {isTogglingTarget && (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 )}
-                <span>
-                  {isClosingTarget ? 'Inactivate account' : 'Set active'}
-                </span>
+                <span>Inactivate account</span>
               </button>
             </div>
           </div>
@@ -1765,9 +1733,11 @@ export default function Accounts() {
                 </h3>
                 <p className="text-[12px] text-gray-500 mt-0.5">
                   Provision a new active officer account under {departmentName}{' '}
-                  for SY {formatDisplaySY(targetAcademicYearForCreation)}
-                  (covering 1st Semester, 2nd Semester, and Summer) while
-                  keeping the student account separate.
+                  for Active A.Y.{' '}
+                  {formatDisplaySY(
+                    newOfficerForm.academic_year || targetAcademicYearForCreation
+                  )}{' '}
+                  (covering 1st Semester, 2nd Semester, and Summer).
                 </p>
               </div>
               <button
@@ -1792,13 +1762,13 @@ export default function Accounts() {
               <div>
                 <div className="flex items-center justify-between mb-1">
                   <label className="block text-[12px] font-semibold text-gray-900">
-                    DWCC ID Number *
+                    ID Number *
                   </label>
                   <button
                     type="button"
                     onClick={handleRegenerateDwccId}
                     className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#1D4B2C] hover:text-[#0A400C]"
-                    title="Generate next Officer DWCC ID"
+                    title="Generate next Officer ID Number"
                   >
                     <RefreshCw className="h-3 w-3" />
                     <span>Auto</span>
@@ -1813,37 +1783,32 @@ export default function Accounts() {
                   className="w-full px-3 py-2 rounded-xl border border-[#C5D9CE] bg-[#F2F7F4]/70 text-[#0A400C] font-semibold font-mono text-[12.5px] cursor-not-allowed focus:outline-none"
                 />
                 <p className="text-[11px] text-gray-400 mt-1">
-                  Format: OFF-{departmentCode || 'GEN'}-(Number) · Account ID
-                  auto-generated by database
+                  Format: OFF-{departmentCode || 'GEN'}-(Number)
                 </p>
               </div>
 
               <div>
                 <label className="block text-[12px] font-semibold text-gray-900 mb-1">
-                  Officer Position *
+                  Name *
                 </label>
                 <input
                   type="text"
                   required
-                  value={newOfficerForm.position}
+                  value={newOfficerForm.fullname}
                   onChange={(e) =>
                     setNewOfficerForm((prev) => ({
                       ...prev,
-                      position: e.target.value,
+                      fullname: e.target.value,
                     }))
                   }
-                  placeholder="e.g., President, Vice President, Secretary, Treasurer"
+                  placeholder="Enter officer full name"
                   className="w-full px-3 py-2 rounded-xl border border-[#DCE6DF] text-[12.5px] focus:outline-none focus:border-[#1D4B2C]"
                 />
-                <p className="text-[11px] text-gray-400 mt-1">
-                  Stored in the officer account name field so the elected
-                  student&apos;s student account remains unchanged.
-                </p>
               </div>
 
               <div>
                 <label className="block text-[12px] font-semibold text-gray-900 mb-1">
-                  Officer Login Email *
+                  DWCC Email *
                 </label>
                 <input
                   type="email"
@@ -1855,19 +1820,15 @@ export default function Accounts() {
                       email: e.target.value,
                     }))
                   }
-                  placeholder="e.g., president.sit@dwcc.edu.ph"
+                  placeholder="e.g., officer.sit@dwcc.edu.ph"
                   className="w-full px-3 py-2 rounded-xl border border-[#DCE6DF] text-[12.5px] focus:outline-none focus:border-[#1D4B2C]"
                 />
-                <p className="text-[11px] text-gray-400 mt-1">
-                  Use a dedicated officer email (not the student&apos;s existing
-                  login email) to avoid auth ID collisions.
-                </p>
               </div>
 
               <div>
                 <div className="flex items-center justify-between mb-1">
                   <label className="block text-[12px] font-semibold text-gray-900">
-                    Initial Password (for Credential Handoff) *
+                    Password *
                   </label>
                   <div className="flex items-center gap-2.5">
                     <button
@@ -1891,7 +1852,7 @@ export default function Accounts() {
                 <input
                   type={showPassword ? 'text' : 'password'}
                   required
-                  minLength={6}
+                  minLength={8}
                   value={newOfficerForm.password}
                   onChange={(e) =>
                     setNewOfficerForm((prev) => ({
@@ -1899,47 +1860,31 @@ export default function Accounts() {
                       password: e.target.value,
                     }))
                   }
-                  placeholder="Auto-generated initial password"
+                  placeholder="Enter initial password (8+ chars)"
                   className="w-full px-3 py-2 rounded-xl border border-[#DCE6DF] font-mono text-[12.5px] focus:outline-none focus:border-[#1D4B2C]"
                 />
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[12px] font-semibold text-gray-900 mb-1">
-                    Year &amp; Section
-                  </label>
-                  <input
-                    type="text"
-                    value={newOfficerForm.year_and_section}
-                    onChange={(e) =>
-                      setNewOfficerForm((prev) => ({
-                        ...prev,
-                        year_and_section: e.target.value,
-                      }))
-                    }
-                    placeholder="e.g., 3rd Year · BSIT 3A"
-                    className="w-full px-3 py-2 rounded-xl border border-[#DCE6DF] text-[12.5px] focus:outline-none focus:border-[#1D4B2C]"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[12px] font-semibold text-gray-900 mb-1">
-                    RFID Tag UID
-                  </label>
-                  <input
-                    type="text"
-                    value={newOfficerForm.rfid_tag_uid}
-                    onChange={(e) =>
-                      setNewOfficerForm((prev) => ({
-                        ...prev,
-                        rfid_tag_uid: e.target.value,
-                      }))
-                    }
-                    placeholder="Optional"
-                    className="w-full px-3 py-2 rounded-xl border border-[#DCE6DF] text-[12.5px] focus:outline-none focus:border-[#1D4B2C]"
-                  />
-                </div>
+              <div>
+                <label className="block text-[12px] font-semibold text-gray-900 mb-1">
+                  Academic Year (Active)
+                </label>
+                <input
+                  type="text"
+                  readOnly
+                  disabled
+                  value={
+                    formatDisplaySY(
+                      newOfficerForm.academic_year ||
+                        targetAcademicYearForCreation
+                    ) || '—'
+                  }
+                  className="w-full px-3 py-2 rounded-xl border border-[#DCE6DF] bg-[#F4F7F5] text-gray-700 font-medium text-[12.5px] cursor-not-allowed focus:outline-none"
+                />
+                <p className="text-[11px] text-gray-400 mt-1">
+                  Locked to active academic year · Covers 1st Semester, 2nd
+                  Semester, and Summer.
+                </p>
               </div>
 
               <div className="pt-2 flex items-center justify-end gap-2">

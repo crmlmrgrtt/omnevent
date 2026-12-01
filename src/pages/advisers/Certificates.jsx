@@ -306,16 +306,6 @@ export default function AdviserCertificates() {
           Array.isArray(payload?.eventOptions) ? payload.eventOptions : []
         );
 
-        if (notifyOnRefresh && profile?.user_id) {
-          const syLabel = formatDisplaySchoolYear(schoolYear);
-          const semLabel = semester || 'All Semesters';
-          await dispatchNotification({
-            userId: profile.user_id,
-            title: 'Certificate Distribution Log Synced',
-            messageBody: `Refreshed ${nextCerts.length} distributed certificate record(s) for ${syLabel} · ${semLabel}.`,
-          });
-        }
-
         if (
           Array.isArray(payload?.availableSchoolYears) &&
           payload.availableSchoolYears.length > 0
@@ -364,7 +354,6 @@ export default function AdviserCertificates() {
       schoolYear,
       semester,
       profile?.user_id,
-      dispatchNotification,
     ]
   );
 

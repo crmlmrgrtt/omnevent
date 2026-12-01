@@ -4,8 +4,12 @@ import nodemailer from "npm:nodemailer@6.9.10";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Headers":
+    "authorization, x-client-info, apikey, content-type",
 };
+
+const DEFAULT_CERTIFICATE_MESSAGE =
+  "Congratulations {{student_name}}! Thank you for participating in {{event_title}} on {{event_date}}. Your certificate is ready with verification code {{certificate_code}}.";
 
 function uint8ToBase64(bytes: Uint8Array): string {
   let binary = "";
@@ -14,6 +18,74 @@ function uint8ToBase64(bytes: Uint8Array): string {
     binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
   }
   return btoa(binary);
+}
+
+function base64ToUint8Array(base64Input: string): Uint8Array {
+  const clean = String(base64Input || "")
+    .replace(/^data:[^;]+;base64,/i, "")
+    .replace(/\s+/g, "")
+    .trim();
+  if (!clean) return new Uint8Array(0);
+
+  const binaryStr = atob(clean);
+  const bytes = new Uint8Array(binaryStr.length);
+  for (let i = 0; i < binaryStr.length; i++) {
+    bytes[i] = binaryStr.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function escapeHtml(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function formatDeliveryMessage(
+  rawTemplate: string,
+  vars: {
+    studentName: string;
+    eventTitle: string;
+    eventDate: string;
+    certificateCode: string;
+  }
+): string {
+  const source = String(rawTemplate || "").trim() || DEFAULT_CERTIFICATE_MESSAGE;
+  return source
+    .replace(/\{\{\s*student_name\s*\}\}/gi, vars.studentName)
+    .replace(/\{\{\s*fullname\s*\}\}/gi, vars.studentName)
+    .replace(/\{\{\s*event_title\s*\}\}/gi, vars.eventTitle)
+    .replace(/\{\{\s*event_date\s*\}\}/gi, vars.eventDate)
+    .replace(/\{\{\s*certificate_code\s*\}\}/gi, vars.certificateCode);
+}
+
+function detectMimeAndExt(
+  bytes: Uint8Array,
+  hintedMime = "",
+  hintedPathOrUrl = ""
+): { mimeType: string; ext: "pdf" | "png" } {
+  const mimeLower = hintedMime.toLowerCase();
+  const pathLower = hintedPathOrUrl.toLowerCase();
+
+  const isPngHeader =
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47;
+
+  if (
+    mimeLower.includes("png") ||
+    /\.png(\?|$)/i.test(pathLower) ||
+    isPngHeader
+  ) {
+    return { mimeType: "image/png", ext: "png" };
+  }
+
+  return { mimeType: "application/pdf", ext: "pdf" };
 }
 
 serve(async (req) => {
@@ -29,39 +101,58 @@ serve(async (req) => {
 
     const {
       event_id,
+      eventId,
       student_id,
+      studentId,
       recipient_email,
       recipientEmail,
       student_name,
       studentName,
       event_title,
       eventTitle,
+      event_date,
+      eventDate,
       certificate_code,
       certificateCode,
       certificate_url,
       certificateUrl,
+      certificate_message,
+      certificateMessage,
+      email_body,
       pdf_base64,
       pdfBase64,
+      pdf_file_path,
+      pdfFilePath,
     } = body;
+
+    const resolvedEventId = String(event_id ?? eventId ?? "").trim();
+    const resolvedStudentId = Number(student_id ?? studentId ?? 0) || null;
 
     const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
     const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+    if (!supabaseUrl || !serviceRoleKey) {
+      throw new Error("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY.");
+    }
     const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
 
     let certRow: Record<string, unknown> | null = null;
     if (certificateId) {
       const { data } = await supabaseAdmin
         .from("issued_certificates")
-        .select("certificate_id, certificate_code, issued_student_fullname, pdf_file_path, email_dispatch_status")
+        .select(
+          "certificate_id, certificate_code, event_id, student_id, issued_student_fullname, pdf_file_path, email_dispatch_status"
+        )
         .eq("certificate_id", certificateId)
         .maybeSingle();
       certRow = data;
-    } else if (event_id && student_id) {
+    } else if (resolvedEventId && resolvedStudentId) {
       const { data } = await supabaseAdmin
         .from("issued_certificates")
-        .select("certificate_id, certificate_code, issued_student_fullname, pdf_file_path, email_dispatch_status")
-        .eq("event_id", event_id)
-        .eq("student_id", student_id)
+        .select(
+          "certificate_id, certificate_code, event_id, student_id, issued_student_fullname, pdf_file_path, email_dispatch_status"
+        )
+        .eq("event_id", resolvedEventId)
+        .eq("student_id", resolvedStudentId)
         .order("certificate_id", { ascending: false })
         .limit(1)
         .maybeSingle();
@@ -71,23 +162,32 @@ serve(async (req) => {
       }
     }
 
-    let toEmail = String(recipient_email || recipientEmail || "").trim();
+    const effectiveEventId =
+      resolvedEventId || String(certRow?.event_id ?? "").trim();
+    const effectiveStudentId =
+      resolvedStudentId || Number(certRow?.student_id ?? 0) || null;
+
+    let toEmail = String(recipient_email || recipientEmail || "")
+      .trim()
+      .toLowerCase();
     let resolvedStudentName = String(
       student_name || studentName || certRow?.issued_student_fullname || ""
     ).trim();
 
-    if ((!toEmail || !resolvedStudentName) && student_id) {
+    if ((!toEmail || !resolvedStudentName) && effectiveStudentId) {
       const { data: userRow } = await supabaseAdmin
         .from("users")
-        .select("email, first_name, last_name")
-        .eq("user_id", student_id)
+        .select("email, fullname, first_name, last_name")
+        .eq("user_id", effectiveStudentId)
         .maybeSingle();
 
       if (!toEmail && userRow?.email) {
-        toEmail = String(userRow.email).trim();
+        toEmail = String(userRow.email).trim().toLowerCase();
       }
       if (!resolvedStudentName && userRow) {
-        resolvedStudentName = `${userRow.first_name || ""} ${userRow.last_name || ""}`.trim();
+        resolvedStudentName =
+          String(userRow.fullname || "").trim() ||
+          `${userRow.first_name || ""} ${userRow.last_name || ""}`.trim();
       }
     }
 
@@ -96,47 +196,156 @@ serve(async (req) => {
     }
 
     let resolvedEventTitle = String(event_title || eventTitle || "").trim();
-    if (!resolvedEventTitle && event_id) {
+    let resolvedEventDate = String(event_date || eventDate || "").trim();
+
+    if ((!resolvedEventTitle || !resolvedEventDate) && effectiveEventId) {
       const { data: eventRow } = await supabaseAdmin
         .from("events")
         .select("title")
-        .eq("event_id", event_id)
+        .eq("event_id", effectiveEventId)
         .maybeSingle();
-      resolvedEventTitle = String(eventRow?.title || event_id);
+      if (!resolvedEventTitle && eventRow?.title) {
+        resolvedEventTitle = String(eventRow.title);
+      }
+    }
+
+    if (!resolvedEventDate && effectiveEventId) {
+      const { data: clearanceRow } = await supabaseAdmin
+        .from("facility_clearances")
+        .select("start_time")
+        .eq("event_id", effectiveEventId)
+        .order("clearance_id", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (clearanceRow?.start_time) {
+        const dt = new Date(String(clearanceRow.start_time));
+        resolvedEventDate = Number.isNaN(dt.getTime())
+          ? String(clearanceRow.start_time)
+          : dt.toLocaleDateString("en-US", {
+              month: "short",
+              day: "numeric",
+              year: "numeric",
+            });
+      }
+    }
+
+    let rawCustomMessage = String(
+      certificate_message ?? certificateMessage ?? email_body ?? ""
+    ).trim();
+
+    if (!rawCustomMessage && effectiveEventId) {
+      const { data: tplRow } = await supabaseAdmin
+        .from("certificate_templates")
+        .select("delivery_message")
+        .eq("event_id", effectiveEventId)
+        .order("cert_template_id", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      rawCustomMessage = String(tplRow?.delivery_message ?? "").trim();
     }
 
     const finalCode = String(
-      certificate_code || certificateCode || certRow?.certificate_code || "VERIFIED"
-    );
-    const finalUrl = String(
-      certificate_url || certificateUrl || ""
+      certificate_code ||
+        certificateCode ||
+        certRow?.certificate_code ||
+        "VERIFIED"
     ).trim();
+    const finalUrl = String(certificate_url || certificateUrl || "").trim();
     const safeName = resolvedStudentName || "DWCC Student";
-    const safeEvent = resolvedEventTitle || "DWCC Event";
+    const safeEvent = resolvedEventTitle || effectiveEventId || "DWCC Event";
+    const safeDate = resolvedEventDate || "Event Date";
 
-    let attachmentBase64 = String(pdf_base64 || pdfBase64 || "").trim();
-    if (!attachmentBase64 && /^https?:\/\//i.test(finalUrl)) {
+    const interpolatedMessage = formatDeliveryMessage(rawCustomMessage, {
+      studentName: safeName,
+      eventTitle: safeEvent,
+      eventDate: safeDate,
+      certificateCode: finalCode,
+    });
+    const formattedMessageHtml = escapeHtml(interpolatedMessage).replace(
+      /\r?\n/g,
+      "<br />"
+    );
+
+    // Resolve attachment binary bytes from:
+    // 1. pdf_base64 / pdfBase64 in request body
+    // 2. certificate_url / certificateUrl download
+    // 3. Supabase Storage bucket using pdf_file_path / certRow.pdf_file_path
+    let attachmentBytes = new Uint8Array(0);
+    let attachmentMeta = { mimeType: "application/pdf", ext: "pdf" as "pdf" | "png" };
+
+    const rawBase64Input = String(pdf_base64 || pdfBase64 || "").trim();
+    if (rawBase64Input) {
+      const dataUrlMime =
+        rawBase64Input.match(/^data:([^;]+);base64,/i)?.[1] || "";
+      const decoded = base64ToUint8Array(rawBase64Input);
+      if (decoded.length > 0) {
+        attachmentBytes = decoded;
+        attachmentMeta = detectMimeAndExt(decoded, dataUrlMime, finalUrl);
+      }
+    }
+
+    if (attachmentBytes.length === 0 && /^https?:\/\//i.test(finalUrl)) {
       try {
         const fileRes = await fetch(finalUrl);
         if (fileRes.ok) {
           const buf = new Uint8Array(await fileRes.arrayBuffer());
-          attachmentBase64 = uint8ToBase64(buf);
+          if (buf.length > 0) {
+            attachmentBytes = buf;
+            attachmentMeta = detectMimeAndExt(
+              buf,
+              fileRes.headers.get("content-type") || "",
+              finalUrl
+            );
+          }
         }
       } catch (fetchErr) {
-        console.error("Could not fetch certificate file for attachment:", fetchErr);
+        console.error(
+          "Could not fetch certificate file from URL for attachment:",
+          fetchErr
+        );
       }
     }
 
-    const attachments = attachmentBase64
-      ? [
-          {
-            filename: `${finalCode}.pdf`,
-            content: attachmentBase64,
-            encoding: "base64",
-            contentType: "application/pdf",
-          },
-        ]
-      : [];
+    const storagePath = String(
+      pdf_file_path ?? pdfFilePath ?? certRow?.pdf_file_path ?? ""
+    ).trim();
+    if (
+      attachmentBytes.length === 0 &&
+      storagePath &&
+      !/^https?:\/\//i.test(storagePath)
+    ) {
+      for (const bucket of ["issued-certificates", "event-banners"]) {
+        const cleanPath = storagePath.replace(new RegExp(`^${bucket}/`), "");
+        const { data: blobData, error: dlErr } = await supabaseAdmin.storage
+          .from(bucket)
+          .download(cleanPath);
+        if (!dlErr && blobData) {
+          const buf = new Uint8Array(await blobData.arrayBuffer());
+          if (buf.length > 0) {
+            attachmentBytes = buf;
+            attachmentMeta = detectMimeAndExt(
+              buf,
+              blobData.type || "",
+              cleanPath
+            );
+            break;
+          }
+        }
+      }
+    }
+
+    const safeFilePrefix = finalCode.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const attachments =
+      attachmentBytes.length > 0
+        ? [
+            {
+              filename: `${safeFilePrefix}.${attachmentMeta.ext}`,
+              content: attachmentBytes,
+              contentType: attachmentMeta.mimeType,
+              contentDisposition: "attachment",
+            },
+          ]
+        : [];
 
     const gmailUser = Deno.env.get("GMAIL_USER");
     const gmailPass = Deno.env.get("GMAIL_APP_PASSWORD");
@@ -154,18 +363,41 @@ serve(async (req) => {
       },
     });
 
+    const plainTextBody = [
+      interpolatedMessage,
+      "",
+      `Recipient: ${safeName}`,
+      `Event: ${safeEvent}`,
+      `Verification Code: ${finalCode}`,
+      attachments.length > 0
+        ? `Attachment: ${safeFilePrefix}.${attachmentMeta.ext}`
+        : "",
+      /^https?:\/\//i.test(finalUrl)
+        ? `Certificate Link: ${finalUrl}`
+        : "View and download your certificate anytime in your OmnEvent Student Certificate Portfolio.",
+    ]
+      .filter(Boolean)
+      .join("\n");
+
     await transporter.sendMail({
       from: `"OmnEvent DWCC" <${gmailUser}>`,
       to: toEmail,
       subject: `Certificate of Participation: ${safeEvent}`,
+      text: plainTextBody,
       html: `
         <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #111827;">
-          <h2>Congratulations, ${safeName}!</h2>
-          <p>Thank you for attending and completing the evaluation for <strong>${safeEvent}</strong>.</p>
-          <p><strong>Verification Code:</strong> <code>${finalCode}</code></p>
+          <p>${formattedMessageHtml}</p>
+          <p><strong>Recipient:</strong> ${escapeHtml(safeName)}</p>
+          <p><strong>Event:</strong> ${escapeHtml(safeEvent)}</p>
+          <p><strong>Verification Code:</strong> <code>${escapeHtml(finalCode)}</code></p>
+          ${
+            attachments.length > 0
+              ? `<p><strong>Attached File:</strong> ${escapeHtml(`${safeFilePrefix}.${attachmentMeta.ext}`)}</p>`
+              : ""
+          }
           ${
             /^https?:\/\//i.test(finalUrl)
-              ? `<p><a href="${finalUrl}" target="_blank" rel="noopener noreferrer">View / Download Your Certificate</a></p>`
+              ? `<p><a href="${escapeHtml(finalUrl)}" target="_blank" rel="noopener noreferrer">View / Download Your Certificate</a></p>`
               : "<p>Your certificate is attached as a PDF and can also be viewed in your OmnEvent Student Certificate Portfolio.</p>"
           }
         </div>
@@ -185,8 +417,15 @@ serve(async (req) => {
         success: true,
         certificate_code: finalCode,
         email_dispatch_status: "Sent",
+        attached: attachments.length > 0,
+        attachment_bytes: attachmentBytes.length,
+        attachment_filename:
+          attachments.length > 0 ? attachments[0].filename : null,
       }),
-      { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 200 }
+      {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+        status: 200,
+      }
     );
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -209,8 +448,15 @@ serve(async (req) => {
     }
 
     return new Response(
-      JSON.stringify({ success: false, email_dispatch_status: "Failed", error: message }),
-      { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 400 }
+      JSON.stringify({
+        success: false,
+        email_dispatch_status: "Failed",
+        error: message,
+      }),
+      {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+        status: 400,
+      }
     );
   }
 });

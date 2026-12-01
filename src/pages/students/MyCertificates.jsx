@@ -1,30 +1,45 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  Calendar,
   Award,
-  ClipboardCheck,
   X,
   Download,
   FileText,
+  ExternalLink,
+  RefreshCw,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
+import { generateCertificateForStudent } from '../../utils/CertificateGenerator';
+import { STUDENT_NAV_ITEMS } from './BrowseEvents';
 
-import {STUDENT_NAV_ITEMS} from './BrowseEvents';
+function unwrapProxyPayload(payload) {
+  if (
+    payload &&
+    typeof payload === 'object' &&
+    payload.data &&
+    !Array.isArray(payload.data)
+  ) {
+    return payload.data;
+  }
+  return payload || {};
+}
 
 async function resolveCertificateUrl(cert) {
-  if (!cert?.pdf_file_path) return '';
-  const raw = String(cert.pdf_file_path).trim();
+  if (!cert?.pdf_file_path && !cert?.certificate_id) return '';
+  const raw = String(cert?.pdf_file_path || '').trim();
   if (/^https?:\/\//i.test(raw)) return raw;
 
   const data = await callProxy('getCertificateAssetUrl', {
     certificateId: cert.certificate_id,
+    certificate_id: cert.certificate_id,
     filePath: raw,
+    pdf_file_path: raw,
   });
 
-  return data?.url || '';
+  const container = unwrapProxyPayload(data);
+  return container?.url || container?.signedUrl || '';
 }
 
 function isPdfAsset(cert, url) {
@@ -37,8 +52,22 @@ function isPdfAsset(cert, url) {
   );
 }
 
+function resolveRecipientName(cert, profile) {
+  return (
+    String(
+      cert?.issued_student_fullname ??
+        profile?.fullname ??
+        profile?.full_name ??
+        (profile
+          ? `${profile.first_name || ''} ${profile.last_name || ''}`.trim()
+          : '') ??
+        'DWCC Student'
+    ).trim() || 'DWCC Student'
+  );
+}
+
 export default function MyCertificates() {
-  const { profile } = useAuth();
+  const { profile, profileError } = useAuth();
   const navigate = useNavigate();
 
   const [certificates, setCertificates] = useState([]);
@@ -46,60 +75,74 @@ export default function MyCertificates() {
   const [loading, setLoading] = useState(true);
   const [selectedCert, setSelectedCert] = useState(null);
   const [downloading, setDownloading] = useState(false);
-  const [notifRefreshKey, setNotifRefreshKey] = useState(0);
+  const [resendingId, setResendingId] = useState(null);
+  const [toastMsg, setToastMsg] = useState('');
+  const [toastError, setToastError] = useState(false);
 
+  const loadCertificateUrl = useCallback(
+    async (cert) => {
+      if (!cert) return '';
+      if (resolvedUrls[cert.certificate_id]) {
+        return resolvedUrls[cert.certificate_id];
+      }
+      const url = await resolveCertificateUrl(cert);
+      if (url) {
+        setResolvedUrls((prev) => ({ ...prev, [cert.certificate_id]: url }));
+      }
+      return url;
+    },
+    [resolvedUrls]
+  );
+
+  const fetchCertificates = useCallback(async () => {
+    if (!profile?.user_id) {
+      if (profileError) setLoading(false);
+      return;
+    }
+
+    setLoading(true);
+
+    try {
+      const payload = await callProxy('getMyCertificates', {
+        studentId: profile.user_id,
+      });
+      const container = unwrapProxyPayload(payload);
+      const list = Array.isArray(container)
+        ? container
+        : Array.isArray(container?.certificates)
+          ? container.certificates
+          : [];
+
+      setCertificates(list);
+
+      const urlEntries = await Promise.all(
+        list.map(async (cert) => {
+          try {
+            const url = await resolveCertificateUrl(cert);
+            return [cert.certificate_id, url];
+          } catch {
+            return [cert.certificate_id, ''];
+          }
+        })
+      );
+
+      setResolvedUrls(Object.fromEntries(urlEntries));
+    } catch {
+      setCertificates([]);
+    } finally {
+      setLoading(false);
+    }
+  }, [profile?.user_id, profileError]);
 
   useEffect(() => {
-    let active = true;
-
-    const fetchCertificates = async () => {
-      if (!profile?.user_id) return;
-      setLoading(true);
-
-      try {
-        const payload = await callProxy('getMyCertificates', {
-          studentId: profile.user_id,
-        });
-        const list = Array.isArray(payload) ? payload : payload?.certificates || [];
-
-        if (!active) return;
-        setCertificates(list);
-
-        const urlEntries = await Promise.all(
-          list.map(async (cert) => {
-            try {
-              const url = await resolveCertificateUrl(cert);
-              return [cert.certificate_id, url];
-            } catch {
-              return [cert.certificate_id, ''];
-            }
-          })
-        );
-
-        if (active) {
-          setResolvedUrls(Object.fromEntries(urlEntries));
-        }
-      } catch {
-        if (active) {
-          setCertificates([]);
-        }
-      } finally {
-        if (active) {
-          setLoading(false);
-        }
-      }
-    };
-
     fetchCertificates();
-
-    return () => {
-      active = false;
-    };
-  }, [profile?.user_id]);
+  }, [fetchCertificates]);
 
   const formatShortDate = (isoString) => {
     if (!isoString) return 'Date N/A';
-    return new Date(isoString).toLocaleDateString('en-US', {
+    const dt = new Date(isoString);
+    if (Number.isNaN(dt.getTime())) return String(isoString);
+    return dt.toLocaleDateString('en-US', {
       month: 'short',
       day: 'numeric',
       year: 'numeric',
@@ -108,11 +151,24 @@ export default function MyCertificates() {
 
   const formatLongDate = (isoString) => {
     if (!isoString) return 'Date N/A';
-    return new Date(isoString).toLocaleDateString('en-US', {
+    const dt = new Date(isoString);
+    if (Number.isNaN(dt.getTime())) return String(isoString);
+    return dt.toLocaleDateString('en-US', {
       month: 'long',
       day: 'numeric',
       year: 'numeric',
     });
+  };
+
+  const handleOpenCertificate = async (cert) => {
+    setSelectedCert(cert);
+    if (!resolvedUrls[cert.certificate_id]) {
+      try {
+        await loadCertificateUrl(cert);
+      } catch {
+        // Fallback preview sheet will still render
+      }
+    }
   };
 
   const handleDownloadCertificate = async (cert) => {
@@ -120,8 +176,30 @@ export default function MyCertificates() {
     setDownloading(true);
 
     try {
-      const fileUrl =
-        resolvedUrls[cert.certificate_id] || (await resolveCertificateUrl(cert));
+      let fileUrl = await loadCertificateUrl(cert);
+
+      // If no stored file URL exists yet, generate the PDF on-demand so download works cleanly
+      if (!fileUrl && profile?.user_id) {
+        const ev = Array.isArray(cert.events) ? cert.events[0] : cert.events;
+        const clearance = Array.isArray(ev?.facility_clearances)
+          ? ev.facility_clearances[0]
+          : ev?.facility_clearances;
+        const generated = await generateCertificateForStudent({
+          eventId: cert.event_id,
+          eventTitle: ev?.title || cert.event_id,
+          eventDate: clearance?.event_date || cert.issued_at,
+          studentId: profile.user_id,
+          studentFullName: resolveRecipientName(cert, profile),
+        });
+        fileUrl = generated?.downloadUrl || '';
+        if (fileUrl) {
+          setResolvedUrls((prev) => ({
+            ...prev,
+            [cert.certificate_id]: fileUrl,
+          }));
+        }
+      }
+
       const extension = isPdfAsset(cert, fileUrl) ? 'pdf' : 'png';
 
       if (fileUrl) {
@@ -129,14 +207,17 @@ export default function MyCertificates() {
           const res = await fetch(fileUrl);
           if (res.ok) {
             const blob = await res.blob();
+            const isBlobPdf =
+              extension === 'pdf' || blob.type === 'application/pdf';
+            const finalExt = isBlobPdf ? 'pdf' : 'png';
             const blobUrl = URL.createObjectURL(blob);
             const link = document.createElement('a');
             link.href = blobUrl;
-            link.download = `${cert.certificate_code || 'certificate'}.${extension}`;
+            link.download = `${cert.certificate_code || 'certificate'}.${finalExt}`;
             document.body.appendChild(link);
             link.click();
             link.remove();
-            URL.revokeObjectURL(blobUrl);
+            setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
             return;
           }
         } catch {
@@ -152,18 +233,119 @@ export default function MyCertificates() {
     }
   };
 
+  const handleResendEmail = async (cert) => {
+    if (!cert || !profile?.user_id) return;
+    setResendingId(cert.certificate_id);
+    setToastMsg('');
+    setToastError(false);
+
+    try {
+      const ev = Array.isArray(cert.events) ? cert.events[0] : cert.events;
+      const clearance = Array.isArray(ev?.facility_clearances)
+        ? ev.facility_clearances[0]
+        : ev?.facility_clearances;
+      const eventDate = clearance?.event_date || cert.issued_at;
+      const recipientName = resolveRecipientName(cert, profile);
+      const recipientEmail = String(profile?.email || '').trim();
+
+      if (!recipientEmail) {
+        setToastError(true);
+        setToastMsg('No recipient email address found on your account profile.');
+        return;
+      }
+
+      let fileUrl = await loadCertificateUrl(cert);
+      let pdfBase64 = '';
+      let pdfFilePath = String(cert.pdf_file_path || '').trim();
+
+      // Generate & upload PDF only when no file path or URL exists yet
+      if (!fileUrl && !pdfFilePath) {
+        const generated = await generateCertificateForStudent({
+          eventId: cert.event_id,
+          eventTitle: ev?.title || cert.event_id,
+          eventDate,
+          studentId: profile.user_id,
+          studentFullName: recipientName,
+        });
+        fileUrl = generated?.downloadUrl || '';
+        pdfBase64 = generated?.pdfBase64 || '';
+        pdfFilePath = generated?.pdf_file_path || '';
+        if (fileUrl) {
+          setResolvedUrls((prev) => ({
+            ...prev,
+            [cert.certificate_id]: fileUrl,
+          }));
+        }
+      }
+
+      const dispatchPayload = {
+        studentId: profile.user_id,
+        student_id: profile.user_id,
+        eventId: cert.event_id,
+        event_id: cert.event_id,
+        certificateId: cert.certificate_id,
+        certificate_id: cert.certificate_id,
+        certificateCode: cert.certificate_code,
+        certificate_code: cert.certificate_code,
+        studentName: recipientName,
+        student_name: recipientName,
+        eventTitle: ev?.title || '',
+        event_title: ev?.title || '',
+        eventDate: formatLongDate(eventDate),
+        event_date: formatLongDate(eventDate),
+        recipientEmail,
+        recipient_email: recipientEmail,
+        pdfFilePath,
+        pdf_file_path: pdfFilePath,
+        certificateUrl: fileUrl || '',
+        certificate_url: fileUrl || '',
+        ...(pdfBase64 ? { pdfBase64, pdf_base64: pdfBase64 } : {}),
+      };
+
+      let res;
+      try {
+        res = await callProxy('issueOrResendEventCertificate', dispatchPayload);
+      } catch {
+        res = await callProxy('dispatchCertificateEmail', dispatchPayload);
+      }
+
+      const container = unwrapProxyPayload(res);
+      const serverError =
+        container?.emailError || container?.error || res?.error || '';
+      const sent = Boolean(
+        !serverError &&
+          (container?.emailSent ||
+            container?.success ||
+            container?.certificate?.email_dispatch_status === 'Sent' ||
+            container?.email_dispatch_status === 'Sent' ||
+            res?.email_dispatch_status === 'Sent')
+      );
+
+      setToastError(!sent);
+      setToastMsg(
+        sent
+          ? `Certificate (${cert.certificate_code}) resent to ${container?.recipientEmail || recipientEmail}.`
+          : `Email dispatch status: ${serverError || 'Failed'}.`
+      );
+      await fetchCertificates();
+    } catch (err) {
+      setToastError(true);
+      setToastMsg(err?.message || 'Unable to resend certificate email.');
+    } finally {
+      setResendingId(null);
+    }
+  };
+
   const renderCertificateSheet = (cert, compact = false) => {
     const ev = Array.isArray(cert.events) ? cert.events[0] : cert.events;
+    const dept = Array.isArray(ev?.departments)
+      ? ev.departments[0]
+      : ev?.departments;
     const clearance = Array.isArray(ev?.facility_clearances)
       ? ev.facility_clearances[0]
       : ev?.facility_clearances;
     const eventDate = clearance?.event_date || cert.issued_at;
-    const recipientName =
-      cert.issued_student_fullname ||
-      (profile
-        ? `${profile.first_name || ''} ${profile.last_name || ''}`.trim()
-        : '') ||
-      'DWCC Student';
+    const recipientName = resolveRecipientName(cert, profile);
 
     const assetUrl = resolvedUrls[cert.certificate_id] || '';
     const isPdf = isPdfAsset(cert, assetUrl);
@@ -245,7 +427,11 @@ export default function MyCertificates() {
           </p>
         </div>
 
-        <div className={compact ? 'space-y-0.5 my-auto' : 'space-y-2 my-auto w-full'}>
+        <div
+          className={
+            compact ? 'space-y-0.5 my-auto' : 'space-y-2 my-auto w-full'
+          }
+        >
           <p className={`text-gray-400 ${compact ? 'text-[5.5px]' : 'text-xs'}`}>
             This certificate is proudly presented to
           </p>
@@ -256,7 +442,11 @@ export default function MyCertificates() {
           >
             {recipientName}
           </p>
-          <p className={`text-gray-400 pt-0.5 ${compact ? 'text-[5.5px]' : 'text-xs'}`}>
+          <p
+            className={`text-gray-400 pt-0.5 ${
+              compact ? 'text-[5.5px]' : 'text-xs'
+            }`}
+          >
             for actively participating in
           </p>
           <p
@@ -266,7 +456,11 @@ export default function MyCertificates() {
           >
             {ev?.title || 'DWCC Campus Event'}
           </p>
-          <p className={`text-gray-400 ${compact ? 'text-[5px]' : 'text-[11px]'}`}>
+          <p
+            className={`text-gray-400 ${
+              compact ? 'text-[5px]' : 'text-[11px]'
+            }`}
+          >
             {formatLongDate(eventDate)} · DWCC
           </p>
         </div>
@@ -277,7 +471,7 @@ export default function MyCertificates() {
               compact ? 'text-[6px]' : 'text-xs'
             }`}
           >
-            {ev?.departments?.department_name || 'Office of Student Affairs'}
+            {dept?.department_name || 'Office of Student Affairs'}
           </p>
           <p
             className={`font-mono font-semibold text-[#1D4B2C] ${
@@ -291,9 +485,12 @@ export default function MyCertificates() {
     );
   };
 
+  const selectedAssetUrl = selectedCert
+    ? resolvedUrls[selectedCert.certificate_id] || ''
+    : '';
+
   return (
     <SidebarLayout
-      key={notifRefreshKey}
       portalLabel="DWCC STUDENT PORTAL"
       navItems={STUDENT_NAV_ITEMS}
     >
@@ -309,6 +506,18 @@ export default function MyCertificates() {
             A collection of the moments you showed up for.
           </p>
         </div>
+
+        {toastMsg && (
+          <div
+            className={`rounded-xl border px-4 py-3 text-xs font-medium ${
+              toastError
+                ? 'bg-red-50 border-red-200 text-red-700'
+                : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+            }`}
+          >
+            {toastMsg}
+          </div>
+        )}
 
         {loading ? (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-2">
@@ -330,7 +539,8 @@ export default function MyCertificates() {
                 Your first certificate is ahead.
               </h2>
               <p className="text-xs text-gray-500 mt-1.5 max-w-sm leading-relaxed">
-                Attend an event and complete its evaluation. Your certificate will appear here and in your Gmail.
+                Attend an event and complete its evaluation. Your certificate
+                will appear here and in your Gmail.
               </p>
 
               <button
@@ -345,7 +555,8 @@ export default function MyCertificates() {
         ) : (
           <>
             <div className="rounded-2xl bg-[#F2F7F4] border border-[#E2ECE6] px-5 py-3.5 text-xs text-gray-600">
-              Your certificates are also delivered to your Gmail.
+              Your certificates are also delivered to your DWCC Gmail as a
+              downloadable PDF attachment.
             </div>
 
             <div className="flex items-center justify-between pt-1">
@@ -363,6 +574,7 @@ export default function MyCertificates() {
                 const ev = Array.isArray(cert.events)
                   ? cert.events[0]
                   : cert.events;
+                const emailStatus = cert.email_dispatch_status || 'Pending';
 
                 return (
                   <article
@@ -382,20 +594,49 @@ export default function MyCertificates() {
                         </h3>
                         <p className="text-[11px] text-gray-400">
                           Issued {formatShortDate(cert.issued_at)} · Email:{' '}
-                          {cert.email_dispatch_status || 'Pending'}
+                          <span
+                            className={`font-medium ${
+                              emailStatus === 'Sent'
+                                ? 'text-[#1D4B2C]'
+                                : emailStatus === 'Failed'
+                                  ? 'text-red-600'
+                                  : 'text-gray-600'
+                            }`}
+                          >
+                            {emailStatus}
+                          </span>
                         </p>
                         <p className="text-[11px] font-mono font-semibold text-[#1D4B2C]">
                           {cert.certificate_code}
                         </p>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() => setSelectedCert(cert)}
-                        className="w-full py-2.5 px-4 rounded-xl border border-gray-200 hover:border-[#1D4B2C] hover:bg-[#F2F7F4] text-xs font-semibold text-gray-900 transition-colors"
-                      >
-                        View &amp; Download Certificate
-                      </button>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleOpenCertificate(cert)}
+                          className="flex-1 py-2.5 px-4 rounded-xl border border-gray-200 hover:border-[#1D4B2C] hover:bg-[#F2F7F4] text-xs font-semibold text-gray-900 transition-colors"
+                        >
+                          View &amp; Download Certificate
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={resendingId === cert.certificate_id}
+                          onClick={() => handleResendEmail(cert)}
+                          title="Send or resend certificate PDF to your DWCC Gmail"
+                          className="py-2.5 px-3 rounded-xl border border-gray-200 hover:border-[#1D4B2C] hover:bg-[#F2F7F4] text-xs font-semibold text-[#1D4B2C] disabled:opacity-50 transition-colors flex items-center gap-1"
+                        >
+                          <RefreshCw
+                            className={`w-3.5 h-3.5 ${
+                              resendingId === cert.certificate_id
+                                ? 'animate-spin'
+                                : ''
+                            }`}
+                          />
+                          <span>Resend</span>
+                        </button>
+                      </div>
                     </div>
                   </article>
                 );
@@ -436,15 +677,29 @@ export default function MyCertificates() {
               </div>
             </div>
 
-            <div className="space-y-1">
-              <p className="text-[11px] text-gray-400">Verification code</p>
-              <p className="text-xs font-mono font-bold text-gray-900">
-                {selectedCert.certificate_code}
-              </p>
-              <p className="text-[11px] text-gray-400 pt-1">
-                Certificate PDF · Email status:{' '}
-                {selectedCert.email_dispatch_status || 'Pending'}
-              </p>
+            <div className="flex flex-wrap items-end justify-between gap-3">
+              <div className="space-y-1">
+                <p className="text-[11px] text-gray-400">Verification code</p>
+                <p className="text-xs font-mono font-bold text-gray-900">
+                  {selectedCert.certificate_code}
+                </p>
+                <p className="text-[11px] text-gray-400 pt-0.5">
+                  Certificate PDF · Email status:{' '}
+                  {selectedCert.email_dispatch_status || 'Pending'}
+                </p>
+              </div>
+
+              {selectedAssetUrl && (
+                <a
+                  href={selectedAssetUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#1D4B2C] hover:underline"
+                >
+                  <span>Open in new tab</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              )}
             </div>
 
             <button

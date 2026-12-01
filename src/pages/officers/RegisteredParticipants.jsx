@@ -43,11 +43,57 @@ function formatDateTimePHT(isoTimestamp) {
 }
 
 function getStudentUser(row) {
-  if (!row) return null;
-  if (Array.isArray(row.users)) return row.users[0] || null;
-  if (row.users && typeof row.users === 'object') return row.users;
-  if (row.student && typeof row.student === 'object') return row.student;
+  if (!row || typeof row !== 'object') return null;
+
+  const candidates = [
+    row.users,
+    row.user,
+    row.student,
+    row.students,
+  ];
+
+  for (const cand of candidates) {
+    if (Array.isArray(cand) && cand[0] && typeof cand[0] === 'object') {
+      return cand[0];
+    }
+    if (cand && typeof cand === 'object') {
+      return cand;
+    }
+  }
+
+  if (
+    row.first_name ||
+    row.last_name ||
+    row.fullname ||
+    row.full_name ||
+    row.student_name ||
+    row.dwcc_id_number
+  ) {
+    return row;
+  }
+
   return null;
+}
+
+function formatStudentName(row, userObj) {
+  const src = userObj || row || {};
+  const combined = `${src.first_name || ''} ${src.last_name || ''}`.trim();
+  if (combined) return combined;
+
+  const singleName = String(
+    src.fullname ||
+      src.full_name ||
+      src.student_name ||
+      src.name ||
+      row?.fullname ||
+      row?.full_name ||
+      row?.student_name ||
+      ''
+  ).trim();
+  if (singleName) return singleName;
+
+  const sid = row?.student_id ?? src?.user_id ?? src?.student_id;
+  return sid != null && sid !== '' ? `Student #${sid}` : 'Unknown Student';
 }
 
 function isPendingStatus(status = '') {
@@ -285,16 +331,20 @@ export default function RegisteredParticipants() {
 
     return base.filter((row) => {
       const u = getStudentUser(row);
-      const fullName = `${u?.first_name || ''} ${u?.last_name || ''}`
-        .trim()
-        .toLowerCase();
-      const dwccId = String(u?.dwcc_id_number || '').toLowerCase();
+      const displayName = formatStudentName(row, u).toLowerCase();
+      const extraName = String(
+        u?.fullname || u?.full_name || row?.fullname || row?.full_name || ''
+      ).toLowerCase();
+      const dwccId = String(
+        u?.dwcc_id_number || row?.dwcc_id_number || ''
+      ).toLowerCase();
       const refNo = String(
         row?.payment_reference_no || row?.paymentReferenceNo || ''
       ).toLowerCase();
       const statusStr = String(row?.registration_status || '').toLowerCase();
       return (
-        fullName.includes(q) ||
+        displayName.includes(q) ||
+        extraName.includes(q) ||
         dwccId.includes(q) ||
         refNo.includes(q) ||
         statusStr.includes(q)
@@ -520,9 +570,8 @@ export default function RegisteredParticipants() {
                 ) : (
                   filteredRegistrations.map((row) => {
                     const u = getStudentUser(row);
-                    const fullName = u
-                      ? `${u.first_name || ''} ${u.last_name || ''}`.trim()
-                      : `Student #${row.student_id}`;
+                    const fullName = formatStudentName(row, u);
+                    const dwccId = u?.dwcc_id_number || row?.dwcc_id_number || '—';
                     const statusLabel =
                       row.registration_status || 'Registered';
                     const pending = isPendingStatus(statusLabel);
@@ -546,7 +595,7 @@ export default function RegisteredParticipants() {
                           {fullName}
                         </td>
                         <td className="py-3.5 px-3 font-mono text-gray-600">
-                          {u?.dwcc_id_number || '—'}
+                          {dwccId}
                         </td>
                         <td className="py-3.5 px-3 text-gray-600">
                           {refNo || receiptPath ? (

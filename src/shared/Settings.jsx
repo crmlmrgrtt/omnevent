@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Eye, EyeOff } from 'lucide-react';
 import SidebarLayout from '../shared/SidebarLayout';
 import { callProxy } from '../lib/backendProxy';
 import { useAuth } from '../context/AuthContext';
@@ -23,6 +24,10 @@ export default function Setting({
   const [oldPassword, setOldPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+
+  const [showOldPassword, setShowOldPassword] = useState(false);
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
   const [isSaving, setIsSaving] = useState(false);
   const [statusMessage, setStatusMessage] = useState(null);
@@ -110,6 +115,9 @@ export default function Setting({
       setOldPassword('');
       setNewPassword('');
       setConfirmPassword('');
+      setShowOldPassword(false);
+      setShowNewPassword(false);
+      setShowConfirmPassword(false);
 
       if (updatedProfile && typeof onProfileUpdated === 'function') {
         onProfileUpdated(updatedProfile);
@@ -148,6 +156,9 @@ export default function Setting({
 
   const editableInputClass =
     'mt-2 w-full rounded-xl border border-gray-200 bg-white px-3.5 py-2.5 text-xs text-gray-900 placeholder:text-gray-400 focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15 focus:outline-none';
+
+  const passwordInputClass =
+    'w-full rounded-xl border border-gray-200 bg-white pl-3.5 pr-9 py-2.5 text-xs text-gray-900 placeholder:text-gray-400 focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15 focus:outline-none';
 
   return (
     <SidebarLayout portalLabel={resolvedPortalLabel} navItems={navItems}>
@@ -281,15 +292,34 @@ export default function Setting({
               >
                 Old Password
               </label>
-              <input
-                id="settings-old-password"
-                type="password"
-                autoComplete="current-password"
-                value={oldPassword}
-                onChange={(e) => setOldPassword(e.target.value)}
-                placeholder="Enter your password"
-                className={editableInputClass}
-              />
+              <div className="relative mt-2">
+                <input
+                  id="settings-old-password"
+                  type={showOldPassword ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  value={oldPassword}
+                  onChange={(e) => setOldPassword(e.target.value)}
+                  placeholder="Enter your password"
+                  className={passwordInputClass}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowOldPassword((prev) => !prev)}
+                  aria-label={
+                    showOldPassword ? 'Hide old password' : 'Show old password'
+                  }
+                  title={
+                    showOldPassword ? 'Hide old password' : 'Show old password'
+                  }
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 cursor-pointer"
+                >
+                  {showOldPassword ? (
+                    <EyeOff className="h-4 w-4" />
+                  ) : (
+                    <Eye className="h-4 w-4" />
+                  )}
+                </button>
+              </div>
             </div>
 
             <div>
@@ -299,15 +329,34 @@ export default function Setting({
               >
                 New Password
               </label>
-              <input
-                id="settings-new-password"
-                type="password"
-                autoComplete="new-password"
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="Enter your password"
-                className={editableInputClass}
-              />
+              <div className="relative mt-2">
+                <input
+                  id="settings-new-password"
+                  type={showNewPassword ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="Enter your password"
+                  className={passwordInputClass}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowNewPassword((prev) => !prev)}
+                  aria-label={
+                    showNewPassword ? 'Hide new password' : 'Show new password'
+                  }
+                  title={
+                    showNewPassword ? 'Hide new password' : 'Show new password'
+                  }
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 cursor-pointer"
+                >
+                  {showNewPassword ? (
+                    <EyeOff className="h-4 w-4" />
+                  ) : (
+                    <Eye className="h-4 w-4" />
+                  )}
+                </button>
+              </div>
             </div>
 
             <div>
@@ -317,15 +366,38 @@ export default function Setting({
               >
                 New Password Again
               </label>
-              <input
-                id="settings-new-password-again"
-                type="password"
-                autoComplete="new-password"
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                placeholder="Enter your password"
-                className={editableInputClass}
-              />
+              <div className="relative mt-2">
+                <input
+                  id="settings-new-password-again"
+                  type={showConfirmPassword ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Enter your password"
+                  className={passwordInputClass}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowConfirmPassword((prev) => !prev)}
+                  aria-label={
+                    showConfirmPassword
+                      ? 'Hide new password again'
+                      : 'Show new password again'
+                  }
+                  title={
+                    showConfirmPassword
+                      ? 'Hide new password again'
+                      : 'Show new password again'
+                  }
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 cursor-pointer"
+                >
+                  {showConfirmPassword ? (
+                    <EyeOff className="h-4 w-4" />
+                  ) : (
+                    <Eye className="h-4 w-4" />
+                  )}
+                </button>
+              </div>
             </div>
           </div>
         </section>

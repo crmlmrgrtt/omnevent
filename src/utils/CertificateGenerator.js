@@ -1,5 +1,5 @@
 import { jsPDF } from 'jspdf';
-import { supabase } from '../lib/supabaseClient';
+import { callProxy } from '../lib/backendProxy';
 
 function formatCertDate(input) {
   if (!input) return 'Date TBA';
@@ -22,60 +22,44 @@ function loadImage(src) {
   });
 }
 
-async function resolveStorageUrl(filePath) {
+function arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function unwrapProxyData(res) {
+  if (res && typeof res === 'object' && res.data && !Array.isArray(res.data)) {
+    return res.data;
+  }
+  return res || {};
+}
+
+async function resolveStorageUrl(filePath, certificateId = null) {
   if (!filePath) return '';
   const raw = String(filePath).trim();
   if (/^https?:\/\//i.test(raw)) return raw;
 
-  for (const bucket of ['issued-certificates', 'event-banners']) {
-    const { data, error } = await supabase.storage
-      .from(bucket)
-      .createSignedUrl(raw, 60 * 60 * 24 * 7);
-    if (!error && data?.signedUrl) {
-      return data.signedUrl;
-    }
+  try {
+    const res = await callProxy('getCertificateAssetUrl', {
+      certificateId,
+      certificate_id: certificateId,
+      filePath: raw,
+      pdf_file_path: raw,
+    });
+    const data = unwrapProxyData(res);
+    return data?.url || data?.signedUrl || '';
+  } catch {
+    return '';
   }
-
-  return '';
 }
 
-/**
- * Generates a certificate PDF from `certificate_templates` and records it in `issued_certificates`.
- * Keeps `pdf_file_path` as a short relative path (`issued/...pdf`) to stay within VARCHAR(255),
- * while returning `downloadUrl` and `pdfBase64` for immediate email dispatch.
- */
-export async function generateCertificateForStudent({
-  eventId,
-  eventTitle,
-  eventDate,
-  studentId,
-  studentFullName,
-}) {
-  // 1. Return existing issued certificate if already generated for this student & event
-  const { data: existingCert } = await supabase
-    .from('issued_certificates')
-    .select('certificate_id, certificate_code, pdf_file_path, email_dispatch_status')
-    .eq('event_id', eventId)
-    .eq('student_id', studentId)
-    .maybeSingle();
-
-  if (existingCert) {
-    const downloadUrl = await resolveStorageUrl(existingCert.pdf_file_path);
-    return {
-      ...existingCert,
-      downloadUrl,
-      pdfBase64: '',
-    };
-  }
-
-  // 2. Fetch event's saved certificate template layout
-  const { data: certTpl } = await supabase
-    .from('certificate_templates')
-    .select('template_file_path, placeholder_positions_json')
-    .eq('event_id', eventId)
-    .maybeSingle();
-
-  let fields = [
+function normalizeFields(rawJson) {
+  const defaults = [
     {
       tag: '{{student_name}}',
       xPercent: 50,
@@ -99,18 +83,65 @@ export async function generateCertificateForStudent({
     },
   ];
 
-  if (certTpl?.placeholder_positions_json) {
-    try {
-      const parsed = JSON.parse(certTpl.placeholder_positions_json);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        fields = parsed;
-      }
-    } catch {
-      // Keep default fields if JSON is malformed
-    }
+  if (!rawJson) return defaults;
+
+  try {
+    const parsed = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
+    if (!Array.isArray(parsed) || parsed.length === 0) return defaults;
+
+    return parsed.map((item) => ({
+      tag: String(item?.tag ?? item?.placeholder ?? item?.key ?? '').trim(),
+      xPercent: Number(item?.xPercent ?? item?.x ?? 50),
+      yPercent: Number(item?.yPercent ?? item?.y ?? 50),
+      fontSize: Number(item?.fontSize ?? item?.size ?? 24),
+      alignment: String(item?.alignment ?? item?.align ?? 'Center'),
+    }));
+  } catch {
+    return defaults;
+  }
+}
+
+/**
+ * Generates a certificate PDF from `certificate_templates` and records it in `issued_certificates`
+ * via Cloudflare Worker proxy actions.
+ */
+export async function generateCertificateForStudent({
+  eventId,
+  eventTitle,
+  eventDate,
+  studentId,
+  studentFullName,
+}) {
+  // 1. Fetch existing certificate & event's saved template via Worker proxy
+  const setupRes = await callProxy('getCertificateTemplateForEvent', {
+    eventId,
+    event_id: eventId,
+    studentId,
+    student_id: studentId,
+  });
+  const setupData = unwrapProxyData(setupRes);
+
+  const existingCert = setupData?.existingCertificate || null;
+  if (existingCert?.certificate_id) {
+    const downloadUrl =
+      existingCert.downloadUrl ||
+      (await resolveStorageUrl(
+        existingCert.pdf_file_path,
+        existingCert.certificate_id
+      ));
+    return {
+      ...existingCert,
+      downloadUrl,
+      pdfBase64: '',
+    };
   }
 
-  const certificateCode = `CERT-${eventId}-${studentId}-${Date.now().toString(36).toUpperCase()}`;
+  const certTpl = setupData?.template || null;
+  const fields = normalizeFields(certTpl?.placeholder_positions_json);
+
+  const certificateCode = `CERT-${eventId}-${studentId}-${Date.now()
+    .toString(36)
+    .toUpperCase()}`;
   const formattedDate = formatCertDate(eventDate);
   const cleanName = (studentFullName || 'DWCC Student').trim();
 
@@ -121,20 +152,24 @@ export async function generateCertificateForStudent({
     '{{certificate_code}}': certificateCode,
   };
 
-  // 3. Render certificate onto an HTML5 Canvas (1200x750 landscape)
+  // 2. Render certificate onto an HTML5 Canvas (1200x750 landscape)
   const canvas = document.createElement('canvas');
   canvas.width = 1200;
   canvas.height = 750;
   const ctx = canvas.getContext('2d');
 
   let drewCustomBg = false;
-  const templateSrc = certTpl?.template_file_path || '';
-  if (/^https?:\/\//i.test(templateSrc)) {
+  const templateSrc =
+    setupData?.templateImageUrl ||
+    (await resolveStorageUrl(certTpl?.template_file_path));
+
+  if (templateSrc) {
     try {
       const bgImg = await loadImage(templateSrc);
       ctx.drawImage(bgImg, 0, 0, canvas.width, canvas.height);
       drewCustomBg = true;
-    } catch {
+    } catch (imgErr) {
+      console.warn('Could not load custom template background image:', imgErr);
       drewCustomBg = false;
     }
   }
@@ -158,29 +193,41 @@ export async function generateCertificateForStudent({
 
     ctx.fillStyle = '#6B7280';
     ctx.font = '20px sans-serif';
-    ctx.fillText('This certificate is proudly awarded to', canvas.width / 2, 265);
+    ctx.fillText(
+      'This certificate is proudly awarded to',
+      canvas.width / 2,
+      265
+    );
   }
 
   // Draw positioned dynamic placeholders
   for (const field of fields) {
     const textToDraw = tagValues[field.tag] ?? field.tag;
-    const xPos = ((Number(field.xPercent) || 50) / 100) * canvas.width;
-    const yPos = ((Number(field.yPercent) || 50) / 100) * canvas.height;
-    const fontPx = Math.max(14, Number(field.fontSize) || 24);
+    const xPos =
+      ((Number.isFinite(field.xPercent) ? field.xPercent : 50) / 100) *
+      canvas.width;
+    const yPos =
+      ((Number.isFinite(field.yPercent) ? field.yPercent : 50) / 100) *
+      canvas.height;
+    const fontPx = Math.max(
+      14,
+      Number.isFinite(field.fontSize) ? field.fontSize : 24
+    );
 
     ctx.fillStyle = '#111827';
     ctx.font = `bold ${fontPx}px sans-serif`;
+    const alignLower = String(field.alignment || 'Center').toLowerCase();
     ctx.textAlign =
-      field.alignment === 'Left'
+      alignLower === 'left'
         ? 'left'
-        : field.alignment === 'Right'
-        ? 'right'
-        : 'center';
+        : alignLower === 'right'
+          ? 'right'
+          : 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(textToDraw, xPos, yPos);
   }
 
-  // 4. Convert canvas into a landscape PDF Blob & base64 string
+  // 3. Convert canvas into a landscape PDF base64 string
   const imgDataUrl = canvas.toDataURL('image/png', 0.95);
   const pdf = new jsPDF({
     orientation: 'landscape',
@@ -189,67 +236,37 @@ export async function generateCertificateForStudent({
   });
   pdf.addImage(imgDataUrl, 'PNG', 0, 0, canvas.width, canvas.height);
 
-  const pdfBlob = pdf.output('blob');
-  const pdfDataUri = pdf.output('datauristring');
-  const pdfBase64 = pdfDataUri.includes(',') ? pdfDataUri.split(',')[1] : '';
-
+  const pdfArrayBuffer = pdf.output('arraybuffer');
+  const pdfBase64 = arrayBufferToBase64(pdfArrayBuffer);
   const storagePath = `issued/${eventId}/${studentId}-${certificateCode}.pdf`;
-  let downloadUrl = '';
 
-  const { error: issuedBucketErr } = await supabase.storage
-    .from('issued-certificates')
-    .upload(storagePath, pdfBlob, {
-      contentType: 'application/pdf',
-      upsert: true,
-    });
+  // 4. Upload PDF & insert `issued_certificates` record via Worker proxy
+  const saveRes = await callProxy('saveIssuedCertificateRecord', {
+    certificate_code: certificateCode,
+    certificateCode,
+    event_id: eventId,
+    eventId,
+    student_id: studentId,
+    studentId,
+    issued_student_fullname: cleanName,
+    studentFullName: cleanName,
+    pdf_file_path: storagePath,
+    pdfFilePath: storagePath,
+    pdf_base64: pdfBase64,
+    pdfBase64,
+  });
 
-  if (!issuedBucketErr) {
-    const { data: signedData } = await supabase.storage
-      .from('issued-certificates')
-      .createSignedUrl(storagePath, 60 * 60 * 24 * 7);
-    downloadUrl = signedData?.signedUrl || '';
-  } else {
-    console.error('issued-certificates upload error:', issuedBucketErr);
-
-    const { error: fallbackUploadErr } = await supabase.storage
-      .from('event-banners')
-      .upload(storagePath, pdfBlob, {
-        contentType: 'application/pdf',
-        upsert: true,
-      });
-
-    if (!fallbackUploadErr) {
-      const { data: pubData } = supabase.storage
-        .from('event-banners')
-        .getPublicUrl(storagePath);
-      downloadUrl = pubData?.publicUrl || '';
-    } else {
-      console.error('event-banners fallback upload error:', fallbackUploadErr);
-      throw new Error(
-        `Failed to upload certificate PDF: ${issuedBucketErr.message || fallbackUploadErr.message}`
-      );
-    }
-  }
-
-  // 5. Insert record into `issued_certificates` using the short `storagePath`
-  const { data: insertedCert, error: insertErr } = await supabase
-    .from('issued_certificates')
-    .insert({
-      certificate_code: certificateCode,
-      event_id: eventId,
-      student_id: studentId,
-      issued_student_fullname: cleanName,
-      pdf_file_path: storagePath,
-      email_dispatch_status: 'Pending',
-    })
-    .select('certificate_id, certificate_code, pdf_file_path, email_dispatch_status')
-    .single();
-
-  if (insertErr) throw insertErr;
+  const savedData = unwrapProxyData(saveRes);
+  const certRecord = savedData?.certificate || savedData;
 
   return {
-    ...insertedCert,
-    downloadUrl,
+    ...certRecord,
+    downloadUrl:
+      savedData?.downloadUrl ||
+      (await resolveStorageUrl(
+        certRecord?.pdf_file_path || storagePath,
+        certRecord?.certificate_id
+      )),
     pdfBase64,
   };
 }

@@ -1,13 +1,9 @@
-import { useEffect, useState } from 'react';
-import {
-  CheckCircle2,
-  X,
-} from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { CheckCircle2, X } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 import { generateCertificateForStudent } from '../../utils/CertificateGenerator';
-
 import { STUDENT_NAV_ITEMS } from './BrowseEvents';
 
 const DEFAULT_CERTIFICATE_MESSAGE =
@@ -17,9 +13,55 @@ function interpolateDeliveryMessage(templateText, values) {
   const base = String(templateText || '').trim() || DEFAULT_CERTIFICATE_MESSAGE;
   return base
     .replace(/\{\{\s*student_name\s*\}\}/gi, values.studentName || '')
+    .replace(/\{\{\s*fullname\s*\}\}/gi, values.studentName || '')
     .replace(/\{\{\s*event_title\s*\}\}/gi, values.eventTitle || '')
     .replace(/\{\{\s*event_date\s*\}\}/gi, values.eventDate || '')
-    .replace(/\{\{\s*certificate_code\s*\}\}/gi, values.certificateCode || '');
+    .replace(/\{\{\s*certificate_code\s*\}\}/gi, values.certificateCode || '')
+    .replace(/\{\{\s*department_name\s*\}\}/gi, values.departmentName || 'DWCC');
+}
+
+function formatDate(dateInput) {
+  if (!dateInput) return 'Date TBA';
+  const dt = new Date(dateInput);
+  if (Number.isNaN(dt.getTime())) return String(dateInput);
+  return dt.toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
+}
+
+function resolveStudentFullName(profile) {
+  return (
+    String(
+      profile?.fullname ??
+        profile?.full_name ??
+        [profile?.first_name, profile?.last_name].filter(Boolean).join(' ') ??
+        profile?.email ??
+        'DWCC Student'
+    ).trim() || 'DWCC Student'
+  );
+}
+
+function resolveStudentEmail(profile) {
+  return String(
+    profile?.email ??
+      profile?.dwcc_email ??
+      profile?.user_email ??
+      ''
+  ).trim();
+}
+
+function unwrapProxyPayload(payload) {
+  if (
+    payload &&
+    typeof payload === 'object' &&
+    payload.data &&
+    !Array.isArray(payload.data)
+  ) {
+    return payload.data;
+  }
+  return payload || {};
 }
 
 export default function MyEvaluations() {
@@ -36,21 +78,57 @@ export default function MyEvaluations() {
   const [feedback, setFeedback] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
-  const fetchAttendedEvaluations = async () => {
+  const fetchAttendedEvaluations = useCallback(async () => {
     if (!profile?.user_id) return;
     setLoading(true);
+    setErrorMsg('');
 
     try {
       const payload = await callProxy('getStudentEvaluations', {
         studentId: profile.user_id,
       });
 
-      const logs = Array.isArray(payload?.logs) ? payload.logs : [];
-      const submittedRows = Array.isArray(payload?.submittedRows)
-        ? payload.submittedRows
+      const container = unwrapProxyPayload(payload);
+
+      if (Array.isArray(container?.evaluations)) {
+        const seen = new Set();
+        const normalized = [];
+
+        for (const item of container.evaluations) {
+          const evId = item?.event_id;
+          if (!evId || seen.has(evId)) continue;
+          seen.add(evId);
+
+          const isCompleted = Boolean(
+            item?.has_submitted ||
+              item?.eval_status === 'Submitted' ||
+              item?.certificate?.certificate_code
+          );
+
+          normalized.push({
+            ...item,
+            event_id: evId,
+            title: item?.title || 'Untitled Event',
+            eventDate: item?.event_date || item?.check_in_timestamp || null,
+            venueName: item?.venue_name || 'Online / Campus Venue',
+            departmentLabel:
+              item?.department_name || item?.department_code || 'DWCC Event',
+            evaluation_unlocked: Boolean(item?.evaluation_unlocked),
+            isCompleted,
+            certificateCode: item?.certificate?.certificate_code || null,
+          });
+        }
+
+        setAttendedEvents(normalized);
+        return;
+      }
+
+      const logs = Array.isArray(container?.logs) ? container.logs : [];
+      const submittedRows = Array.isArray(container?.submittedRows)
+        ? container.submittedRows
         : [];
-      const issuedRows = Array.isArray(payload?.issuedRows)
-        ? payload.issuedRows
+      const issuedRows = Array.isArray(container?.issuedRows)
+        ? container.issuedRows
         : [];
 
       const completedSet = new Set(submittedRows.map((r) => r.event_id));
@@ -72,11 +150,15 @@ export default function MyEvaluations() {
         const venue = Array.isArray(clearance?.venues)
           ? clearance.venues[0]
           : clearance?.venues;
+        const dept = Array.isArray(ev.departments)
+          ? ev.departments[0]
+          : ev.departments;
 
         normalized.push({
           ...ev,
           eventDate: clearance?.event_date || row.check_in_timestamp,
           venueName: venue?.venue_name || 'Online / Campus Venue',
+          departmentLabel: dept?.department_name || 'DWCC Event',
           isCompleted: completedSet.has(ev.event_id),
           certificateCode: certMap.get(ev.event_id) || null,
         });
@@ -88,43 +170,46 @@ export default function MyEvaluations() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [profile?.user_id]);
 
   useEffect(() => {
     fetchAttendedEvaluations();
-  }, [profile?.user_id]);
+  }, [fetchAttendedEvaluations]);
 
   const handleOpenEvaluation = async (ev) => {
     if (!ev.evaluation_unlocked || ev.isCompleted) return;
     setActiveEvent(ev);
     setAnswers({});
     setErrorMsg('');
+
+    if (Array.isArray(ev.questions) && ev.questions.length > 0) {
+      setQuestions(ev.questions);
+      setLoadingQuestions(false);
+      return;
+    }
+
+    if (!ev.template_id && !ev.event_id) {
+      setQuestions([]);
+      setLoadingQuestions(false);
+      return;
+    }
+
     setLoadingQuestions(true);
 
     try {
-      if (ev.template_id) {
-        const data = await callProxy('getEvaluationQuestions', {
-          templateId: ev.template_id,
-        });
-        setQuestions(Array.isArray(data) ? data : data?.questions || []);
-      } else {
-        setQuestions([]);
-      }
-    } catch (err) {
-      setErrorMsg(err?.message || 'Unable to load evaluation questions.');
+      const data = await callProxy('getEvaluationQuestions', {
+        eventId: ev.event_id,
+        templateId: ev.template_id || null,
+      });
+      const qContainer = unwrapProxyPayload(data);
+      setQuestions(
+        Array.isArray(qContainer) ? qContainer : qContainer?.questions || []
+      );
+    } catch {
       setQuestions([]);
     } finally {
       setLoadingQuestions(false);
     }
-  };
-
-  const formatDate = (dateInput) => {
-    if (!dateInput) return 'Date TBA';
-    return new Date(dateInput).toLocaleDateString('en-US', {
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric',
-    });
   };
 
   const getCustomDeliveryMessage = async (ev, fullName, certCode) => {
@@ -141,53 +226,91 @@ export default function MyEvaluations() {
           templateId: ev.template_id || null,
           approvalStatus: ev.approval_status,
         });
+        const setupContainer = unwrapProxyPayload(setupData);
         rawTemplate =
-          setupData?.certificateTemplate?.delivery_message ??
-          setupData?.certificateMessage ??
+          setupContainer?.certificateTemplate?.delivery_message ??
+          setupContainer?.delivery_message ??
+          setupContainer?.certificateMessage ??
           '';
       } catch {
         // Fall back to default message if lookup isn't available
       }
     }
 
-    const formattedEventDate = formatDate(ev?.eventDate);
-
     return interpolateDeliveryMessage(rawTemplate, {
       studentName: fullName,
       eventTitle: ev?.title || '',
-      eventDate: formattedEventDate,
+      eventDate: formatDate(ev?.eventDate),
       certificateCode: certCode || '',
+      departmentName: ev?.departmentLabel || 'DWCC',
     });
   };
 
   const handleSubmitEvaluation = async (e) => {
     e.preventDefault();
     if (!activeEvent || !profile?.user_id) return;
-    setSubmitting(true);
     setErrorMsg('');
 
-    try {
-      const responseRows = questions.map((q) => ({
-        event_id: activeEvent.event_id,
-        student_id: profile.user_id,
-        question_id: q.question_id,
-        answer_text: String(answers[q.question_id] ?? '').trim(),
-      }));
+    const missingRequired = questions.find(
+      (q) => q.is_required && !String(answers[q.question_id] ?? '').trim()
+    );
+    if (missingRequired) {
+      setErrorMsg(
+        `Please answer the required question: "${missingRequired.question_text}"`
+      );
+      return;
+    }
 
-      if (responseRows.length > 0) {
+    setSubmitting(true);
+
+    try {
+      const fullName = resolveStudentFullName(profile);
+      const studentEmail = resolveStudentEmail(profile);
+
+      const responseRows = questions
+        .map((q) => {
+          const cleanAnswer = String(answers[q.question_id] ?? '').trim();
+          if (!cleanAnswer) return null;
+          return {
+            event_id: activeEvent.event_id,
+            student_id: profile.user_id,
+            question_id: q.question_id,
+            answer_text: cleanAnswer,
+          };
+        })
+        .filter(Boolean);
+
+      if (questions.length > 0 && responseRows.length === 0) {
+        setErrorMsg('Please provide at least one answer before submitting.');
+        setSubmitting(false);
+        return;
+      }
+
+      // 1. Save evaluation responses FIRST so evaluation_responses exists before certificate generation
+      try {
         await callProxy('submitEvaluationResponses', {
           eventId: activeEvent.event_id,
+          event_id: activeEvent.event_id,
+          studentId: profile.user_id,
+          student_id: profile.user_id,
           responses: responseRows,
+          answers: responseRows,
+        });
+      } catch (evalSaveErr) {
+        await callProxy('submitStudentEvaluation', {
+          eventId: activeEvent.event_id,
+          event_id: activeEvent.event_id,
+          studentId: profile.user_id,
+          student_id: profile.user_id,
+          skipCertificate: true,
+          answers: responseRows,
+          responses: responseRows,
+        }).catch(() => {
+          throw evalSaveErr;
         });
       }
 
-      const fullName =
-        profile?.full_name ||
-        [profile?.first_name, profile?.last_name].filter(Boolean).join(' ') ||
-        profile?.email ||
-        'DWCC Student';
-
-      // 1. Generate PDF certificate via client generator
+      // 2. Generate PDF on canvas & upload to Supabase bucket 'issued-certificates'
       const generatedCert = await generateCertificateForStudent({
         eventId: activeEvent.event_id,
         eventTitle: activeEvent.title,
@@ -196,56 +319,110 @@ export default function MyEvaluations() {
         studentFullName: fullName,
       });
 
+      const resolvedCertCode = generatedCert?.certificate_code || '';
+      const resolvedCertId = generatedCert?.certificate_id || null;
+      const resolvedPdfPath = generatedCert?.pdf_file_path || '';
+      const resolvedCertUrl = generatedCert?.downloadUrl || '';
+      const resolvedPdfBase64 = generatedCert?.pdfBase64 || '';
+
       const resolvedEmailBody = await getCustomDeliveryMessage(
         activeEvent,
         fullName,
-        generatedCert?.certificate_code || ''
+        resolvedCertCode
       );
 
-      // 2. Dispatch certificate email & finalize status via Worker proxy
-      let emailStatusNote = '';
-      if (profile?.email && generatedCert?.certificate_id) {
-        const fnData = await callProxy('dispatchCertificateEmail', {
-          certificate_id: generatedCert.certificate_id,
+      // 3. Dispatch email with the PDF attachment and interpolated message
+      let emailStatus = 'Pending';
+      let emailFailureDetail = '';
+
+      if (!studentEmail) {
+        emailStatus = 'Failed';
+        emailFailureDetail = 'No email address found on your account profile.';
+      } else {
+        const emailPayload = {
+          certificate_id: resolvedCertId,
+          certificateId: resolvedCertId,
           event_id: activeEvent.event_id,
+          eventId: activeEvent.event_id,
           student_id: profile.user_id,
-          recipient_email: profile.email,
+          studentId: profile.user_id,
+          recipient_email: studentEmail,
+          recipientEmail: studentEmail,
           student_name: fullName,
+          studentName: fullName,
           event_title: activeEvent.title,
+          eventTitle: activeEvent.title,
           event_date: formatDate(activeEvent.eventDate),
-          certificate_code: generatedCert.certificate_code,
-          certificate_url: generatedCert.downloadUrl || '',
+          eventDate: formatDate(activeEvent.eventDate),
+          certificate_code: resolvedCertCode,
+          certificateCode: resolvedCertCode,
+          pdf_file_path: resolvedPdfPath,
+          pdfFilePath: resolvedPdfPath,
+          certificate_url: resolvedCertUrl,
+          certificateUrl: resolvedCertUrl,
           certificate_message: resolvedEmailBody,
           certificateMessage: resolvedEmailBody,
           email_body: resolvedEmailBody,
-          pdf_base64: generatedCert.pdfBase64 || '',
-        });
+          pdf_base64: resolvedPdfBase64,
+          pdfBase64: resolvedPdfBase64,
+        };
 
-        if (fnData?.email_dispatch_status === 'Sent') {
-          emailStatusNote = ` and emailed to ${profile.email}`;
-        } else {
-          emailStatusNote = ` (email status: ${fnData?.email_dispatch_status || 'Failed'})`;
+        try {
+          let fnData;
+          let primaryErr = null;
+
+          try {
+            fnData = await callProxy('dispatchCertificateEmail', emailPayload);
+          } catch (err1) {
+            primaryErr = err1;
+            fnData = await callProxy(
+              'issueOrResendEventCertificate',
+              emailPayload
+            );
+          }
+
+          const dispatchContainer = unwrapProxyPayload(fnData);
+          const serverError =
+            dispatchContainer?.emailError ||
+            dispatchContainer?.error ||
+            fnData?.error ||
+            '';
+
+          const isSent = Boolean(
+            dispatchContainer?.emailSent ||
+              dispatchContainer?.success ||
+              dispatchContainer?.email_dispatch_status === 'Sent' ||
+              fnData?.email_dispatch_status === 'Sent'
+          );
+
+          if (isSent && !serverError) {
+            emailStatus = 'Sent';
+          } else {
+            emailStatus = 'Failed';
+            emailFailureDetail =
+              serverError ||
+              primaryErr?.message ||
+              'Email service reported failure.';
+          }
+        } catch (mailErr) {
+          console.error('Certificate email dispatch failed:', mailErr);
+          emailStatus = 'Failed';
+          emailFailureDetail =
+            mailErr?.message || 'Unable to reach certificate email service.';
         }
-      } else {
-        emailStatusNote = ' (missing recipient email or certificate ID)';
       }
 
-      const auditAction =
-        `EVALUATION_SUBMITTED_AND_CERT_GENERATED|${activeEvent.event_id}|${generatedCert.certificate_code}`.slice(
-          0,
-          255
-        );
-
-      await callProxy('recordAuditLog', {
-        actionPerformed: auditAction,
-      });
+      const emailStatusNote =
+        emailStatus === 'Sent' && studentEmail
+          ? ` and emailed to ${studentEmail}`
+          : ` (email status: ${emailStatus}${
+              emailFailureDetail ? ` — ${emailFailureDetail}` : ''
+            })`;
 
       const submittedEventTitle = activeEvent.title;
-
       setFeedback(
-        `Evaluation submitted for "${submittedEventTitle}"! Certificate (${generatedCert.certificate_code}) has been generated${emailStatusNote}.`
+        `Evaluation submitted for "${submittedEventTitle}"! Certificate (${resolvedCertCode}) has been generated${emailStatusNote}.`
       );
-
       setActiveEvent(null);
       setAnswers({});
       await fetchAttendedEvaluations();
@@ -264,7 +441,6 @@ export default function MyEvaluations() {
       navItems={STUDENT_NAV_ITEMS}
     >
       <div className="space-y-6">
-        {/* Hero Header */}
         <div>
           <p className="text-[11px] font-bold tracking-wider uppercase text-[#1D4B2C]">
             EVALUATIONS
@@ -277,7 +453,6 @@ export default function MyEvaluations() {
           </p>
         </div>
 
-        {/* Info Callout Banner */}
         <div className="rounded-2xl bg-[#F2F7F4] border border-[#E2ECE6] px-5 py-4 flex items-center gap-3.5">
           <div className="w-7 h-7 rounded-full bg-white border border-[#D4E4DA] flex items-center justify-center shrink-0">
             <CheckCircle2 className="w-4 h-4 text-[#1D4B2C]" />
@@ -292,7 +467,6 @@ export default function MyEvaluations() {
           </div>
         </div>
 
-        {/* Submission Success Banner */}
         {feedback && (
           <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 font-medium flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 text-[#1D4B2C] shrink-0" />
@@ -300,7 +474,6 @@ export default function MyEvaluations() {
           </div>
         )}
 
-        {/* Section Subheader */}
         <div className="flex items-center justify-between pt-2">
           <h2 className="text-sm font-bold text-gray-900">Attended events</h2>
           <span className="text-xs text-gray-400">
@@ -309,7 +482,6 @@ export default function MyEvaluations() {
           </span>
         </div>
 
-        {/* Attended Events List */}
         {loading ? (
           <div className="space-y-4">
             {[1, 2].map((n) => (
@@ -325,7 +497,8 @@ export default function MyEvaluations() {
               No attended events recorded yet
             </p>
             <p className="text-xs text-gray-500">
-              Once your RFID attendance is scanned at a DWCC event, it will appear here.
+              Once your attendance is recorded at a DWCC event, it will appear
+              here.
             </p>
           </div>
         ) : (
@@ -351,7 +524,9 @@ export default function MyEvaluations() {
                           : 'text-gray-500'
                       }`}
                     >
-                      {ev.departments?.department_name || 'DWCC Event'}
+                      {ev.departmentLabel ||
+                        ev.departments?.department_name ||
+                        'DWCC Event'}
                     </p>
 
                     <h3
@@ -418,7 +593,6 @@ export default function MyEvaluations() {
         </p>
       </div>
 
-      {/* EVALUATION SURVEY MODAL */}
       {activeEvent && (
         <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
           <div className="bg-white rounded-2xl max-w-xl w-full p-6 shadow-2xl border border-gray-100 max-h-[90vh] flex flex-col">
@@ -443,6 +617,7 @@ export default function MyEvaluations() {
 
             <form
               onSubmit={handleSubmitEvaluation}
+              noValidate
               className="overflow-y-auto py-4 space-y-5 flex-1 pr-1"
             >
               {errorMsg && (
@@ -457,7 +632,8 @@ export default function MyEvaluations() {
                 </p>
               ) : questions.length === 0 ? (
                 <p className="text-xs text-gray-600 py-4">
-                  Click submit below to confirm your attendance feedback and generate your certificate.
+                  Click submit below to confirm your attendance feedback and
+                  generate your certificate.
                 </p>
               ) : (
                 questions.map((q, idx) => (
@@ -501,7 +677,6 @@ export default function MyEvaluations() {
                     ) : (
                       <textarea
                         rows={3}
-                        required={q.is_required}
                         placeholder="Write your feedback here..."
                         value={answers[q.question_id] || ''}
                         onChange={(e) =>

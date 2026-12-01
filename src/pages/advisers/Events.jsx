@@ -66,9 +66,12 @@ const ADVISER_ALLOWED_STATUS_SET = new Set(
 const FINAL_ADVISER_STATUSES = new Set([
   'Approved',
   'Rejected',
+  'Cancelled',
   'Published',
   'Completed',
 ]);
+
+const DISABLED_ACTION_STATUSES = new Set(['Cancelled', 'Rejected']);
 
 function normalizeEventStatus(ev) {
   const raw =
@@ -78,6 +81,7 @@ function normalizeEventStatus(ev) {
   const trimmed = String(raw || '').trim();
   if (!trimmed) return 'Pending';
   if (trimmed === 'Declined') return 'Rejected';
+  if (trimmed === 'Canceled') return 'Cancelled';
   return trimmed;
 }
 
@@ -226,7 +230,7 @@ export default function Events() {
     DEFAULT_SEMESTER_OPTIONS
   );
   const [termsLoaded, setTermsLoaded] = useState(false);
-  const [notifRefreshKey, setNotifRefreshKey] = useState(0);
+  const [notifRefreshKey] = useState(0);
 
   const [departmentInfo, setDepartmentInfo] = useState(null);
   const [events, setEvents] = useState([]);
@@ -250,7 +254,6 @@ export default function Events() {
     departmentInfo?.department_name ||
     profile?.departments?.department_name ||
     'School of Information Technology';
-
 
   const handleSchoolYearChange = useCallback((val) => {
     userSelectedSYRef.current = true;
@@ -430,7 +433,9 @@ export default function Events() {
 
   const openStatusModal = (ev) => {
     const current = normalizeEventStatus(ev);
-    if (FINAL_ADVISER_STATUSES.has(current)) return;
+    if (DISABLED_ACTION_STATUSES.has(current) || FINAL_ADVISER_STATUSES.has(current)) {
+      return;
+    }
 
     setSuccessMsg('');
     setErrorMsg('');
@@ -445,6 +450,12 @@ export default function Events() {
     }
 
     setReviewRemarks('');
+  };
+
+  const handleOpenDetailsModal = (ev) => {
+    const current = normalizeEventStatus(ev);
+    if (DISABLED_ACTION_STATUSES.has(current)) return;
+    setSelectedEvent(ev);
   };
 
   const handleUpdateEventStatus = async (e) => {
@@ -477,24 +488,12 @@ export default function Events() {
       });
 
       const updatedTitle = statusModalEvent.title || statusModalEvent.event_id;
-      const updatedEventId = statusModalEvent.event_id;
-      const targetOrganizerUserId =
-        statusModalEvent.created_by || statusModalEvent.user_id || null;
 
       setStatusModalEvent(null);
       setReviewRemarks('');
       setSuccessMsg(
         `Updated "${updatedTitle}" status to ${nextApprovalStatus}.`
       );
-
-      await dispatchNotification({
-        userId: targetOrganizerUserId,
-        channel: 'In-App',
-        title: `Event Status: ${nextApprovalStatus}`,
-        messageBody: `"${updatedTitle}" (${updatedEventId}) was marked as ${nextApprovalStatus}.${
-          trimmedRemarks ? ` Notes: ${trimmedRemarks}` : ''
-        }`,
-      });
 
       await loadDepartmentEvents();
     } catch (err) {
@@ -517,6 +516,7 @@ export default function Events() {
     let proposalApproved = 0;
     let approved = 0;
     let rejected = 0;
+    let cancelled = 0;
     let published = 0;
     let completed = 0;
 
@@ -526,6 +526,7 @@ export default function Events() {
       else if (status === 'Project Proposal Approved') proposalApproved += 1;
       else if (status === 'Approved') approved += 1;
       else if (status === 'Rejected') rejected += 1;
+      else if (status === 'Cancelled') cancelled += 1;
       else if (status === 'Published') published += 1;
       else if (status === 'Completed') completed += 1;
     });
@@ -539,6 +540,7 @@ export default function Events() {
       proposalApproved,
       approved,
       rejected,
+      cancelled,
       published,
       completed,
     };
@@ -727,7 +729,7 @@ export default function Events() {
               {loading ? '—' : counts.completed}
             </p>
             <p className="text-[11px] text-gray-400 mt-1.5">
-              {counts.rejected} rejected · Unlocked evaluation marks completion
+              {counts.rejected} rejected · {counts.cancelled} cancelled · Unlocked evaluation marks completion
             </p>
           </div>
         </div>
@@ -771,6 +773,7 @@ export default function Events() {
                 },
                 { id: 'Approved', label: 'Approved', count: counts.approved },
                 { id: 'Rejected', label: 'Rejected', count: counts.rejected },
+                { id: 'Cancelled', label: 'Cancelled', count: counts.cancelled },
                 { id: 'Published', label: 'Published', count: counts.published },
                 { id: 'Completed', label: 'Completed', count: counts.completed },
               ].map((pill) => {
@@ -836,7 +839,10 @@ export default function Events() {
                         ? 100
                         : 0;
                     const normalizedStatus = normalizeEventStatus(ev);
+                    const isCancelledOrRejected =
+                      DISABLED_ACTION_STATUSES.has(normalizedStatus);
                     const isUpdateDisabled =
+                      isCancelledOrRejected ||
                       FINAL_ADVISER_STATUSES.has(normalizedStatus) ||
                       updatingStatus;
 
@@ -896,7 +902,9 @@ export default function Events() {
                               disabled={isUpdateDisabled}
                               onClick={() => openStatusModal(ev)}
                               title={
-                                FINAL_ADVISER_STATUSES.has(normalizedStatus)
+                                isCancelledOrRejected
+                                  ? `Actions disabled for ${normalizedStatus} events`
+                                  : FINAL_ADVISER_STATUSES.has(normalizedStatus)
                                   ? `Status locked (${normalizedStatus})`
                                   : 'Update event status'
                               }
@@ -907,8 +915,14 @@ export default function Events() {
 
                             <button
                               type="button"
-                              onClick={() => setSelectedEvent(ev)}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-gray-200 bg-white hover:border-[#1D4B2C] hover:bg-[#F2F7F4] text-xs font-semibold text-gray-800 hover:text-[#1D4B2C] transition-colors"
+                              disabled={isCancelledOrRejected}
+                              onClick={() => handleOpenDetailsModal(ev)}
+                              title={
+                                isCancelledOrRejected
+                                  ? `Actions disabled for ${normalizedStatus} events`
+                                  : 'View event details'
+                              }
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-gray-200 bg-white hover:border-[#1D4B2C] hover:bg-[#F2F7F4] text-xs font-semibold text-gray-800 hover:text-[#1D4B2C] transition-colors disabled:bg-gray-100 disabled:border-gray-200 disabled:text-gray-400 disabled:opacity-75 disabled:cursor-not-allowed disabled:pointer-events-none"
                             >
                               <span>View Event Details</span>
                               <ArrowRight className="w-3.5 h-3.5" />

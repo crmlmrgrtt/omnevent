@@ -16,6 +16,8 @@ import {
   RefreshCw,
   KeyRound,
   CalendarPlus,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
@@ -32,10 +34,12 @@ export const ISSO_NAV_ITEMS = [
 const PAGE_SIZE = 9;
 const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
 const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
+const SHARED_ACTIVE_SEM_KEY = 'omnevent_shared_active_sem_v1';
 const SEMESTER_OPTIONS = ['1st Semester', '2nd Semester', 'Summer'];
 
 const EMPTY_FORM = {
   user_id: null,
+  auth_user_id: null,
   dwcc_id_number: '',
   fullname: '',
   email: '',
@@ -52,6 +56,28 @@ const formatDisplaySY = (sy = '') => {
   const clean = normalizeSchoolYear(sy);
   return clean.includes('-') ? clean.replace('-', ' – ') : clean;
 };
+
+function cleanRetiredEmailPrefix(email = '') {
+  const trimmed = String(email || '').trim();
+  const match = trimmed.match(/^retired\+\d+\.\d+\.(.+)$/i);
+  return match ? match[1] : trimmed;
+}
+
+function readSharedActiveSchoolYear() {
+  try {
+    return normalizeSchoolYear(localStorage.getItem(SHARED_ACTIVE_SY_KEY) || '');
+  } catch {
+    return '';
+  }
+}
+
+function readSharedActiveSemester() {
+  try {
+    return String(localStorage.getItem(SHARED_ACTIVE_SEM_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
 
 function getSchoolYearFromTimestamp(ts) {
   if (!ts) return '';
@@ -279,23 +305,32 @@ export default function Accounts() {
   const [academicYearFilter, setAcademicYearFilter] = useState('ALL');
   const [currentPage, setCurrentPage] = useState(1);
 
+  const [activeAcademicYear, setActiveAcademicYear] = useState(() =>
+    readSharedActiveSchoolYear()
+  );
+  const [activeSemester, setActiveSemester] = useState(() =>
+    readSharedActiveSemester()
+  );
+
   const [loading, setLoading] = useState(true);
   const [submittingForm, setSubmittingForm] = useState(false);
   const [togglingUserId, setTogglingUserId] = useState(null);
   const [deletingUserId, setDeletingUserId] = useState(null);
   const [banner, setBanner] = useState(null);
   const [syncedTimeLabel, setSyncedTimeLabel] = useState('');
-  const [notifRefreshKey, setNotifRefreshKey] = useState(0);
+  const [notifRefreshKey] = useState(0);
 
   const [modalOpen, setModalOpen] = useState(false);
   const [modalMode, setModalMode] = useState('create'); // 'create' | 'edit'
   const [formState, setFormState] = useState(EMPTY_FORM);
   const [formError, setFormError] = useState('');
 
-  // Collapsible Change Password state
+  // Collapsible Change Password state & visibility toggles
   const [showPasswordFields, setShowPasswordFields] = useState(false);
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
   // Status confirmation pop-up state
   const [statusModalTarget, setStatusModalTarget] = useState(null); // { account, nextStatus }
@@ -328,37 +363,69 @@ export default function Accounts() {
     set_active: true,
   });
 
+  const syncActiveAcademicTerm = useCallback((termSource = {}) => {
+    const rawSY =
+      termSource?.activeAcademicYear ??
+      termSource?.active_academic_year ??
+      termSource?.activeSchoolYear ??
+      termSource?.active_school_year ??
+      '';
+    const parsedSY = parseAndValidateSchoolYear(rawSY);
+    if (parsedSY.valid) {
+      setActiveAcademicYear(parsedSY.normalized);
+      try {
+        localStorage.setItem(SHARED_ACTIVE_SY_KEY, parsedSY.normalized);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+
+    const rawSem =
+      termSource?.activeSemester ?? termSource?.active_semester ?? '';
+    const cleanSem = String(rawSem || '').trim();
+    if (cleanSem) {
+      setActiveSemester(cleanSem);
+      try {
+        localStorage.setItem(SHARED_ACTIVE_SEM_KEY, cleanSem);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+
+    const rawYears = Array.isArray(termSource?.schoolYears)
+      ? termSource.schoolYears
+      : Array.isArray(termSource?.academicYears)
+        ? termSource.academicYears.map((row) => row?.school_year || row)
+        : [];
+
+    const validYears = rawYears
+      .map((y) => parseAndValidateSchoolYear(y))
+      .filter((r) => r.valid)
+      .map((r) => r.normalized);
+
+    if (parsedSY.valid || validYears.length > 0) {
+      setAcademicYearsList((prev) => {
+        const merged = Array.from(
+          new Set([
+            ...(parsedSY.valid ? [parsedSY.normalized] : []),
+            ...validYears,
+            ...prev,
+          ])
+        ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+        writeStoredSchoolYears(merged);
+        return merged;
+      });
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
     async function loadExistingSchoolYears() {
       try {
         const res = await callProxy('getAcademicTerms');
         const payload = res?.data || res || {};
-        const dbYears = Array.isArray(payload.schoolYears)
-          ? payload.schoolYears
-              .map((y) => parseAndValidateSchoolYear(y))
-              .filter((r) => r.valid)
-              .map((r) => r.normalized)
-          : [];
-        if (!active || dbYears.length === 0) return;
-
-        const merged = Array.from(
-          new Set([...dbYears, ...readStoredSchoolYears()])
-        ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-
-        setAcademicYearsList(merged);
-        writeStoredSchoolYears(merged);
-
-        const serverActiveSY = parseAndValidateSchoolYear(
-          payload.activeSchoolYear || payload.active_school_year || ''
-        );
-        if (serverActiveSY.valid) {
-          try {
-            localStorage.setItem(SHARED_ACTIVE_SY_KEY, serverActiveSY.normalized);
-          } catch {
-            // Ignore storage errors
-          }
-        }
+        if (!active) return;
+        syncActiveAcademicTerm(payload);
       } catch {
         // Keep local cache if endpoint is not yet deployed
       }
@@ -367,7 +434,7 @@ export default function Accounts() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [syncActiveAcademicTerm]);
 
   const academicYearOptions = useMemo(() => {
     const derivedFromAccounts = accounts
@@ -377,9 +444,13 @@ export default function Accounts() {
       .map((r) => r.normalized);
 
     return Array.from(
-      new Set([...academicYearsList, ...derivedFromAccounts])
+      new Set([
+        ...(activeAcademicYear ? [activeAcademicYear] : []),
+        ...academicYearsList,
+        ...derivedFromAccounts,
+      ])
     ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-  }, [academicYearsList, accounts]);
+  }, [academicYearsList, accounts, activeAcademicYear]);
 
   const handleOpenAddAcademicYear = () => {
     const initialFrom = suggestNextFromYear(academicYearOptions);
@@ -387,7 +458,7 @@ export default function Accounts() {
     setNewSyForm({
       from_year: initialFrom,
       to_year: computeToYear(initialFrom),
-      active_semester: '1st Semester',
+      active_semester: activeSemester || '1st Semester',
       set_active: true,
     });
     setSyModalOpen(true);
@@ -444,9 +515,12 @@ export default function Accounts() {
       );
       setAcademicYearsList(updated);
       writeStoredSchoolYears(updated);
+      setActiveAcademicYear(cleanYear);
+      setActiveSemester(cleanSemester);
 
       try {
         localStorage.setItem(SHARED_ACTIVE_SY_KEY, cleanYear);
+        localStorage.setItem(SHARED_ACTIVE_SEM_KEY, cleanSemester);
       } catch {
         // Ignore storage errors
       }
@@ -462,13 +536,6 @@ export default function Accounts() {
         type: 'success',
         text: `Academic year ${formatDisplaySY(cleanYear)} (${cleanSemester}) saved as active.`,
       });
-
-      await dispatchNotification({
-        userId: profile?.user_id ?? null,
-        channel: 'In-App',
-        title: 'Active Academic Term Updated',
-        messageBody: `School year ${formatDisplaySY(cleanYear)} (${cleanSemester}) is now set as active.`,
-      });
     } catch (err) {
       setSyError(err?.message || 'Failed to save academic year.');
     } finally {
@@ -479,6 +546,7 @@ export default function Accounts() {
   async function handleCreateDepartment(e) {
     e.preventDefault();
     setDeptError('');
+    setBanner(null);
 
     const code = String(newDeptForm.department_code || '').trim().toUpperCase();
     const name = String(newDeptForm.department_name || '').trim();
@@ -497,6 +565,10 @@ export default function Accounts() {
 
       if (res?.error) {
         setDeptError(res.error);
+        setBanner({
+          type: 'error',
+          text: res.error,
+        });
         return;
       }
 
@@ -516,16 +588,19 @@ export default function Accounts() {
 
       setDeptModalOpen(false);
       setNewDeptForm({ department_code: '', department_name: '' });
-
-      await dispatchNotification({
-        userId: profile?.user_id ?? null,
-        departmentId: createdDept?.department_id ?? null,
-        channel: 'In-App',
-        title: `Department Added: ${code}`,
-        messageBody: `${name} (${code}) has been created in the ISSO directory.`,
+      setBanner({
+        type: 'success',
+        text: `Department "${createdDept?.department_code || code}" (${
+          createdDept?.department_name || name
+        }) added.`,
       });
     } catch (err) {
-      setDeptError(err?.message || 'Failed to add department.');
+      const message = err?.message || 'Failed to add department.';
+      setDeptError(message);
+      setBanner({
+        type: 'error',
+        text: message,
+      });
     } finally {
       setSavingDept(false);
     }
@@ -535,6 +610,8 @@ export default function Accounts() {
     setShowPasswordFields(false);
     setNewPassword('');
     setConfirmPassword('');
+    setShowNewPassword(false);
+    setShowConfirmPassword(false);
   }, []);
 
   const fetchAccountsDirectory = useCallback(async () => {
@@ -547,12 +624,14 @@ export default function Accounts() {
     }
 
     try {
-      const data = await callProxy('getIssoAccountsDirectory');
+      const res = await callProxy('getIssoAccountsDirectory');
+      const data = res?.data || res || {};
       if (seq !== fetchSeqRef.current) return;
 
       setAccounts(Array.isArray(data?.users) ? data.users : []);
       setRoles(Array.isArray(data?.roles) ? data.roles : []);
       setDepartments(Array.isArray(data?.departments) ? data.departments : []);
+      syncActiveAcademicTerm(data);
       setSyncedTimeLabel(
         new Date().toLocaleTimeString('en-US', {
           hour: '2-digit',
@@ -572,7 +651,7 @@ export default function Accounts() {
         setLoading(false);
       }
     }
-  }, [profile?.user_id]);
+  }, [profile?.user_id, syncActiveAcademicTerm]);
 
   useEffect(() => {
     fetchAccountsDirectory();
@@ -684,7 +763,7 @@ export default function Accounts() {
       const haystack = [
         acc.dwcc_id_number,
         acc.fullname,
-        acc.email,
+        cleanRetiredEmailPrefix(acc.email),
         acc.rfid_tag_uid,
         acc.role_name,
         acc.department_code,
@@ -746,6 +825,8 @@ export default function Accounts() {
   };
 
   const openEditModal = (acc) => {
+    if (!acc?.auth_user_id) return;
+
     const existingId = String(acc.dwcc_id_number || '').trim();
     const autoId =
       existingId ||
@@ -755,9 +836,10 @@ export default function Accounts() {
     setModalMode('edit');
     setFormState({
       user_id: acc.user_id,
+      auth_user_id: acc.auth_user_id ?? null,
       dwcc_id_number: autoId,
       fullname: acc.fullname || '',
-      email: acc.email || '',
+      email: cleanRetiredEmailPrefix(acc.email || ''),
       role_id: acc.role_id ?? '',
       department_id: acc.department_id ?? '',
       account_status: acc.account_status === 'Inactive' ? 'Inactive' : 'Active',
@@ -775,7 +857,7 @@ export default function Accounts() {
   };
 
   const openStatusConfirmModal = (acc) => {
-    if (!acc?.user_id) return;
+    if (!acc?.user_id || !acc?.auth_user_id) return;
     if (Number(profile?.user_id) === Number(acc.user_id)) return;
     if (togglingUserId === acc.user_id) return;
 
@@ -842,15 +924,17 @@ export default function Accounts() {
         accounts
       );
 
+    const cleanEmail = cleanRetiredEmailPrefix(formState.email).trim().toLowerCase();
+
     if (isSelfEdit) {
-      if (!formState.fullname.trim() || !formState.email.trim()) {
+      if (!formState.fullname.trim() || !cleanEmail) {
         setFormError('Full name and Gmail are required.');
         return;
       }
     } else if (
       !finalId ||
       !formState.fullname.trim() ||
-      !formState.email.trim() ||
+      !cleanEmail ||
       !formState.role_id
     ) {
       setFormError('ID, full name, Gmail, and role are required.');
@@ -866,10 +950,10 @@ export default function Accounts() {
 
     try {
       if (modalMode === 'create') {
-        const createdRes = await callProxy('createIssoAccount', {
+        await callProxy('createIssoAccount', {
           dwcc_id_number: finalId,
           fullname: formState.fullname.trim(),
-          email: formState.email.trim(),
+          email: cleanEmail,
           role_id: Number(formState.role_id),
           department_id: deptIdNum,
           account_status: cleanStatus,
@@ -878,27 +962,16 @@ export default function Accounts() {
           ...(passwordToSend ? { password: passwordToSend } : {}),
         });
 
-        const createdUserId =
-          createdRes?.data?.user_id ?? createdRes?.user_id ?? null;
-
         setBanner({
           type: 'success',
           text: `Account "${formState.fullname.trim()}" (${finalId}) created.`,
-        });
-
-        await dispatchNotification({
-          userId: createdUserId,
-          departmentId: deptIdNum,
-          channel: 'In-App',
-          title: 'Campus Account Provisioned',
-          messageBody: `Account ${formState.fullname.trim()} (${finalId}) has been created with status ${cleanStatus}.`,
         });
       } else {
         await callProxy('updateIssoAccount', {
           user_id: formState.user_id,
           dwcc_id_number: isSelfEdit ? formState.dwcc_id_number : finalId,
           fullname: formState.fullname.trim(),
-          email: formState.email.trim(),
+          email: cleanEmail,
           role_id: Number(formState.role_id),
           department_id: deptIdNum,
           account_status: isSelfEdit ? formState.account_status : cleanStatus,
@@ -913,16 +986,6 @@ export default function Accounts() {
           text: passwordToSend
             ? `Account and password for "${formState.fullname.trim()}" updated.`
             : `Account "${formState.fullname.trim()}" updated.`,
-        });
-
-        await dispatchNotification({
-          userId: formState.user_id,
-          departmentId: deptIdNum,
-          channel: 'In-App',
-          title: passwordToSend ? 'Account & Password Updated' : 'Account Details Updated',
-          messageBody: passwordToSend
-            ? `Profile details and credentials for ${formState.fullname.trim()} (${finalId}) were updated by ISSO.`
-            : `Profile details for ${formState.fullname.trim()} (${finalId}) were updated by ISSO.`,
         });
       }
 
@@ -957,16 +1020,6 @@ export default function Accounts() {
         text: isClosed
           ? `Closed account for ${acc.fullname}.`
           : `Reopened account for ${acc.fullname}.`,
-      });
-
-      await dispatchNotification({
-        userId: acc.user_id,
-        departmentId: acc.department_id ?? null,
-        channel: 'In-App',
-        title: isClosed ? 'Account Closed' : 'Account Reopened',
-        messageBody: isClosed
-          ? `Sign-in access for ${acc.fullname} (${acc.dwcc_id_number || 'ID'}) has been set to Inactive.`
-          : `Sign-in access for ${acc.fullname} (${acc.dwcc_id_number || 'ID'}) has been restored to Active.`,
       });
 
       setStatusModalTarget(null);
@@ -1010,16 +1063,6 @@ export default function Accounts() {
         text: `Deleted account for ${acc.fullname}${
           acc.dwcc_id_number ? ` (${acc.dwcc_id_number})` : ''
         }.`,
-      });
-
-      await dispatchNotification({
-        userId: profile?.user_id ?? null,
-        departmentId: acc.department_id ?? null,
-        channel: 'In-App',
-        title: 'Account Permanently Removed',
-        messageBody: `Account ${acc.fullname}${
-          acc.dwcc_id_number ? ` (${acc.dwcc_id_number})` : ''
-        } was removed from the directory.`,
       });
 
       setDeleteModalTarget(null);
@@ -1086,6 +1129,19 @@ export default function Accounts() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {activeAcademicYear && (
+              <div
+                className="inline-flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-900"
+                title="Currently active academic year"
+              >
+                <span className="h-2 w-2 rounded-full bg-emerald-600" />
+                <span>
+                  Active A.Y.: {formatDisplaySY(activeAcademicYear)}
+                  {activeSemester ? ` · ${activeSemester}` : ''}
+                </span>
+              </div>
+            )}
+
             <button
               type="button"
               onClick={handleOpenAddAcademicYear}
@@ -1218,6 +1274,7 @@ export default function Accounts() {
               <option value="ALL">All statuses</option>
               <option value="Active">Active</option>
               <option value="Inactive">Inactive</option>
+              <option value="Pending">Pending</option>
             </select>
           </div>
 
@@ -1299,6 +1356,8 @@ export default function Accounts() {
                     const displayStatus =
                       acc.account_status === 'Inactive' ? 'Inactive' : 'Active';
                     const isActive = displayStatus === 'Active';
+                    const hasUnlinkedAuth = !acc.auth_user_id;
+                    const displayEmail = cleanRetiredEmailPrefix(acc.email || '') || '—';
                     const isToggling = togglingUserId === acc.user_id;
                     const isDeleting = deletingUserId === acc.user_id;
                     const rowTint = idx % 2 === 1 ? 'bg-emerald-50/35' : 'bg-white';
@@ -1315,7 +1374,7 @@ export default function Accounts() {
                           {acc.fullname || '—'}
                         </td>
                         <td className="py-3.5 px-4 text-gray-500 whitespace-nowrap">
-                          {acc.email || '—'}
+                          {displayEmail}
                         </td>
                         <td className="py-3.5 px-4 text-gray-700 whitespace-nowrap">
                           {acc.role_name}
@@ -1337,16 +1396,28 @@ export default function Accounts() {
                         </td>
                         <td className="py-3.5 px-4 whitespace-nowrap">
                           <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              disabled={!isActive}
-                              onClick={() => openEditModal(acc)}
-                              title={isActive ? 'Edit account' : "Can't edit active account"}
-                              aria-label={`Edit ${acc.fullname}`}
-                              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-gray-200 bg-white text-emerald-700 hover:border-emerald-300 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:border-gray-200 disabled:bg-gray-50 disabled:text-gray-400 disabled:opacity-60 disabled:hover:border-gray-200 disabled:hover:bg-gray-50 transition"
-                            >
-                              <Pencil className="h-3.5 w-3.5" />
-                            </button>
+                            {hasUnlinkedAuth ? (
+                              <button
+                                type="button"
+                                disabled
+                                title="Supabase Auth is currently unlinked (auth_user_id is null)"
+                                aria-label={`Unlinked Auth for ${acc.fullname}`}
+                                className="inline-flex h-8 items-center rounded-lg border border-amber-200 bg-amber-50 px-2.5 text-[11px] font-medium text-amber-800 cursor-not-allowed opacity-80"
+                              >
+                                Unlinked Auth
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isToggling || isDeleting}
+                                onClick={() => openEditModal(acc)}
+                                title="Edit account"
+                                aria-label={`Edit ${acc.fullname}`}
+                                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-gray-200 bg-white text-emerald-700 hover:border-emerald-300 hover:bg-emerald-50 disabled:opacity-50 transition"
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                              </button>
+                            )}
 
                             {isSelf ? (
                               <span
@@ -1357,30 +1428,32 @@ export default function Accounts() {
                               </span>
                             ) : (
                               <>
-                                <button
-                                  type="button"
-                                  disabled={isToggling || isDeleting}
-                                  onClick={() => openStatusConfirmModal(acc)}
-                                  title={isActive ? 'Close account' : 'Reopen account'}
-                                  aria-label={
-                                    isActive
-                                      ? `Close ${acc.fullname}`
-                                      : `Reopen ${acc.fullname}`
-                                  }
-                                  className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border transition disabled:opacity-50 ${
-                                    isActive
-                                      ? 'border-amber-200 bg-amber-50/70 text-amber-800 hover:bg-amber-100'
-                                      : 'border-emerald-200 bg-emerald-50/70 text-emerald-700 hover:bg-emerald-100'
-                                  }`}
-                                >
-                                  {isToggling ? (
-                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                  ) : isActive ? (
-                                    <UserX className="h-3.5 w-3.5" />
-                                  ) : (
-                                    <UserCheck className="h-3.5 w-3.5" />
-                                  )}
-                                </button>
+                                {!hasUnlinkedAuth && (
+                                  <button
+                                    type="button"
+                                    disabled={isToggling || isDeleting}
+                                    onClick={() => openStatusConfirmModal(acc)}
+                                    title={isActive ? 'Close account' : 'Reopen account'}
+                                    aria-label={
+                                      isActive
+                                        ? `Close ${acc.fullname}`
+                                        : `Reopen ${acc.fullname}`
+                                    }
+                                    className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border transition disabled:opacity-50 ${
+                                      isActive
+                                        ? 'border-amber-200 bg-amber-50/70 text-amber-800 hover:bg-amber-100'
+                                        : 'border-emerald-200 bg-emerald-50/70 text-emerald-700 hover:bg-emerald-100'
+                                    }`}
+                                  >
+                                    {isToggling ? (
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                    ) : isActive ? (
+                                      <UserX className="h-3.5 w-3.5" />
+                                    ) : (
+                                      <UserCheck className="h-3.5 w-3.5" />
+                                    )}
+                                  </button>
+                                )}
 
                                 <button
                                   type="button"
@@ -1443,7 +1516,7 @@ export default function Accounts() {
           <div>
             <h3 className="text-sm font-semibold text-gray-900">Account access</h3>
             <p className="text-xs text-gray-500 mt-0.5">
-              Closing an account disables sign-in while preserving records. Deleting permanently removes the account.
+              Closing an account disables sign-in while preserving records. Reopening restores sign-in and permissions.
             </p>
           </div>
           <span className="text-xs text-gray-400 shrink-0">
@@ -1493,7 +1566,7 @@ export default function Accounts() {
             </p>
 
             <div className="mt-4 rounded-xl border border-rose-200/80 bg-rose-50/60 px-3.5 py-2.5 text-xs text-rose-800">
-              Gmail: {deleteModalTarget.email || '—'} · Role:{' '}
+              Gmail: {cleanRetiredEmailPrefix(deleteModalTarget.email || '') || '—'} · Role:{' '}
               {deleteModalTarget.role_name || '—'}
             </div>
 
@@ -1563,13 +1636,14 @@ export default function Accounts() {
                 : 'Restore sign-in and access for this inactive account. Existing records, permissions, and RFID association are retained.'}
             </p>
 
-            <div className="mt-4 rounded-xl border border-gray-200/80 bg-[#f6f8f7] px-3.5 py-2.5 text-xs text-gray-400">
+            <div className="mt-4 rounded-xl border border-gray-200/80 bg-[#f6f8f7] px-3.5 py-2.5 text-xs text-gray-500">
               {isClosingTarget ? (
                 <span>You can reopen this account later.</span>
               ) : (
                 <span>
                   Current role: {statusTargetAccount.role_name || '—'} · Department:{' '}
-                  {statusTargetAccount.department_code || 'Campus-Wide'}
+                  {statusTargetAccount.department_code || 'Campus-Wide'} · Email:{' '}
+                  {cleanRetiredEmailPrefix(statusTargetAccount.email || '') || '—'}
                 </span>
               )}
             </div>
@@ -1625,7 +1699,7 @@ export default function Accounts() {
                   <p className="text-xs text-gray-500 mt-0.5">
                     {isSelfEdit
                       ? 'Update your full name, Gmail, or password.'
-                      : 'Configure DWCC identity, RBAC role, department, RFID UID, and password.'}
+                      : 'Configure DWCC identity, RBAC role, department, status, and password.'}
                   </p>
                 </div>
                 <button
@@ -1671,7 +1745,7 @@ export default function Accounts() {
                     onChange={(e) =>
                       setFormState((s) => ({ ...s, email: e.target.value }))
                     }
-                    placeholder="name@dwcc.edu.ph or name@gmail.com"
+                    placeholder="yourname@dwcc.edu.ph"
                     className="w-full rounded-lg border border-gray-200 px-3 py-2 text-gray-900 focus:border-emerald-600 focus:outline-none"
                   />
                 </div>
@@ -1709,7 +1783,7 @@ export default function Accounts() {
                             }))
                           }
                           placeholder={
-                            isAutoGeneratedRole ? 'Auto-generated ID' : 'e.g., 2024-0199'
+                            isAutoGeneratedRole ? 'Auto-generated ID' : 'e.g., 12345'
                           }
                           className={`w-full rounded-lg border border-gray-200 px-3 py-2 text-gray-900 focus:border-emerald-600 focus:outline-none ${
                             isAutoGeneratedRole
@@ -1749,6 +1823,7 @@ export default function Accounts() {
                           onChange={(e) => handleDepartmentChange(e.target.value)}
                           className="w-full rounded-lg border border-gray-200 px-3 py-2 text-gray-900 focus:border-emerald-600 focus:outline-none"
                         >
+                          <option value="">Select department</option>
                           {departments.map((d) => (
                             <option key={d.department_id} value={d.department_id}>
                               {d.department_code}
@@ -1788,6 +1863,8 @@ export default function Accounts() {
                         setFormError('');
                         setNewPassword('');
                         setConfirmPassword('');
+                        setShowNewPassword(false);
+                        setShowConfirmPassword(false);
                         setShowPasswordFields(true);
                       }}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100 transition"
@@ -1797,7 +1874,7 @@ export default function Accounts() {
                     </button>
                   ) : (
                     <div>
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between mb-1.5">
                         <span className="text-xs font-semibold text-gray-800">
                           {modalMode === 'create' ? 'Initial Password' : 'Change Password'}
                         </span>
@@ -1820,36 +1897,80 @@ export default function Accounts() {
                           <label className="block text-xs font-medium text-gray-700 mb-1">
                             {modalMode === 'create' ? 'Password' : 'New Password'}
                           </label>
-                          <input
-                            type="password"
-                            minLength={8}
-                            required={modalMode === 'create'}
-                            autoComplete="new-password"
-                            value={newPassword}
-                            onChange={(e) => setNewPassword(e.target.value)}
-                            placeholder="8+ chars, 1 number & 1 special char"
-                            className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs sm:text-sm text-gray-900 focus:border-emerald-600 focus:outline-none"
-                          />
+                          <div className="relative">
+                            <input
+                              type={showNewPassword ? 'text' : 'password'}
+                              minLength={8}
+                              required={modalMode === 'create'}
+                              autoComplete="new-password"
+                              value={newPassword}
+                              onChange={(e) => setNewPassword(e.target.value)}
+                              placeholder="8+ chars: letters, number & special char (e.g., !@#$%)"
+                              className="w-full rounded-lg border border-gray-200 bg-white pl-3 pr-9 py-2 text-xs sm:text-sm text-gray-900 focus:border-emerald-600 focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowNewPassword((prev) => !prev)}
+                              aria-label={
+                                showNewPassword ? 'Hide password' : 'Show password'
+                              }
+                              title={
+                                showNewPassword ? 'Hide password' : 'Show password'
+                              }
+                              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
+                            >
+                              {showNewPassword ? (
+                                <EyeOff className="h-4 w-4" />
+                              ) : (
+                                <Eye className="h-4 w-4" />
+                              )}
+                            </button>
+                          </div>
                         </div>
 
                         <div>
                           <label className="block text-xs font-medium text-gray-700 mb-1">
-                            {modalMode === 'create' ? 'Confirm Password' : 'Confirm Change Password'}
+                            {modalMode === 'create'
+                              ? 'Confirm Password'
+                              : 'Confirm Change Password'}
                           </label>
-                          <input
-                            type="password"
-                            minLength={8}
-                            required={modalMode === 'create'}
-                            autoComplete="new-password"
-                            value={confirmPassword}
-                            onChange={(e) => setConfirmPassword(e.target.value)}
-                            placeholder="Re-enter password"
-                            className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs sm:text-sm text-gray-900 focus:border-emerald-600 focus:outline-none"
-                          />
+                          <div className="relative">
+                            <input
+                              type={showConfirmPassword ? 'text' : 'password'}
+                              minLength={8}
+                              required={modalMode === 'create'}
+                              autoComplete="new-password"
+                              value={confirmPassword}
+                              onChange={(e) => setConfirmPassword(e.target.value)}
+                              placeholder="Re-enter password"
+                              className="w-full rounded-lg border border-gray-200 bg-white pl-3 pr-9 py-2 text-xs sm:text-sm text-gray-900 focus:border-emerald-600 focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowConfirmPassword((prev) => !prev)}
+                              aria-label={
+                                showConfirmPassword
+                                  ? 'Hide confirm password'
+                                  : 'Show confirm password'
+                              }
+                              title={
+                                showConfirmPassword
+                                  ? 'Hide confirm password'
+                                  : 'Show confirm password'
+                              }
+                              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
+                            >
+                              {showConfirmPassword ? (
+                                <EyeOff className="h-4 w-4" />
+                              ) : (
+                                <Eye className="h-4 w-4" />
+                              )}
+                            </button>
+                          </div>
                         </div>
                       </div>
 
-                      <p className="text-[11px] text-gray-500">
+                      <p className="text-[11px] text-gray-500 mt-1">
                         Must be at least 8 characters long and include at least one number (0–9) and one special character (e.g., !@#$%).
                       </p>
                     </div>
@@ -1914,6 +2035,16 @@ export default function Accounts() {
                 <X className="h-4 w-4" />
               </button>
             </div>
+
+            {activeAcademicYear && (
+              <div className="rounded-lg border border-emerald-200/80 bg-emerald-50/60 px-3 py-2 text-xs text-emerald-900 flex items-center justify-between">
+                <span className="font-medium">Currently Active A.Y.:</span>
+                <span className="font-bold">
+                  {formatDisplaySY(activeAcademicYear)}
+                  {activeSemester ? ` · ${activeSemester}` : ''}
+                </span>
+              </div>
+            )}
 
             {syError && (
               <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">

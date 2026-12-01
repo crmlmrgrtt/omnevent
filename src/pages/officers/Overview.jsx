@@ -11,25 +11,46 @@ import {
   ChevronRight,
   ArrowRight,
   Building2,
-    LayoutDashboard, CalendarCheck, ScanLine, ClipboardList,
+  LayoutDashboard,
+  CalendarCheck,
+  ScanLine,
+  ClipboardList,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 
 export const OFFICER_NAV_ITEMS = [
-        { label: 'Overview', to: '/officers/overview', icon: LayoutDashboard },
-      { label: 'Student Masterlist', to: '/officers/masterlist', icon: Users },
-      { label: 'Events', to: '/officers/events', icon: CalendarCheck },
-      { label: 'Facility Schedule', to: '/officers/facilities', icon: Calendar, },
-      { label: 'Publish & Event Setup', to: '/officers/publish-event', icon: ScanLine, },
-      { label: 'Attendance', to: '/officers/attendance', icon: ClipboardCheck, },
-      { label: 'Evaluations', to: '/officers/evaluations', icon: ClipboardList },
+  { label: 'Overview', to: '/officers/overview', icon: LayoutDashboard },
+  { label: 'Student Masterlist', to: '/officers/masterlist', icon: Users },
+  { label: 'Events', to: '/officers/events', icon: CalendarCheck },
+  { label: 'Facility Schedule', to: '/officers/facilities', icon: Calendar },
+  {
+    label: 'Publish & Event Setup',
+    to: '/officers/publish-event',
+    icon: ScanLine,
+  },
+  { label: 'Attendance', to: '/officers/attendance', icon: ClipboardCheck },
+  { label: 'Evaluations', to: '/officers/evaluations', icon: ClipboardList },
 ];
 
 const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
 const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
 const DEFAULT_SEMESTERS = ['1st Semester', '2nd Semester', 'Summer'];
+
+const PENDING_STATUSES = new Set([
+  'pending queue',
+  'pending review',
+  'pending',
+  'facility pending',
+]);
+
+const REJECTED_STATUSES = new Set([
+  'declined',
+  'rejected',
+  'cancelled',
+  'canceled',
+]);
 
 function normalizeSchoolYear(sy = '') {
   return String(sy || '')
@@ -132,24 +153,81 @@ function matchesAcademicTerm(
   return true;
 }
 
-function formatRelativePreviewTime(isoString) {
-  if (!isoString) return '';
-  const dt = new Date(isoString);
-  if (Number.isNaN(dt.getTime())) return '';
-  const diffSec = Math.floor((Date.now() - dt.getTime()) / 1000);
-  if (diffSec < 60) return 'Just now';
-  const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin}m ago`;
-  const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return `${diffHr}h ago`;
-  const diffDay = Math.floor(diffHr / 24);
-  if (diffDay < 7) return `${diffDay}d ago`;
-  return dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+/**
+ * Resolves the latest event publication state from audit logs (when ordered
+ * newest-first, or by timestamp) while respecting current approval_status.
+ */
+function resolvePublishedEventIds(logs = []) {
+  const publishedIds = new Set();
+  const seenEventIds = new Set();
+
+  const nonPublishPrefixes = new Set([
+    'EVENT_REJECTED',
+    'EVENT_PROPOSAL_REJECTED',
+    'EVENT_DECLINED',
+    'EVENT_CANCELLED_BY_DEPT',
+    'EVENT_CANCELLED',
+    'EVENT_UNPUBLISHED',
+    'EVENT_DRAFT_SAVED',
+    'EVENT_SETUP_DRAFT_SAVED',
+  ]);
+
+  const sortedLogs = [...(Array.isArray(logs) ? logs : [])].sort((a, b) => {
+    const tA = a?.created_at ? new Date(a.created_at).getTime() : 0;
+    const tB = b?.created_at ? new Date(b.created_at).getTime() : 0;
+    return tB - tA;
+  });
+
+  sortedLogs.forEach((log) => {
+    const rawAction = String(log?.action_performed || '').trim();
+    if (!rawAction) return;
+    const parts = rawAction.split('|').map((p) => String(p || '').trim());
+    const prefix = parts[0];
+    const eventId = parts[1];
+    if (!eventId) return;
+
+    // Only consider the most recent status-changing log per event_id
+    if (seenEventIds.has(eventId)) return;
+
+    if (prefix === 'EVENT_PUBLISHED') {
+      seenEventIds.add(eventId);
+      publishedIds.add(eventId);
+    } else if (nonPublishPrefixes.has(prefix)) {
+      seenEventIds.add(eventId);
+    }
+  });
+
+  return publishedIds;
 }
 
-export default function Overview({
-  notificationsRoute = '/officers/notifications',
-}) {
+function isEventCurrentlyPublished(ev, publishedIds) {
+  const statusLower = String(ev?.approval_status || '')
+    .trim()
+    .toLowerCase();
+
+  // Never mark rejected, cancelled, declined, or pending events as published
+  if (REJECTED_STATUSES.has(statusLower) || PENDING_STATUSES.has(statusLower)) {
+    return false;
+  }
+
+  if (statusLower === 'published') {
+    return true;
+  }
+
+  if (statusLower !== 'approved') {
+    return false;
+  }
+
+  const eventIdStr = String(ev?.event_id ?? '').trim();
+  const displayCodeStr = String(ev?.displayCode ?? '').trim();
+
+  return (
+    (eventIdStr && publishedIds.has(eventIdStr)) ||
+    (displayCodeStr && publishedIds.has(displayCodeStr))
+  );
+}
+
+export default function Overview() {
   const { profile } = useAuth();
   const navigate = useNavigate();
 
@@ -224,14 +302,14 @@ export default function Overview({
             termData.activeSchoolYear || years[0] || ''
           );
           if (nextSY) {
-            setSchoolYear((prev) => prev || nextSY);
+            setSchoolYear(nextSY);
           }
         }
 
         if (!userSelectedSemRef.current) {
           const nextSem = String(termData.activeSemester || '').trim();
           if (nextSem) {
-            setSemester((prev) => prev || nextSem);
+            setSemester(nextSem);
           }
         }
       } catch {
@@ -295,11 +373,13 @@ export default function Overview({
       ) {
         setSemesterOptions((prev) =>
           Array.from(
-            new Set([
-              ...DEFAULT_SEMESTERS,
-              ...prev,
-              ...data.availableSemesters.map((s) => String(s || '').trim()),
-            ].filter(Boolean))
+            new Set(
+              [
+                ...DEFAULT_SEMESTERS,
+                ...prev,
+                ...data.availableSemesters.map((s) => String(s || '').trim()),
+              ].filter(Boolean)
+            )
           )
         );
       }
@@ -334,23 +414,15 @@ export default function Overview({
       }).length;
       setTotalStudents(validCount);
 
-      // 2. Track Published Event IDs from Audit Logs
-      const publishedIds = new Set();
-      const logs = Array.isArray(data?.auditLogs) ? data.auditLogs : [];
-      logs.forEach((log) => {
-        const parts = String(log?.action_performed || '').split('|');
-        if (parts[0] === 'EVENT_PUBLISHED' && parts[1]) {
-          publishedIds.add(parts[1]);
-        }
-      });
+      // 2. Track Latest Published Event IDs from Audit Logs
+      const publishedIds = resolvePublishedEventIds(data?.auditLogs);
 
       const rawEvents = Array.isArray(data?.events) ? data.events : [];
-
       const collectedClearances = [];
 
       const normalizedEvents = rawEvents.map((ev) => {
         const displayCode = String(ev.event_id).startsWith('EVT-')
-          ? ev.event_id
+          ? String(ev.event_id).trim()
           : `EVT-${new Date(ev.created_at || Date.now()).getFullYear()}-${String(
               ev.event_id
             ).padStart(3, '0')}`;
@@ -362,7 +434,9 @@ export default function Overview({
           : [];
 
         const primaryFc =
-          clearances.find((c) => c.clearance_status === 'Approved') ||
+          clearances.find(
+            (c) => String(c.clearance_status || '').toLowerCase() === 'approved'
+          ) ||
           clearances[0] ||
           null;
         const venueObj = Array.isArray(primaryFc?.venues)
@@ -385,7 +459,8 @@ export default function Overview({
             venueName: fcVenueObj?.venue_name || 'Facility TBA',
             schoolYear: ev.school_year ?? fc?.school_year ?? '',
             semester: ev.semester ?? fc?.semester ?? '',
-            effectiveDate: fc?.event_date || ev.created_at || null,
+            effectiveDate:
+              fc?.event_date || ev.event_date || ev.created_at || null,
           });
         });
 
@@ -393,10 +468,29 @@ export default function Overview({
           ['Registered', 'Walk-In Pre-Added'].includes(r.registration_status)
         );
 
-        const isPublished = publishedIds.has(String(ev.event_id));
-        const hasPendingClearance = clearances.some(
-          (c) => c.clearance_status === 'Pending Queue'
+        const candidateEvent = {
+          ...ev,
+          displayCode,
+        };
+        const isPublished = isEventCurrentlyPublished(
+          candidateEvent,
+          publishedIds
         );
+
+        const hasPendingClearance = clearances.some((c) =>
+          PENDING_STATUSES.has(
+            String(c.clearance_status || '')
+              .trim()
+              .toLowerCase()
+          )
+        );
+
+        const rawApproval = String(ev.approval_status || '').trim();
+        const displayStatus = isPublished
+          ? 'Published'
+          : rawApproval === 'Approved' && hasPendingClearance
+          ? 'Facility Pending'
+          : rawApproval;
 
         return {
           ...ev,
@@ -410,11 +504,7 @@ export default function Overview({
           attCount: (ev.attendance_logs || []).length,
           isPublished,
           hasPendingClearance,
-          displayStatus: isPublished
-            ? 'Published'
-            : ev.approval_status === 'Approved' && hasPendingClearance
-            ? 'Facility Pending'
-            : ev.approval_status,
+          displayStatus,
         };
       });
 
@@ -503,41 +593,53 @@ export default function Overview({
   const pendingEvents = useMemo(
     () =>
       events.filter((e) => {
-        const isEventPending = ['Pending Queue', 'Pending'].includes(
-          e.approval_status
-        );
-        return isEventPending || e.hasPendingClearance;
+        const statusLower = String(e.approval_status || '')
+          .trim()
+          .toLowerCase();
+        return PENDING_STATUSES.has(statusLower) || e.hasPendingClearance;
       }),
     [events]
   );
 
   const approvedEvents = useMemo(
     () =>
-      events.filter((e) => e.approval_status === 'Approved' && !e.isPublished),
+      events.filter(
+        (e) =>
+          String(e.approval_status || '').trim() === 'Approved' && !e.isPublished
+      ),
     [events]
   );
 
   const upcomingEvents = useMemo(
     () =>
       events.filter(
-        (e) => e.approval_status === 'Approved' && e.isPublished
+        (e) =>
+          ['Approved', 'Published'].includes(
+            String(e.approval_status || '').trim()
+          ) && e.isPublished
       ),
     [events]
   );
 
   const openEvalEvents = useMemo(
-    () => events.filter((e) => e.evaluation_unlocked),
+    () => events.filter((e) => Boolean(e.evaluation_unlocked)),
     [events]
   );
 
   const filteredRequests = useMemo(() => {
     if (requestTab === 'pending') return pendingEvents;
     if (requestTab === 'approved') {
-      return events.filter((e) => e.approval_status === 'Approved');
+      return events.filter(
+        (e) => String(e.approval_status || '').trim() === 'Approved'
+      );
     }
     if (requestTab === 'rejected') {
       return events.filter((e) =>
-        ['Declined', 'Rejected', 'Cancelled'].includes(e.approval_status)
+        REJECTED_STATUSES.has(
+          String(e.approval_status || '')
+            .trim()
+            .toLowerCase()
+        )
       );
     }
     return events;
@@ -546,19 +648,25 @@ export default function Overview({
   const filteredFacilityRequests = useMemo(() => {
     if (facilityTab === 'pending') {
       return facilityRequests.filter((fc) =>
-        ['Pending Queue', 'Pending Review', 'Pending'].includes(
-          fc.clearance_status
+        PENDING_STATUSES.has(
+          String(fc.clearance_status || '')
+            .trim()
+            .toLowerCase()
         )
       );
     }
     if (facilityTab === 'approved') {
       return facilityRequests.filter(
-        (fc) => fc.clearance_status === 'Approved'
+        (fc) => String(fc.clearance_status || '').trim() === 'Approved'
       );
     }
     if (facilityTab === 'rejected') {
       return facilityRequests.filter((fc) =>
-        ['Declined', 'Rejected', 'Cancelled'].includes(fc.clearance_status)
+        REJECTED_STATUSES.has(
+          String(fc.clearance_status || '')
+            .trim()
+            .toLowerCase()
+        )
       );
     }
     return facilityRequests;
@@ -1175,7 +1283,7 @@ export default function Overview({
                   {/* Step 3: Open Evaluations */}
                   <button
                     type="button"
-                    onClick={() => navigate('/officers/attendance')}
+                    onClick={() => navigate('/officers/evaluations')}
                     className="w-full flex items-center justify-between gap-3 p-2.5 rounded-xl hover:bg-[#F7FAF8] transition-colors text-left group cursor-pointer"
                   >
                     <div className="flex items-center gap-3 min-w-0">

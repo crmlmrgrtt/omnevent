@@ -51,18 +51,15 @@ function getSemesterRank(semester = '') {
 }
 
 // Maps a calendar date to academic term ordinal: (startYear * 10) + semesterRank
-// 1st Sem: Jun-Nov (1), 2nd Sem: Dec-Mar (2), Summer: Apr-Jun (3)
+// Maps a calendar date to academic term ordinal: (startYear * 10) + semesterRank
+// 1st Sem: Jun-Dec (1), 2nd Sem: Jan-Mar (2), Summer: Apr-May (3)
 function getCurrentAcademicTermInfo(date = new Date()) {
     const year = date.getFullYear();
     const month = date.getMonth() + 1; // 1..12
 
-    if (month >= 6 && month <= 11) {
+    if (month >= 6 && month <= 12) {
         const sy = `${year}-${year + 1}`;
         return { schoolYear: sy, semester: '1st Semester', ordinal: year * 10 + 1 };
-    }
-    if (month === 12) {
-        const sy = `${year}-${year + 1}`;
-        return { schoolYear: sy, semester: '2nd Semester', ordinal: year * 10 + 2 };
     }
     if (month >= 1 && month <= 3) {
         const startYear = year - 1;
@@ -75,6 +72,32 @@ function getCurrentAcademicTermInfo(date = new Date()) {
     return { schoolYear: sy, semester: 'Summer', ordinal: startYear * 10 + 3 };
 }
 
+function isPastAcademicTerm(
+    schoolYear = '',
+    semester = '',
+    activeTerm = null,
+    now = new Date()
+) {
+    const cleanSY = normalizeSchoolYear(schoolYear);
+    const cleanSem = normalizeSemester(semester);
+    if (!cleanSY || !cleanSem) return false;
+
+    // If it matches the configured active term, it is current, not past
+    if (activeTerm?.schoolYear && activeTerm?.semester) {
+        if (
+            normalizeSchoolYear(activeTerm.schoolYear) === cleanSY &&
+            normalizeSemester(activeTerm.semester).toLowerCase() === cleanSem.toLowerCase()
+        ) {
+            return false;
+        }
+    }
+
+    const targetOrd = getTermOrdinal(cleanSY, cleanSem);
+    if (targetOrd === null) return false;
+    const current = getCurrentAcademicTermInfo(now);
+    return targetOrd < current.ordinal;
+}
+
 function getTermOrdinal(schoolYear = '', semester = '') {
     const cleanSY = normalizeSchoolYear(schoolYear);
     const match = cleanSY.match(/^(\d{4})-(\d{4})$/);
@@ -82,13 +105,6 @@ function getTermOrdinal(schoolYear = '', semester = '') {
     if (!match || !semRank) return null;
     const startYear = Number(match[1]);
     return startYear * 10 + semRank;
-}
-
-function isPastAcademicTerm(schoolYear = '', semester = '', now = new Date()) {
-    const targetOrd = getTermOrdinal(schoolYear, semester);
-    if (targetOrd === null) return false;
-    const current = getCurrentAcademicTermInfo(now);
-    return targetOrd < current.ordinal;
 }
 
 function getTodayLocalDateStr() {
@@ -306,7 +322,12 @@ export default function CreateEvent() {
             cleanFee = Number(feeNum.toFixed(2));
         }
 
-        if (isPastAcademicTerm(cleanSY, cleanSem)) {
+        if (
+            isPastAcademicTerm(cleanSY, cleanSem, {
+                schoolYear: cleanSY,
+                semester: cleanSem,
+            })
+        ) {
             return {
                 ok: false,
                 error: `Cannot create an event for ${cleanSem} (${cleanSY}) because that term has already passed.`,

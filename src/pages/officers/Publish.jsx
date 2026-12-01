@@ -30,6 +30,45 @@ const DEFAULT_SEMESTERS = ['1st Semester', '2nd Semester', 'Summer'];
 const DEFAULT_CERTIFICATE_MESSAGE =
   'Congratulations {{student_name}}! Thank you for participating in {{event_title}} on {{event_date}}. Your certificate is ready with verification code {{certificate_code}}.';
 
+const UNLOCKED_APPROVAL_STATUSES = new Set([
+  'Approved',
+  'Published',
+  'Completed',
+]);
+
+const NON_PUBLISHED_DB_STATUSES = new Set([
+  'Approved',
+  'Pending',
+  'Project Proposal Approved',
+  'Rejected',
+  'Declined',
+  'Cancelled',
+  'Draft',
+]);
+
+function pickActiveClearance(eventObj) {
+  const clearances = Array.isArray(eventObj?.facility_clearances)
+    ? eventObj.facility_clearances
+    : [];
+  return (
+    clearances.find((c) => c.clearance_status === 'Approved') ||
+    clearances.find((c) => c.clearance_status !== 'Superseded') ||
+    clearances[0] ||
+    null
+  );
+}
+
+function resolveEventReferenceDate(eventObj) {
+  const clearance = pickActiveClearance(eventObj);
+  return (
+    clearance?.event_date ||
+    eventObj?.event_date ||
+    eventObj?.registration_deadline ||
+    eventObj?.created_at ||
+    ''
+  );
+}
+
 function normalizeSchoolYear(sy = '') {
   return String(sy || '')
     .replace(/\s*[–—-]\s*/g, '-')
@@ -180,6 +219,33 @@ function uiTypeToDb(uiType) {
   return 'Likert Scale';
 }
 
+function normalizeQuestionOptions(rawOptions) {
+  if (Array.isArray(rawOptions)) {
+    const cleaned = rawOptions
+      .map((item) =>
+        typeof item === 'string'
+          ? item
+          : String(item?.label ?? item?.text ?? item?.option_text ?? '')
+      )
+      .filter((s) => s.trim().length > 0);
+    return cleaned.length > 0 ? cleaned : ['Option 1', 'Option 2'];
+  }
+  if (typeof rawOptions === 'string' && rawOptions.trim()) {
+    try {
+      const parsed = JSON.parse(rawOptions);
+      if (Array.isArray(parsed)) return normalizeQuestionOptions(parsed);
+    } catch {
+      // Fallback to newline/pipe split
+    }
+    const split = rawOptions
+      .split(/\r?\n|\|/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (split.length > 0) return split;
+  }
+  return ['Option 1', 'Option 2'];
+}
+
 function renderCertificateMessagePreview(templateText, { eventTitle, eventDate }) {
   const raw = String(templateText || '').trim();
   if (!raw) return DEFAULT_CERTIFICATE_MESSAGE;
@@ -241,12 +307,14 @@ export default function Publish() {
       text: 'How satisfied are you with the event?',
       type: 'Likert scale',
       required: true,
+      options: ['Option 1', 'Option 2'],
     },
     {
       localId: 'q-2',
       text: 'What can we improve for our next event?',
       type: 'Open ended',
       required: false,
+      options: ['Option 1', 'Option 2'],
     },
   ]);
 
@@ -301,10 +369,7 @@ export default function Publish() {
           {
             schoolYear: ev.school_year,
             semester: ev.semester,
-            dateStr:
-              ev.facility_clearances?.[0]?.event_date ||
-              ev.registration_deadline ||
-              ev.created_at,
+            dateStr: resolveEventReferenceDate(ev),
           },
           schoolYear,
           semester
@@ -317,12 +382,7 @@ export default function Publish() {
     const derivedFromEvents = deptEvents
       .map((ev) =>
         normalizeSchoolYear(
-          ev.school_year ||
-            getSchoolYearFromDate(
-              ev.facility_clearances?.[0]?.event_date ||
-                ev.registration_deadline ||
-                ev.created_at
-            )
+          ev.school_year || getSchoolYearFromDate(resolveEventReferenceDate(ev))
         )
       )
       .filter(Boolean);
@@ -338,12 +398,7 @@ export default function Publish() {
   const combinedSemesterOptions = useMemo(() => {
     const derivedFromEvents = deptEvents
       .map((ev) =>
-        resolveSemesterFromRecord(
-          ev.semester,
-          ev.facility_clearances?.[0]?.event_date ||
-            ev.registration_deadline ||
-            ev.created_at
-        )
+        resolveSemesterFromRecord(ev.semester, resolveEventReferenceDate(ev))
       )
       .filter(Boolean);
     return Array.from(
@@ -357,9 +412,9 @@ export default function Publish() {
     [filteredDeptEvents, selectedEventId]
   );
 
-  const isApprovedByAdmin =
-    activeEvent?.approval_status === 'Approved' ||
-    activeEvent?.approval_status === 'Published';
+  const isApprovedByAdviser = UNLOCKED_APPROVAL_STATUSES.has(
+    String(activeEvent?.approval_status || '').trim()
+  );
 
   const activeCertificateBgUrl = useMemo(() => {
     if (certPreviewBlobUrl) return certPreviewBlobUrl;
@@ -498,10 +553,10 @@ export default function Publish() {
         if (prev && filteredDeptEvents.some((item) => item.event_id === prev)) {
           return prev;
         }
-        const approvedFirst = filteredDeptEvents.find(
-          (item) =>
-            item.approval_status === 'Approved' ||
-            item.approval_status === 'Published'
+        const approvedFirst = filteredDeptEvents.find((item) =>
+          UNLOCKED_APPROVAL_STATUSES.has(
+            String(item.approval_status || '').trim()
+          )
         );
         return (approvedFirst || filteredDeptEvents[0]).event_id;
       });
@@ -512,20 +567,25 @@ export default function Publish() {
 
   // Populate Setup Form + Linked Venue Whenever Active Event Changes
   useEffect(() => {
-    if (!activeEvent) return;
+    if (!activeEvent) {
+      setFinalDescription('');
+      setSelectedVenueId('');
+      setVenueEventDate('');
+      setVenueStartTime('');
+      setVenueEndTime('');
+      setExistingBannerUrl('');
+      setIsPublishedLive(false);
+      setDraftSavedNotice(false);
+      return;
+    }
 
     const cleanDesc = String(activeEvent.description || '')
       .replace(/\n*\[Modality:\s*(Online|Campus Facility)\]/gi, '')
       .trim();
 
-    const clearances = Array.isArray(activeEvent.facility_clearances)
-      ? activeEvent.facility_clearances
-      : [];
-    const activeClearance =
-      clearances.find((c) => c.clearance_status === 'Approved') ||
-      clearances.find((c) => c.clearance_status !== 'Superseded') ||
-      clearances[0] ||
-      null;
+    const activeClearance = pickActiveClearance(activeEvent);
+    const dbStatus = String(activeEvent.approval_status || '').trim();
+    const dbPublished = dbStatus === 'Published';
 
     setFinalDescription(cleanDesc);
     setSelectedVenueId(
@@ -573,6 +633,7 @@ export default function Publish() {
       toDatetimeLocalValue(activeEvent.registration_deadline)
     );
     setAudienceScope(activeEvent.audience_scope || 'Department Exclusive');
+    setIsPublishedLive(dbPublished);
     setDraftSavedNotice(false);
 
     let cancelled = false;
@@ -601,7 +662,10 @@ export default function Publish() {
               localId: `db-${q.question_id}`,
               text: q.question_text,
               type: dbTypeToUi(q.question_type),
-              required: q.is_required,
+              required: Boolean(q.is_required),
+              options: normalizeQuestionOptions(
+                q.options ?? q.choices ?? q.question_options
+              ),
             }))
           );
         }
@@ -638,9 +702,17 @@ export default function Publish() {
           setLoadedTemplateUrl('');
         }
 
-        setIsPublishedLive(Boolean(setup?.isPublished));
+        if (dbPublished) {
+          setIsPublishedLive(true);
+        } else if (NON_PUBLISHED_DB_STATUSES.has(dbStatus)) {
+          setIsPublishedLive(false);
+        } else if (typeof setup?.isPublished === 'boolean') {
+          setIsPublishedLive(setup.isPublished);
+        } else {
+          setIsPublishedLive(false);
+        }
       } catch {
-        // Keep existing form defaults on error
+        setIsPublishedLive(dbPublished);
       }
     };
 
@@ -776,13 +848,71 @@ export default function Publish() {
         text: '',
         type: 'Likert scale',
         required: true,
+        options: ['Option 1', 'Option 2'],
       },
     ]);
   };
 
   const handleUpdateQuestion = (index, patch) => {
     setQuestions((prev) =>
-      prev.map((q, idx) => (idx === index ? { ...q, ...patch } : q))
+      prev.map((q, idx) => {
+        if (idx !== index) return q;
+        const next = { ...q, ...patch };
+        if (
+          patch.type === 'Multiple choice' &&
+          (!Array.isArray(next.options) || next.options.length === 0)
+        ) {
+          next.options = ['Option 1', 'Option 2'];
+        }
+        return next;
+      })
+    );
+  };
+
+  const handleUpdateQuestionOption = (qIndex, optIndex, value) => {
+    setQuestions((prev) =>
+      prev.map((q, idx) => {
+        if (idx !== qIndex) return q;
+        const nextOpts = normalizeQuestionOptions(q.options).map((opt, oIdx) =>
+          oIdx === optIndex ? value : opt
+        );
+        return { ...q, options: nextOpts };
+      })
+    );
+  };
+
+  const handleAddQuestionOption = (qIndex) => {
+    setQuestions((prev) =>
+      prev.map((q, idx) => {
+        if (idx !== qIndex) return q;
+        const currentOpts = normalizeQuestionOptions(q.options);
+        return {
+          ...q,
+          options: [...currentOpts, `Option ${currentOpts.length + 1}`],
+        };
+      })
+    );
+  };
+
+  const handleRemoveQuestionOption = (qIndex, optIndex) => {
+    setQuestions((prev) =>
+      prev.map((q, idx) => {
+        if (idx !== qIndex) return q;
+        const currentOpts = normalizeQuestionOptions(q.options);
+        if (currentOpts.length <= 2) return q;
+        return {
+          ...q,
+          options: currentOpts.filter((_, oIdx) => oIdx !== optIndex),
+        };
+      })
+    );
+  };
+
+  const handleToggleQuestionRequired = (index) => {
+    setQuestions((prev) =>
+      prev.map((q, idx) =>
+        idx === index ? { ...q, required: !Boolean(q.required) } : q
+      )
     );
   };
 
@@ -878,11 +1008,28 @@ export default function Publish() {
 
       const validQuestions = questions
         .filter((q) => q.text.trim().length > 0)
-        .map((q) => ({
-          questionText: q.text.trim(),
-          questionType: uiTypeToDb(q.type),
-          isRequired: Boolean(q.required),
-        }));
+        .map((q) => {
+          const cleanedOptions =
+            q.type === 'Multiple choice'
+              ? normalizeQuestionOptions(q.options)
+                  .map((opt) => opt.trim())
+                  .filter(Boolean)
+              : [];
+
+          return {
+            questionText: q.text.trim(),
+            questionType: uiTypeToDb(q.type),
+            isRequired: Boolean(q.required),
+            ...(q.type === 'Multiple choice'
+              ? {
+                  options:
+                    cleanedOptions.length > 0
+                      ? cleanedOptions
+                      : ['Option 1', 'Option 2'],
+                }
+              : {}),
+          };
+        });
 
       const capNum = parseInt(participantCap, 10);
       const parsedVenueId = selectedVenueId ? Number(selectedVenueId) : null;
@@ -892,11 +1039,18 @@ export default function Publish() {
       const cleanCertificateMessage =
         certificateMessage.trim() || DEFAULT_CERTIFICATE_MESSAGE;
 
+      const nextApprovalStatus =
+        publishNow && activeEvent.approval_status !== 'Completed'
+          ? 'Published'
+          : activeEvent.approval_status;
+
       await callProxy('saveEventPublishSetup', {
         eventId: activeEvent.event_id,
         eventTitle: activeEvent.title,
         existingTemplateId: activeEvent.template_id || null,
         publishNow,
+        approvalStatus: nextApprovalStatus,
+        approval_status: nextApprovalStatus,
         schoolYear: normalizeSchoolYear(schoolYear),
         semester,
         description: finalDescription.trim(),
@@ -969,10 +1123,8 @@ export default function Publish() {
   const resolvedEventDate = useMemo(() => {
     if (venueEventDate) return formatDateDisplay(venueEventDate);
     if (!activeEvent) return 'TBD';
-    const clearances = activeEvent.facility_clearances || [];
-    const approved = clearances.find((c) => c.clearance_status === 'Approved');
-    const first = approved || clearances[0];
-    if (first?.event_date) return formatDateDisplay(first.event_date);
+    const clearance = pickActiveClearance(activeEvent);
+    if (clearance?.event_date) return formatDateDisplay(clearance.event_date);
     if (activeEvent.registration_deadline) {
       return formatDateDisplay(activeEvent.registration_deadline);
     }
@@ -984,10 +1136,8 @@ export default function Publish() {
       (v) => Number(v.venue_id) === Number(selectedVenueId)
     );
     if (matched?.venue_name) return matched.venue_name;
-    const clearances = activeEvent?.facility_clearances || [];
-    const first =
-      clearances.find((c) => c.clearance_status === 'Approved') || clearances[0];
-    return first?.venues?.venue_name || 'No venue assigned';
+    const clearance = pickActiveClearance(activeEvent);
+    return clearance?.venues?.venue_name || 'No venue assigned';
   }, [venues, selectedVenueId, activeEvent]);
 
   const headerSelectors = (
@@ -1055,10 +1205,12 @@ export default function Publish() {
 
             {activeEvent && (
               <div className="pt-1">
-                {isApprovedByAdmin ? (
+                {isApprovedByAdviser ? (
                   <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-semibold">
                     <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>Unlocked — Approved by Adviser</span>
+                    <span>
+                      Unlocked — {activeEvent.approval_status} 
+                    </span>
                   </span>
                 ) : (
                   <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#FBF4E4] text-[#8A5D10] border border-[#F1E1BE] text-[11px] font-semibold">
@@ -1086,7 +1238,7 @@ export default function Publish() {
 
               <button
                 type="button"
-                disabled={!activeEvent || !isApprovedByAdmin || publishingEvent}
+                disabled={!activeEvent || !isApprovedByAdviser || publishingEvent}
                 onClick={() => persistEventSetup(true)}
                 className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold transition-colors disabled:opacity-40"
               >
@@ -1146,7 +1298,7 @@ export default function Publish() {
                     >
                       {filteredDeptEvents.map((ev) => (
                         <option key={ev.event_id} value={ev.event_id}>
-                          Switch: {ev.event_id} · {ev.title}
+                          Switch: {ev.event_id} · {ev.title} ({ev.approval_status})
                         </option>
                       ))}
                     </select>
@@ -1154,7 +1306,8 @@ export default function Publish() {
                 </div>
 
                 <p className="text-[11px] text-gray-400">
-                  {activeEvent.event_id} · {resolvedVenueLabel} · {departmentName}
+                  {activeEvent.event_id} · Status: {activeEvent.approval_status} ·{' '}
+                  {resolvedVenueLabel} · {departmentName}
                 </p>
               </div>
             )}
@@ -1179,7 +1332,7 @@ export default function Publish() {
               ) : (
                 <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-gray-100 text-gray-600 text-[11px] font-semibold">
                   <span className="w-1.5 h-1.5 rounded-full bg-gray-400" />
-                  <span>Unpublished</span>
+                  <span>{activeEvent.approval_status || 'Unpublished'}</span>
                 </span>
               )}
             </div>
@@ -1571,128 +1724,209 @@ export default function Publish() {
 
             {evalTab === 'questions' ? (
               <div className="space-y-3">
-                {questions.map((q, idx) => (
-                  <div
-                    key={q.localId}
-                    className={`rounded-2xl border p-4 space-y-3 ${
-                      idx === 0
-                        ? 'border-[#9CC3AA] bg-[#FAFDFB]'
-                        : 'border-gray-200/90 bg-white'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 text-xs font-bold text-gray-700">
-                        <GripVertical className="w-3.5 h-3.5 text-gray-300" />
-                        <span>Question {idx + 1}</span>
-                      </div>
+                {questions.map((q, idx) => {
+                  const isRequired = Boolean(q.required);
+                  const choiceOptions = normalizeQuestionOptions(q.options);
 
-                      <div className="flex items-center gap-1.5">
-                        <select
-                          value={q.type}
-                          onChange={(e) =>
-                            handleUpdateQuestion(idx, { type: e.target.value })
-                          }
-                          className="px-2.5 py-1 rounded-lg border border-gray-200 bg-white text-[11px] font-semibold text-gray-700 focus:outline-none focus:border-[#1D4B2C]"
-                        >
-                          <option value="Likert scale">Likert scale</option>
-                          <option value="Multiple choice">Multiple choice</option>
-                          <option value="Open ended">Open ended</option>
-                        </select>
-
-                        <button
-                          type="button"
-                          disabled={idx === 0}
-                          onClick={() => handleMoveQuestion(idx, -1)}
-                          className="p-1 rounded-lg border border-gray-200 text-gray-500 hover:bg-gray-50 disabled:opacity-30"
-                          title="Move up"
-                        >
-                          <ArrowUp className="w-3 h-3" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={idx === questions.length - 1}
-                          onClick={() => handleMoveQuestion(idx, 1)}
-                          className="p-1 rounded-lg border border-gray-200 text-gray-500 hover:bg-gray-50 disabled:opacity-30"
-                          title="Move down"
-                        >
-                          <ArrowDown className="w-3 h-3" />
-                        </button>
-                        {questions.length > 1 && (
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveQuestion(idx)}
-                            className="p-1 rounded-lg border border-gray-200 text-gray-400 hover:text-red-600 hover:bg-red-50"
-                            title="Delete question"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    <input
-                      type="text"
-                      value={q.text}
-                      onChange={(e) =>
-                        handleUpdateQuestion(idx, { text: e.target.value })
-                      }
-                      placeholder="Enter your evaluation question..."
-                      className="w-full px-3.5 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 bg-white focus:outline-none focus:border-[#1D4B2C]"
-                    />
-
-                    {q.type === 'Likert scale' && (
-                      <div className="space-y-1.5">
-                        <div className="grid grid-cols-5 gap-2">
-                          {[1, 2, 3, 4, 5].map((num) => (
-                            <div
-                              key={num}
-                              className="py-1.5 rounded-lg border border-gray-200 bg-white text-center text-xs font-semibold text-gray-700"
-                            >
-                              {num}
-                            </div>
-                          ))}
+                  return (
+                    <div
+                      key={q.localId}
+                      className={`rounded-2xl border p-4 space-y-3 ${
+                        idx === 0
+                          ? 'border-[#9CC3AA] bg-[#FAFDFB]'
+                          : 'border-gray-200/90 bg-white'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 text-xs font-bold text-gray-700">
+                          <GripVertical className="w-3.5 h-3.5 text-gray-300" />
+                          <span>Question {idx + 1}</span>
                         </div>
-                        <div className="flex items-center justify-between text-[10px] text-gray-400">
-                          <span>Very dissatisfied</span>
+
+                        <div className="flex items-center gap-1.5">
+                          <select
+                            value={q.type}
+                            onChange={(e) =>
+                              handleUpdateQuestion(idx, { type: e.target.value })
+                            }
+                            className="px-2.5 py-1 rounded-lg border border-gray-200 bg-white text-[11px] font-semibold text-gray-700 focus:outline-none focus:border-[#1D4B2C]"
+                          >
+                            <option value="Likert scale">Likert scale</option>
+                            <option value="Multiple choice">Multiple choice</option>
+                            <option value="Open ended">Open ended</option>
+                          </select>
+
                           <button
                             type="button"
-                            onClick={() =>
-                              handleUpdateQuestion(idx, {
-                                required: !q.required,
-                              })
+                            disabled={idx === 0}
+                            onClick={() => handleMoveQuestion(idx, -1)}
+                            className="p-1 rounded-lg border border-gray-200 text-gray-500 hover:bg-gray-50 disabled:opacity-30"
+                            title="Move up"
+                          >
+                            <ArrowUp className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === questions.length - 1}
+                            onClick={() => handleMoveQuestion(idx, 1)}
+                            className="p-1 rounded-lg border border-gray-200 text-gray-500 hover:bg-gray-50 disabled:opacity-30"
+                            title="Move down"
+                          >
+                            <ArrowDown className="w-3 h-3" />
+                          </button>
+                          {questions.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveQuestion(idx)}
+                              className="p-1 rounded-lg border border-gray-200 text-gray-400 hover:text-red-600 hover:bg-red-50"
+                              title="Delete question"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <input
+                        type="text"
+                        value={q.text}
+                        onChange={(e) =>
+                          handleUpdateQuestion(idx, { text: e.target.value })
+                        }
+                        placeholder="Enter your evaluation question..."
+                        className="w-full px-3.5 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 bg-white focus:outline-none focus:border-[#1D4B2C]"
+                      />
+
+                      {q.type === 'Likert scale' && (
+                        <div className="space-y-1.5">
+                          <div className="grid grid-cols-5 gap-2">
+                            {[1, 2, 3, 4, 5].map((num) => (
+                              <div
+                                key={num}
+                                className="py-1.5 rounded-lg border border-gray-200 bg-white text-center text-xs font-semibold text-gray-700"
+                              >
+                                {num}
+                              </div>
+                            ))}
+                          </div>
+                          <div className="flex items-center justify-between gap-2 text-[10px] text-gray-400">
+                            <span>Very dissatisfied</span>
+                            <button
+                              type="button"
+                              aria-pressed={isRequired}
+                              onClick={() => handleToggleQuestionRequired(idx)}
+                              title={
+                                isRequired
+                                  ? 'Click to make Optional'
+                                  : 'Click to make Required'
+                              }
+                              className={`px-2 py-0.5 rounded-md border font-semibold transition-colors cursor-pointer ${
+                                isRequired
+                                  ? 'bg-[#E1EFE6] text-[#1D4B2C] border-[#C6DFCF] hover:bg-[#d2e7d9]'
+                                  : 'bg-gray-100 text-gray-600 border-gray-200 hover:bg-gray-200/70'
+                              }`}
+                            >
+                              {isRequired ? 'Required' : 'Optional'}
+                            </button>
+                            <span>Very satisfied</span>
+                          </div>
+                        </div>
+                      )}
+
+                      {q.type === 'Multiple choice' && (
+                        <div className="space-y-2.5">
+                          <div className="space-y-1.5">
+                            {choiceOptions.map((opt, optIdx) => (
+                              <div
+                                key={`${q.localId}-opt-${optIdx}`}
+                                className="flex items-center gap-2"
+                              >
+                                <span className="w-3.5 h-3.5 rounded-full border border-gray-300 bg-white shrink-0" />
+                                <input
+                                  type="text"
+                                  value={opt}
+                                  onChange={(e) =>
+                                    handleUpdateQuestionOption(
+                                      idx,
+                                      optIdx,
+                                      e.target.value
+                                    )
+                                  }
+                                  placeholder={`Choice ${optIdx + 1}`}
+                                  className="flex-1 px-3 py-1.5 rounded-lg border border-gray-200 bg-white text-xs text-gray-800 focus:outline-none focus:border-[#1D4B2C]"
+                                />
+                                {choiceOptions.length > 2 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleRemoveQuestionOption(idx, optIdx)
+                                    }
+                                    className="p-1 rounded-lg text-gray-400 hover:text-red-600 hover:bg-red-50"
+                                    title="Remove choice"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 text-[11px] text-gray-400">
+                            <button
+                              type="button"
+                              onClick={() => handleAddQuestionOption(idx)}
+                              className="inline-flex items-center gap-1 font-semibold text-[#1D4B2C] hover:underline"
+                            >
+                              <Plus className="w-3 h-3" />
+                              <span>Add choice</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              aria-pressed={isRequired}
+                              onClick={() => handleToggleQuestionRequired(idx)}
+                              title={
+                                isRequired
+                                  ? 'Click to make Optional'
+                                  : 'Click to make Required'
+                              }
+                              className={`px-2.5 py-0.5 rounded-md border text-[11px] font-semibold transition-colors cursor-pointer ${
+                                isRequired
+                                  ? 'bg-[#E1EFE6] text-[#1D4B2C] border-[#C6DFCF] hover:bg-[#d2e7d9]'
+                                  : 'bg-gray-100 text-gray-600 border-gray-200 hover:bg-gray-200/70'
+                              }`}
+                            >
+                              {isRequired ? 'Required' : 'Optional'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {q.type === 'Open ended' && (
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-gray-400">
+                          <span>Long-answer response</span>
+                          <button
+                            type="button"
+                            aria-pressed={isRequired}
+                            onClick={() => handleToggleQuestionRequired(idx)}
+                            title={
+                              isRequired
+                                ? 'Click to make Optional'
+                                : 'Click to make Required'
                             }
-                            className={`font-semibold ${
-                              q.required ? 'text-[#1D4B2C]' : 'text-gray-400'
+                            className={`px-2.5 py-0.5 rounded-md border text-[11px] font-semibold transition-colors cursor-pointer ${
+                              isRequired
+                                ? 'bg-[#E1EFE6] text-[#1D4B2C] border-[#C6DFCF] hover:bg-[#d2e7d9]'
+                                : 'bg-gray-100 text-gray-600 border-gray-200 hover:bg-gray-200/70'
                             }`}
                           >
-                            {q.required ? 'Required' : 'Optional'}
+                            {isRequired ? 'Required' : 'Optional'}
                           </button>
-                          <span>Very satisfied</span>
                         </div>
-                      </div>
-                    )}
-
-                    {q.type !== 'Likert scale' && (
-                      <div className="flex items-center justify-between text-[11px] text-gray-400">
-                        <span>
-                          {q.type === 'Open ended'
-                            ? 'Long-answer response'
-                            : 'Single-select option response'}{' '}
-                          · {q.required ? 'Required' : 'Optional'}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handleUpdateQuestion(idx, { required: !q.required })
-                          }
-                          className="font-semibold text-[#1D4B2C] hover:underline"
-                        >
-                          Toggle {q.required ? 'optional' : 'required'}
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                ))}
+                      )}
+                    </div>
+                  );
+                })}
 
                 <div className="flex items-center justify-between pt-1">
                   <button
@@ -1725,6 +1959,18 @@ export default function Publish() {
                             className="py-1.5 rounded-lg border border-gray-200 bg-white text-center text-xs text-gray-600"
                           >
                             {n}
+                          </div>
+                        ))}
+                      </div>
+                    ) : q.type === 'Multiple choice' ? (
+                      <div className="space-y-1.5">
+                        {normalizeQuestionOptions(q.options).map((opt, oIdx) => (
+                          <div
+                            key={`${q.localId}-prev-${oIdx}`}
+                            className="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-gray-200 bg-white text-xs text-gray-700"
+                          >
+                            <span className="w-3.5 h-3.5 rounded-full border border-gray-300 shrink-0" />
+                            <span>{opt || `Choice ${oIdx + 1}`}</span>
                           </div>
                         ))}
                       </div>

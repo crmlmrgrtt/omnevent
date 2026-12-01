@@ -19,16 +19,37 @@ import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 
 export const ADVISER_NAV_ITEMS = [
-  { label: 'Overview', to: '/adviser/overview', icon: LayoutGrid, },
-  { label: 'Officer Access Management', to: '/adviser/accounts', icon: UserCheck, },
-  { label: 'Department Events', to: '/adviser/events', icon: Calendar, },
-  { label: 'Department Evaluations', to: '/adviser/evaluations', icon: ClipboardCheck, },
-  { label: 'Distributed Certificates', to: '/adviser/certificates', icon: Award, },
+  { label: 'Overview', to: '/adviser/overview', icon: LayoutGrid },
+  { label: 'Officer Access Management', to: '/adviser/accounts', icon: UserCheck },
+  { label: 'Department Events', to: '/adviser/events', icon: Calendar },
+  { label: 'Department Evaluations', to: '/adviser/evaluations', icon: ClipboardCheck },
+  { label: 'Distributed Certificates', to: '/adviser/certificates', icon: Award },
 ];
 
 const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
 const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
 const DEFAULT_SEMESTER_OPTIONS = ['1st Semester', '2nd Semester', 'Summer'];
+
+const EXCLUDED_EVENT_STATUSES = new Set([
+  'rejected',
+  'declined',
+  'cancelled',
+  'canceled',
+]);
+
+function isExcludedEventStatus(ev) {
+  if (!ev || typeof ev !== 'object') return false;
+  const candidates = [
+    ev.approval_status,
+    ev.oversight_status,
+    ev.status,
+    ev.display_status,
+    ev.event_status,
+  ];
+  return candidates.some((val) =>
+    EXCLUDED_EVENT_STATUSES.has(String(val || '').trim().toLowerCase())
+  );
+}
 
 export function normalizeSchoolYear(sy) {
   return String(sy || '').replace(/\s*[–—-]\s*/g, '-').trim();
@@ -276,7 +297,7 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
     DEFAULT_SEMESTER_OPTIONS
   );
   const [termsLoaded, setTermsLoaded] = useState(false);
-  const [notifRefreshKey, setNotifRefreshKey] = useState(0);
+  const [notifRefreshKey] = useState(0);
 
   const initialTerm = useMemo(
     () => resolveAcademicTerm(effectiveAcademicTerm, '', ''),
@@ -287,33 +308,17 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
   const [schoolYear, setSchoolYear] = useState(initialTerm.schoolYear);
   const [semester, setSemester] = useState(initialTerm.semester);
 
-  const handleSchoolYearFilterChange = useCallback(
-    (nextVal) => {
-      userSelectedSYRef.current = true;
-      const cleanSY = normalizeSchoolYear(nextVal);
-      setSchoolYear(cleanSY);
-      dispatchNotification({
-        targetUserId: userId || null,
-        title: 'Adviser Term Filter Updated',
-        messageBody: `School year scope switched to ${formatDisplaySchoolYear(cleanSY)}.`,
-      });
-    },
-    [dispatchNotification, userId]
-  );
+  const handleSchoolYearFilterChange = useCallback((nextVal) => {
+    userSelectedSYRef.current = true;
+    const cleanSY = normalizeSchoolYear(nextVal);
+    setSchoolYear(cleanSY);
+  }, []);
 
-  const handleSemesterFilterChange = useCallback(
-    (nextVal) => {
-      userSelectedSemRef.current = true;
-      const cleanSem = String(nextVal || '').trim();
-      setSemester(cleanSem);
-      dispatchNotification({
-        targetUserId: userId || null,
-        title: 'Adviser Semester Filter Updated',
-        messageBody: `Semester scope switched to ${cleanSem || 'All Semesters'}.`,
-      });
-    },
-    [dispatchNotification, userId]
-  );
+  const handleSemesterFilterChange = useCallback((nextVal) => {
+    userSelectedSemRef.current = true;
+    const cleanSem = String(nextVal || '').trim();
+    setSemester(cleanSem);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -408,97 +413,75 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
     [schoolYear]
   );
 
-  const fetchAdviserOverview = useCallback(
-    async ({ notifyOnSync = false } = {}) => {
-      if (!userId) return;
+  const fetchAdviserOverview = useCallback(async () => {
+    if (!userId) return;
 
-      const seq = ++fetchSeqRef.current;
-      if (!hasLoadedOnceRef.current) {
-        setLoading(true);
+    const seq = ++fetchSeqRef.current;
+    if (!hasLoadedOnceRef.current) {
+      setLoading(true);
+    }
+
+    try {
+      const data = await callProxy('getAdviserOverviewData', {
+        department_id: departmentId || undefined,
+        departmentId: departmentId || undefined,
+        school_year: normalizedSchoolYear || undefined,
+        schoolYear: normalizedSchoolYear || undefined,
+        semester: semester || undefined,
+      });
+      if (seq !== fetchSeqRef.current) return;
+
+      const payload = data?.data ?? data ?? {};
+      setOverviewData(payload);
+
+      if (
+        Array.isArray(payload?.availableSchoolYears) &&
+        payload.availableSchoolYears.length > 0
+      ) {
+        setAvailableSchoolYears((prev) =>
+          Array.from(
+            new Set([
+              ...prev,
+              ...payload.availableSchoolYears
+                .map(normalizeSchoolYear)
+                .filter(Boolean),
+            ])
+          ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+        );
       }
 
-      try {
-        const data = await callProxy('getAdviserOverviewData', {
-          department_id: departmentId || undefined,
-          departmentId: departmentId || undefined,
-          school_year: normalizedSchoolYear || undefined,
-          schoolYear: normalizedSchoolYear || undefined,
-          semester: semester || undefined,
-        });
-        if (seq !== fetchSeqRef.current) return;
-
-        const payload = data?.data ?? data ?? {};
-        setOverviewData(payload);
-
-        if (
-          Array.isArray(payload?.availableSchoolYears) &&
-          payload.availableSchoolYears.length > 0
-        ) {
-          setAvailableSchoolYears((prev) =>
-            Array.from(
-              new Set([
-                ...prev,
-                ...payload.availableSchoolYears
-                  .map(normalizeSchoolYear)
-                  .filter(Boolean),
-              ])
-            ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
-          );
-        }
-
-        if (
-          Array.isArray(payload?.availableSemesters) &&
-          payload.availableSemesters.length > 0
-        ) {
-          setAvailableSemesters((prev) =>
-            Array.from(
-              new Set([
-                ...DEFAULT_SEMESTER_OPTIONS,
-                ...prev,
-                ...payload.availableSemesters
-                  .map((s) => String(s || '').trim())
-                  .filter(Boolean),
-              ])
-            )
-          );
-        }
-
-        hasLoadedOnceRef.current = true;
-
-        if (notifyOnSync) {
-          await dispatchNotification({
-            targetUserId: userId,
-            title: 'Department Overview Synced',
-            messageBody: `Refreshed ${
-              payload?.department?.department_code || profileDeptCode || 'department'
-            } overview metrics (${formatDisplaySchoolYear(
-              normalizedSchoolYear
-            )} · ${semester || 'All Semesters'}).`,
-          });
-        }
-      } catch (err) {
-        if (seq !== fetchSeqRef.current) return;
-        setBanner({
-          type: 'error',
-          text: `Failed to load department overview: ${
-            err?.message || 'Unknown error'
-          }`,
-        });
-      } finally {
-        if (seq === fetchSeqRef.current) {
-          setLoading(false);
-        }
+      if (
+        Array.isArray(payload?.availableSemesters) &&
+        payload.availableSemesters.length > 0
+      ) {
+        setAvailableSemesters((prev) =>
+          Array.from(
+            new Set([
+              ...DEFAULT_SEMESTER_OPTIONS,
+              ...prev,
+              ...payload.availableSemesters
+                .map((s) => String(s || '').trim())
+                .filter(Boolean),
+            ])
+          )
+        );
       }
-    },
-    [
-      userId,
-      departmentId,
-      normalizedSchoolYear,
-      semester,
-      dispatchNotification,
-      profileDeptCode,
-    ]
-  );
+
+      hasLoadedOnceRef.current = true;
+    } catch (err) {
+      if (seq !== fetchSeqRef.current) return;
+      setBanner({
+        type: 'error',
+        text: `Failed to load department overview: ${
+          err?.message || 'Unknown error'
+        }`,
+      });
+    } finally {
+      if (seq === fetchSeqRef.current) {
+        setLoading(false);
+      }
+    }
+  }, [userId, departmentId, normalizedSchoolYear, semester]);
 
   useEffect(() => {
     if (!termsLoaded) return;
@@ -541,7 +524,11 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
       : [];
 
     return list
-      .filter((ev) => matchesTermFilter(ev, normalizedSchoolYear, semester))
+      .filter(
+        (ev) =>
+          !isExcludedEventStatus(ev) &&
+          matchesTermFilter(ev, normalizedSchoolYear, semester)
+      )
       .slice(0, 3)
       .map((ev, index) => {
         const clearance = Array.isArray(ev.facility_clearances)
@@ -692,7 +679,6 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
       semester,
       handleSemesterFilterChange,
       semesterOptions,
-      fetchAdviserOverview,
     ]
   );
 

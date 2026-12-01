@@ -75,12 +75,6 @@ export default function AdviserEventDetailsModal({ event, onClose }) {
               >
                 {event.oversight_status}
               </span>
-              {event.clearance_status && (
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-[11px] font-medium bg-[#F2F7F4] text-[#1D4B2C]">
-                  <ShieldCheck className="w-3 h-3" />
-                  Facility: {event.clearance_status}
-                </span>
-              )}
             </div>
             <h2 className="text-lg font-bold text-gray-900 mt-2">
               {event.title}
