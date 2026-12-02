@@ -82,17 +82,76 @@ function fileToBase64(file) {
   });
 }
 
-function getEventScheduleAndVenue(ev) {
+function getApprovedClearance(ev) {
   const clearances = Array.isArray(ev?.facility_clearances)
     ? ev.facility_clearances
     : ev?.facility_clearances
     ? [ev.facility_clearances]
     : [];
 
-  const approvedClearance =
+  return (
     clearances.find((c) => c.clearance_status === 'Approved') ||
     clearances[0] ||
-    null;
+    null
+  );
+}
+
+function isEventClosed(ev, now = new Date()) {
+  if (!ev) return false;
+
+  const statusText = String(ev.approval_status || ev.status || '')
+    .trim()
+    .toLowerCase();
+  if (
+    ['closed', 'completed', 'ended', 'cancelled', 'archived'].includes(
+      statusText
+    )
+  ) {
+    return true;
+  }
+
+  if (ev.is_closed === true || ev.isClosed === true) {
+    return true;
+  }
+
+  if (ev.registration_deadline) {
+    const deadlineDt = new Date(ev.registration_deadline);
+    if (!Number.isNaN(deadlineDt.getTime()) && deadlineDt < now) {
+      return true;
+    }
+  }
+
+  const clearance = getApprovedClearance(ev);
+  if (clearance?.event_date) {
+    const dateStr = String(clearance.event_date).trim();
+    const dateOnlyMatch = dateStr.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (dateOnlyMatch) {
+      const [, y, m, d] = dateOnlyMatch.map(Number);
+      const endTimeParts = String(clearance.end_time || '23:59:59').split(':');
+      const endH = parseInt(endTimeParts[0], 10);
+      const endM = parseInt(endTimeParts[1], 10);
+      const eventEnd = new Date(
+        y,
+        m - 1,
+        d,
+        Number.isNaN(endH) ? 23 : endH,
+        Number.isNaN(endM) ? 59 : endM,
+        59
+      );
+      if (eventEnd < now) return true;
+    } else {
+      const eventDt = new Date(dateStr);
+      if (!Number.isNaN(eventDt.getTime()) && eventDt < now) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function getEventScheduleAndVenue(ev) {
+  const approvedClearance = getApprovedClearance(ev);
 
   const venueObj = approvedClearance?.venues
     ? Array.isArray(approvedClearance.venues)
@@ -276,6 +335,14 @@ export default function BrowseEvents() {
   const handleCancelRegistration = async (reg) => {
     const regKey = reg?.registration_id ?? reg?.event_id;
     if (!profile?.user_id || !regKey) return;
+
+    if (reg.isPastEvent || isEventClosed(reg.event)) {
+      setFeedback({
+        type: 'error',
+        text: 'This event is already closed. Registration can no longer be cancelled.',
+      });
+      return;
+    }
 
     const eventTitle = reg?.event?.title || reg?.event_id || 'this event';
     const confirmed = window.confirm(
@@ -485,7 +552,9 @@ export default function BrowseEvents() {
                   ev.registration_deadline &&
                   new Date(ev.registration_deadline) < now;
                 const isFull = slotsLeft !== null && slotsLeft <= 0;
-                const isClosed = Boolean(deadlinePassed || isFull);
+                const isClosed = Boolean(
+                  deadlinePassed || isFull || isEventClosed(ev, now)
+                );
 
                 const myReg = activeRegistrationByEventId.get(String(ev.event_id));
                 const isRegistered = Boolean(myReg);
@@ -660,8 +729,12 @@ export default function BrowseEvents() {
                   .trim()
                   .toLowerCase();
                 const isCancelled = statusLower === 'cancelled';
-                const canCancel =
-                  !isCancelled && !reg.hasAttended && !reg.isPastEvent;
+                const eventClosed = Boolean(
+                  reg.isPastEvent || isEventClosed(ev)
+                );
+                const showCancelButton = !isCancelled && !reg.hasAttended;
+                const isCancelDisabled =
+                  eventClosed || cancellingRegId === (reg.registration_id ?? reg.event_id);
                 const regKey = reg.registration_id ?? reg.event_id;
 
                 return (
@@ -678,9 +751,9 @@ export default function BrowseEvents() {
                         <span className="font-mono text-[11px] text-gray-400">
                           {reg.event_id}
                         </span>
-                        {reg.isPastEvent && (
+                        {eventClosed && (
                           <span className="px-2 py-0.5 rounded-md bg-gray-100 text-gray-600 text-[10px] font-semibold">
-                            Past Event
+                            {reg.isPastEvent ? 'Past Event' : 'Closed'}
                           </span>
                         )}
                         <span
@@ -737,12 +810,21 @@ export default function BrowseEvents() {
                           : ''}
                       </span>
 
-                      {canCancel && (
+                      {showCancelButton && (
                         <button
                           type="button"
-                          disabled={cancellingRegId === regKey}
+                          disabled={isCancelDisabled}
+                          title={
+                            eventClosed
+                              ? 'Event is already closed and cannot be cancelled'
+                              : 'Cancel your registration'
+                          }
                           onClick={() => handleCancelRegistration(reg)}
-                          className="px-3 py-1.5 rounded-lg border border-red-200 text-red-700 hover:bg-red-50 text-[11px] font-semibold transition-colors disabled:opacity-50"
+                          className={`px-3 py-1.5 rounded-lg border text-[11px] font-semibold transition-colors ${
+                            eventClosed
+                              ? 'border-gray-200 bg-gray-100 text-gray-400 cursor-not-allowed'
+                              : 'border-red-200 text-red-700 hover:bg-red-50 disabled:opacity-50'
+                          }`}
                         >
                           {cancellingRegId === regKey
                             ? 'Cancelling...'

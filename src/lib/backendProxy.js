@@ -1,4 +1,5 @@
-const DEFAULT_TIMEOUT_MS = 20000;
+const DEFAULT_TIMEOUT_MS = 45000;
+export const EMAIL_DISPATCH_TIMEOUT_MS = 60000;
 const SESSION_TOKEN_STORAGE_KEY = 'omnevent_access_token';
 
 // ==========================================
@@ -25,6 +26,31 @@ function setStoredAccessToken(token) {
   }
 }
 
+function normalizeHeaders(rawHeaders) {
+  const result = {};
+  if (!rawHeaders) return result;
+
+  if (rawHeaders instanceof Headers) {
+    rawHeaders.forEach((value, key) => {
+      result[key] = value;
+    });
+    return result;
+  }
+
+  if (Array.isArray(rawHeaders)) {
+    for (const [key, value] of rawHeaders) {
+      if (key) result[key] = value;
+    }
+    return result;
+  }
+
+  return { ...rawHeaders };
+}
+
+function hasAuthorizationHeader(headersObj) {
+  return Object.keys(headersObj).some((key) => key.toLowerCase() === 'authorization');
+}
+
 async function parseJsonSafe(response) {
   const text = await response.text();
   if (!text) return {};
@@ -36,16 +62,16 @@ async function parseJsonSafe(response) {
 }
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = DEFAULT_TIMEOUT_MS) {
+  const effectiveTimeout =
+    typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => controller.abort(), effectiveTimeout);
   const token = getStoredAccessToken();
 
-  const mergedHeaders = {
-    ...(options.headers || {}),
-    ...(token && !options.headers?.Authorization
-      ? { Authorization: `Bearer ${token}` }
-      : {}),
-  };
+  const mergedHeaders = normalizeHeaders(options.headers);
+  if (token && !hasAuthorizationHeader(mergedHeaders)) {
+    mergedHeaders.Authorization = `Bearer ${token}`;
+  }
 
   try {
     return await fetch(url, {
@@ -102,6 +128,13 @@ export async function callProxy(action, payload = {}, options = {}) {
   return result.data;
 }
 
+export async function dispatchEmailWithProxy(action, payload = {}, options = {}) {
+  return callProxy(action, payload, {
+    timeoutMs: EMAIL_DISPATCH_TIMEOUT_MS,
+    ...options,
+  });
+}
+
 export async function loginWithProxy(email, password, options = {}) {
   const response = await fetchWithTimeout(
     '/api/auth/login',
@@ -139,14 +172,28 @@ export async function getSessionProfile(options = {}) {
       { method: 'GET' },
       options.timeoutMs
     );
-    if (!response.ok) {
-      if (response.status === 401) setStoredAccessToken('');
+    if (response.status === 401) {
+      setStoredAccessToken('');
       return null;
+    }
+    if (!response.ok) {
+      const result = await parseJsonSafe(response);
+      const error = new Error(
+        result?.error || result?.message || 'Unable to verify session.'
+      );
+      error.status = response.status;
+      throw error;
     }
     const result = await parseJsonSafe(response);
     // Worker returns { user: auth.profile }
     return result.user ?? result.profile ?? null;
-  } catch {
+  } catch (err) {
+    if (err?.name === 'AbortError' || err?.message === 'Request timed out. Please try again.') {
+      throw err;
+    }
+    if (typeof err?.status === 'number') {
+      throw err;
+    }
     return null;
   }
 }
@@ -201,11 +248,11 @@ export async function submitAccountPetitionWithProxy(payload = {}, options = {})
   return callProxy('submitAccountPetition', payload, options);
 }
 
-export function getMyNotifications(payload = {}, options = {}) {
+export async function getMyNotifications(payload = {}, options = {}) {
   return callProxy('getMyNotifications', payload, options);
 }
 
-export function markNotificationsRead(notificationIds = [], options = {}) {
+export async function markNotificationsRead(notificationIds = [], options = {}) {
   return callProxy('markNotificationsRead', { notification_ids: notificationIds }, options);
 }
 
@@ -266,7 +313,7 @@ export async function saveOfficerEventPublishSetup(payload = {}, options = {}) {
 }
 
 export async function getOfficerAttendanceEvents(payload = {}, options = {}) {
-  return callProxy('getOfficerDepartmentEvents', payload, options);
+  return getOfficerEventsList(payload, options);
 }
 
 export async function getEventAttendanceConsole(payload = {}, options = {}) {
@@ -281,35 +328,34 @@ export async function unlockOfficerEventEvaluations(payload = {}, options = {}) 
   return callProxy('unlockEventEvaluations', payload, options);
 }
 
-
-
 // ======================================================
 // ISSO (Super Admin) — Overview & Alumni Petitions
 // ======================================================
-export function getIssoOverviewData(payload = {}, options = {}) {
+
+export async function getIssoOverviewData(payload = {}, options = {}) {
   return callProxy('getIssoOverviewData', payload, options);
 }
 
-export function getIssoAccountsDirectory(payload = {}, options = {}) {
+export async function getIssoAccountsDirectory(payload = {}, options = {}) {
   return callProxy('getIssoAccountsDirectory', payload, options);
 }
 
-export function createIssoAccount(payload = {}, options = {}) {
+export async function createIssoAccount(payload = {}, options = {}) {
   return callProxy('createIssoAccount', payload, options);
 }
 
-export function updateIssoAccount(payload = {}, options = {}) {
+export async function updateIssoAccount(payload = {}, options = {}) {
   return callProxy('updateIssoAccount', payload, options);
 }
 
-export function toggleIssoAccountStatus(payload = {}, options = {}) {
+export async function toggleIssoAccountStatus(payload = {}, options = {}) {
   return callProxy('toggleIssoAccountStatus', payload, options);
 }
 
-export function getIssoPetitionsData(payload = {}, options = {}) {
+export async function getIssoPetitionsData(payload = {}, options = {}) {
   return callProxy('getIssoPetitionsData', payload, options);
 }
 
-export function reviewIssoAccountPetition(payload = {}, options = {}) {
+export async function reviewIssoAccountPetition(payload = {}, options = {}) {
   return callProxy('reviewIssoAccountPetition', payload, options);
 }

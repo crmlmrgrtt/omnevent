@@ -45,10 +45,7 @@ function resolveStudentFullName(profile) {
 
 function resolveStudentEmail(profile) {
   return String(
-    profile?.email ??
-      profile?.dwcc_email ??
-      profile?.user_email ??
-      ''
+    profile?.email ?? profile?.dwcc_email ?? profile?.user_email ?? ''
   ).trim();
 }
 
@@ -158,7 +155,8 @@ export default function MyEvaluations() {
           ...ev,
           eventDate: clearance?.event_date || row.check_in_timestamp,
           venueName: venue?.venue_name || 'Online / Campus Venue',
-          departmentLabel: dept?.department_name || 'DWCC Event',
+          departmentLabel:
+            dept?.department_name || ev.department_name || 'DWCC Event',
           isCompleted: completedSet.has(ev.event_id),
           certificateCode: certMap.get(ev.event_id) || null,
         });
@@ -290,21 +288,15 @@ export default function MyEvaluations() {
       try {
         await callProxy('submitEvaluationResponses', {
           eventId: activeEvent.event_id,
-          event_id: activeEvent.event_id,
           studentId: profile.user_id,
-          student_id: profile.user_id,
           responses: responseRows,
-          answers: responseRows,
         });
       } catch (evalSaveErr) {
         await callProxy('submitStudentEvaluation', {
           eventId: activeEvent.event_id,
-          event_id: activeEvent.event_id,
           studentId: profile.user_id,
-          student_id: profile.user_id,
           skipCertificate: true,
           answers: responseRows,
-          responses: responseRows,
         }).catch(() => {
           throw evalSaveErr;
         });
@@ -321,9 +313,10 @@ export default function MyEvaluations() {
 
       const resolvedCertCode = generatedCert?.certificate_code || '';
       const resolvedCertId = generatedCert?.certificate_id || null;
-      const resolvedPdfPath = generatedCert?.pdf_file_path || '';
-      const resolvedCertUrl = generatedCert?.downloadUrl || '';
+      const resolvedPdfPath = String(generatedCert?.pdf_file_path || '').trim();
+      const resolvedCertUrl = String(generatedCert?.downloadUrl || '').trim();
       const resolvedPdfBase64 = generatedCert?.pdfBase64 || '';
+      const hasStoredAsset = Boolean(resolvedPdfPath || resolvedCertUrl);
 
       const resolvedEmailBody = await getCustomDeliveryMessage(
         activeEvent,
@@ -331,7 +324,7 @@ export default function MyEvaluations() {
         resolvedCertCode
       );
 
-      // 3. Dispatch email with the PDF attachment and interpolated message
+      // 3. Single dispatch call using stored bucket path/URL first to avoid large base64 payloads
       let emailStatus = 'Pending';
       let emailFailureDetail = '';
 
@@ -340,46 +333,27 @@ export default function MyEvaluations() {
         emailFailureDetail = 'No email address found on your account profile.';
       } else {
         const emailPayload = {
-          certificate_id: resolvedCertId,
           certificateId: resolvedCertId,
-          event_id: activeEvent.event_id,
           eventId: activeEvent.event_id,
-          student_id: profile.user_id,
           studentId: profile.user_id,
-          recipient_email: studentEmail,
           recipientEmail: studentEmail,
-          student_name: fullName,
           studentName: fullName,
-          event_title: activeEvent.title,
           eventTitle: activeEvent.title,
-          event_date: formatDate(activeEvent.eventDate),
           eventDate: formatDate(activeEvent.eventDate),
-          certificate_code: resolvedCertCode,
           certificateCode: resolvedCertCode,
-          pdf_file_path: resolvedPdfPath,
           pdfFilePath: resolvedPdfPath,
-          certificate_url: resolvedCertUrl,
           certificateUrl: resolvedCertUrl,
-          certificate_message: resolvedEmailBody,
           certificateMessage: resolvedEmailBody,
-          email_body: resolvedEmailBody,
-          pdf_base64: resolvedPdfBase64,
-          pdfBase64: resolvedPdfBase64,
+          ...(!hasStoredAsset && resolvedPdfBase64
+            ? { pdfBase64: resolvedPdfBase64 }
+            : {}),
         };
 
         try {
-          let fnData;
-          let primaryErr = null;
-
-          try {
-            fnData = await callProxy('dispatchCertificateEmail', emailPayload);
-          } catch (err1) {
-            primaryErr = err1;
-            fnData = await callProxy(
-              'issueOrResendEventCertificate',
-              emailPayload
-            );
-          }
+          const fnData = await callProxy(
+            'issueOrResendEventCertificate',
+            emailPayload
+          );
 
           const dispatchContainer = unwrapProxyPayload(fnData);
           const serverError =
@@ -389,20 +363,21 @@ export default function MyEvaluations() {
             '';
 
           const isSent = Boolean(
-            dispatchContainer?.emailSent ||
-              dispatchContainer?.success ||
-              dispatchContainer?.email_dispatch_status === 'Sent' ||
-              fnData?.email_dispatch_status === 'Sent'
+            !serverError &&
+              (dispatchContainer?.emailSent ||
+                dispatchContainer?.success ||
+                dispatchContainer?.certificate?.email_dispatch_status ===
+                  'Sent' ||
+                dispatchContainer?.email_dispatch_status === 'Sent' ||
+                fnData?.email_dispatch_status === 'Sent')
           );
 
-          if (isSent && !serverError) {
+          if (isSent) {
             emailStatus = 'Sent';
           } else {
             emailStatus = 'Failed';
             emailFailureDetail =
-              serverError ||
-              primaryErr?.message ||
-              'Email service reported failure.';
+              serverError || 'Email service reported failure.';
           }
         } catch (mailErr) {
           console.error('Certificate email dispatch failed:', mailErr);

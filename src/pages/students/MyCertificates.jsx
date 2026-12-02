@@ -7,6 +7,8 @@ import {
   FileText,
   ExternalLink,
   RefreshCw,
+  CheckCircle2,
+  AlertCircle,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
@@ -26,16 +28,45 @@ function unwrapProxyPayload(payload) {
   return payload || {};
 }
 
+function extractEventMeta(cert) {
+  const ev = Array.isArray(cert?.events) ? cert.events[0] : cert?.events;
+  const dept = Array.isArray(ev?.departments)
+    ? ev.departments[0]
+    : ev?.departments;
+  const clearance = Array.isArray(ev?.facility_clearances)
+    ? ev.facility_clearances[0]
+    : ev?.facility_clearances;
+
+  return {
+    title:
+      String(cert?.event_title || ev?.title || '').trim() ||
+      'DWCC Event Certificate',
+    eventDate:
+      cert?.event_date || clearance?.event_date || cert?.issued_at || null,
+    departmentName:
+      String(cert?.department_name || dept?.department_name || '').trim() ||
+      'Divine Word College of Calapan',
+  };
+}
+
+function hasGeneratedStudentAsset(cert) {
+  const path = String(cert?.pdf_file_path || '').trim();
+  const tplPath = String(cert?.template_file_path || '').trim();
+  if (!path) return false;
+  if (tplPath && path === tplPath) return false;
+  return true;
+}
+
 async function resolveCertificateUrl(cert) {
-  if (!cert?.pdf_file_path && !cert?.certificate_id) return '';
-  const raw = String(cert?.pdf_file_path || '').trim();
+  if (!hasGeneratedStudentAsset(cert) && !cert?.certificate_id) return '';
+  const raw = hasGeneratedStudentAsset(cert)
+    ? String(cert.pdf_file_path).trim()
+    : '';
   if (/^https?:\/\//i.test(raw)) return raw;
 
   const data = await callProxy('getCertificateAssetUrl', {
     certificateId: cert.certificate_id,
-    certificate_id: cert.certificate_id,
     filePath: raw,
-    pdf_file_path: raw,
   });
 
   const container = unwrapProxyPayload(data);
@@ -43,7 +74,9 @@ async function resolveCertificateUrl(cert) {
 }
 
 function isPdfAsset(cert, url) {
-  const pathLower = String(cert?.pdf_file_path || '').toLowerCase();
+  const pathLower = hasGeneratedStudentAsset(cert)
+    ? String(cert.pdf_file_path).toLowerCase()
+    : '';
   const urlLower = String(url || '').toLowerCase();
   return (
     pathLower.endsWith('.pdf') ||
@@ -85,54 +118,74 @@ export default function MyCertificates() {
       if (resolvedUrls[cert.certificate_id]) {
         return resolvedUrls[cert.certificate_id];
       }
-      const url = await resolveCertificateUrl(cert);
-      if (url) {
-        setResolvedUrls((prev) => ({ ...prev, [cert.certificate_id]: url }));
+      try {
+        const url = await resolveCertificateUrl(cert);
+        if (url) {
+          setResolvedUrls((prev) => ({ ...prev, [cert.certificate_id]: url }));
+        }
+        return url;
+      } catch (err) {
+        console.warn(
+          'Asset URL lookup failed for certificate:',
+          cert.certificate_code,
+          err
+        );
+        return '';
       }
-      return url;
     },
     [resolvedUrls]
   );
 
-  const fetchCertificates = useCallback(async () => {
-    if (!profile?.user_id) {
-      if (profileError) setLoading(false);
-      return;
-    }
+  const fetchCertificates = useCallback(
+    async ({ preserveToast = false } = {}) => {
+      if (!profile?.user_id) {
+        if (profileError) setLoading(false);
+        return;
+      }
 
-    setLoading(true);
+      setLoading(true);
+      if (!preserveToast) {
+        setToastMsg('');
+        setToastError(false);
+      }
 
-    try {
-      const payload = await callProxy('getMyCertificates', {
-        studentId: profile.user_id,
-      });
-      const container = unwrapProxyPayload(payload);
-      const list = Array.isArray(container)
-        ? container
-        : Array.isArray(container?.certificates)
-          ? container.certificates
-          : [];
+      try {
+        const payload = await callProxy('getMyCertificates', {
+          studentId: profile.user_id,
+        });
+        const container = unwrapProxyPayload(payload);
+        const list = Array.isArray(container)
+          ? container
+          : Array.isArray(container?.certificates)
+            ? container.certificates
+            : [];
 
-      setCertificates(list);
+        setCertificates(list);
 
-      const urlEntries = await Promise.all(
-        list.map(async (cert) => {
-          try {
-            const url = await resolveCertificateUrl(cert);
-            return [cert.certificate_id, url];
-          } catch {
-            return [cert.certificate_id, ''];
+        const directUrls = {};
+        for (const cert of list) {
+          if (!hasGeneratedStudentAsset(cert)) continue;
+          const raw = String(cert.pdf_file_path).trim();
+          if (/^https?:\/\//i.test(raw) && cert?.certificate_id) {
+            directUrls[cert.certificate_id] = raw;
           }
-        })
-      );
-
-      setResolvedUrls(Object.fromEntries(urlEntries));
-    } catch {
-      setCertificates([]);
-    } finally {
-      setLoading(false);
-    }
-  }, [profile?.user_id, profileError]);
+        }
+        if (Object.keys(directUrls).length > 0) {
+          setResolvedUrls((prev) => ({ ...prev, ...directUrls }));
+        }
+      } catch (err) {
+        console.error('Failed to load certificates:', err);
+        setCertificates([]);
+        setToastError(true);
+        setToastMsg(
+          err?.message || 'Unable to load certificates. Please try again.'
+        );
+      } finally {
+        setLoading(false);
+      }
+    },
+    [profile?.user_id, profileError]
+  );
 
   useEffect(() => {
     fetchCertificates();
@@ -163,11 +216,7 @@ export default function MyCertificates() {
   const handleOpenCertificate = async (cert) => {
     setSelectedCert(cert);
     if (!resolvedUrls[cert.certificate_id]) {
-      try {
-        await loadCertificateUrl(cert);
-      } catch {
-        // Fallback preview sheet will still render
-      }
+      await loadCertificateUrl(cert);
     }
   };
 
@@ -178,16 +227,12 @@ export default function MyCertificates() {
     try {
       let fileUrl = await loadCertificateUrl(cert);
 
-      // If no stored file URL exists yet, generate the PDF on-demand so download works cleanly
       if (!fileUrl && profile?.user_id) {
-        const ev = Array.isArray(cert.events) ? cert.events[0] : cert.events;
-        const clearance = Array.isArray(ev?.facility_clearances)
-          ? ev.facility_clearances[0]
-          : ev?.facility_clearances;
+        const meta = extractEventMeta(cert);
         const generated = await generateCertificateForStudent({
           eventId: cert.event_id,
-          eventTitle: ev?.title || cert.event_id,
-          eventDate: clearance?.event_date || cert.issued_at,
+          eventTitle: meta.title,
+          eventDate: meta.eventDate,
           studentId: profile.user_id,
           studentFullName: resolveRecipientName(cert, profile),
         });
@@ -240,11 +285,7 @@ export default function MyCertificates() {
     setToastError(false);
 
     try {
-      const ev = Array.isArray(cert.events) ? cert.events[0] : cert.events;
-      const clearance = Array.isArray(ev?.facility_clearances)
-        ? ev.facility_clearances[0]
-        : ev?.facility_clearances;
-      const eventDate = clearance?.event_date || cert.issued_at;
+      const meta = extractEventMeta(cert);
       const recipientName = resolveRecipientName(cert, profile);
       const recipientEmail = String(profile?.email || '').trim();
 
@@ -254,22 +295,29 @@ export default function MyCertificates() {
         return;
       }
 
-      let fileUrl = await loadCertificateUrl(cert);
-      let pdfBase64 = '';
-      let pdfFilePath = String(cert.pdf_file_path || '').trim();
+      let pdfFilePath = hasGeneratedStudentAsset(cert)
+        ? String(cert.pdf_file_path).trim()
+        : '';
+      let fileUrl = resolvedUrls[cert.certificate_id] || '';
+      if (!fileUrl && !pdfFilePath) {
+        fileUrl = await loadCertificateUrl(cert);
+      }
 
-      // Generate & upload PDF only when no file path or URL exists yet
+      let pdfBase64 = '';
+
       if (!fileUrl && !pdfFilePath) {
         const generated = await generateCertificateForStudent({
           eventId: cert.event_id,
-          eventTitle: ev?.title || cert.event_id,
-          eventDate,
+          eventTitle: meta.title,
+          eventDate: meta.eventDate,
           studentId: profile.user_id,
           studentFullName: recipientName,
         });
-        fileUrl = generated?.downloadUrl || '';
-        pdfBase64 = generated?.pdfBase64 || '';
-        pdfFilePath = generated?.pdf_file_path || '';
+        fileUrl = String(generated?.downloadUrl || '').trim();
+        pdfFilePath = String(generated?.pdf_file_path || '').trim();
+        if (!fileUrl && !pdfFilePath) {
+          pdfBase64 = generated?.pdfBase64 || '';
+        }
         if (fileUrl) {
           setResolvedUrls((prev) => ({
             ...prev,
@@ -278,36 +326,26 @@ export default function MyCertificates() {
         }
       }
 
+      const hasStoredAsset = Boolean(pdfFilePath || fileUrl);
+
       const dispatchPayload = {
         studentId: profile.user_id,
-        student_id: profile.user_id,
         eventId: cert.event_id,
-        event_id: cert.event_id,
         certificateId: cert.certificate_id,
-        certificate_id: cert.certificate_id,
         certificateCode: cert.certificate_code,
-        certificate_code: cert.certificate_code,
         studentName: recipientName,
-        student_name: recipientName,
-        eventTitle: ev?.title || '',
-        event_title: ev?.title || '',
-        eventDate: formatLongDate(eventDate),
-        event_date: formatLongDate(eventDate),
+        eventTitle: meta.title,
+        eventDate: formatLongDate(meta.eventDate),
         recipientEmail,
-        recipient_email: recipientEmail,
         pdfFilePath,
-        pdf_file_path: pdfFilePath,
         certificateUrl: fileUrl || '',
-        certificate_url: fileUrl || '',
-        ...(pdfBase64 ? { pdfBase64, pdf_base64: pdfBase64 } : {}),
+        ...(!hasStoredAsset && pdfBase64 ? { pdfBase64 } : {}),
       };
 
-      let res;
-      try {
-        res = await callProxy('issueOrResendEventCertificate', dispatchPayload);
-      } catch {
-        res = await callProxy('dispatchCertificateEmail', dispatchPayload);
-      }
+      const res = await callProxy(
+        'issueOrResendEventCertificate',
+        dispatchPayload
+      );
 
       const container = unwrapProxyPayload(res);
       const serverError =
@@ -324,10 +362,11 @@ export default function MyCertificates() {
       setToastError(!sent);
       setToastMsg(
         sent
-          ? `Certificate (${cert.certificate_code}) resent to ${container?.recipientEmail || recipientEmail}.`
+          ? `Certificate (${cert.certificate_code}) has been resent to ${container?.recipientEmail || recipientEmail}.`
           : `Email dispatch status: ${serverError || 'Failed'}.`
       );
-      await fetchCertificates();
+
+      await fetchCertificates({ preserveToast: true });
     } catch (err) {
       setToastError(true);
       setToastMsg(err?.message || 'Unable to resend certificate email.');
@@ -337,14 +376,7 @@ export default function MyCertificates() {
   };
 
   const renderCertificateSheet = (cert, compact = false) => {
-    const ev = Array.isArray(cert.events) ? cert.events[0] : cert.events;
-    const dept = Array.isArray(ev?.departments)
-      ? ev.departments[0]
-      : ev?.departments;
-    const clearance = Array.isArray(ev?.facility_clearances)
-      ? ev.facility_clearances[0]
-      : ev?.facility_clearances;
-    const eventDate = clearance?.event_date || cert.issued_at;
+    const meta = extractEventMeta(cert);
     const recipientName = resolveRecipientName(cert, profile);
 
     const assetUrl = resolvedUrls[cert.certificate_id] || '';
@@ -359,7 +391,7 @@ export default function MyCertificates() {
         >
           <img
             src={assetUrl}
-            alt={`Certificate for ${recipientName} - ${ev?.title || cert.certificate_code}`}
+            alt={`Certificate for ${recipientName} - ${meta.title}`}
             className="w-full h-full object-contain"
           />
         </div>
@@ -454,14 +486,14 @@ export default function MyCertificates() {
               compact ? 'text-[7.5px]' : 'text-sm sm:text-base'
             }`}
           >
-            {ev?.title || 'DWCC Campus Event'}
+            {meta.title}
           </p>
           <p
             className={`text-gray-400 ${
               compact ? 'text-[5px]' : 'text-[11px]'
             }`}
           >
-            {formatLongDate(eventDate)} · DWCC
+            {formatLongDate(meta.eventDate)} · DWCC
           </p>
         </div>
 
@@ -471,7 +503,7 @@ export default function MyCertificates() {
               compact ? 'text-[6px]' : 'text-xs'
             }`}
           >
-            {dept?.department_name || 'Office of Student Affairs'}
+            {meta.departmentName}
           </p>
           <p
             className={`font-mono font-semibold text-[#1D4B2C] ${
@@ -488,6 +520,7 @@ export default function MyCertificates() {
   const selectedAssetUrl = selectedCert
     ? resolvedUrls[selectedCert.certificate_id] || ''
     : '';
+  const selectedMeta = selectedCert ? extractEventMeta(selectedCert) : null;
 
   return (
     <SidebarLayout
@@ -509,13 +542,29 @@ export default function MyCertificates() {
 
         {toastMsg && (
           <div
-            className={`rounded-xl border px-4 py-3 text-xs font-medium ${
+            role="status"
+            className={`rounded-xl border px-4 py-3 text-xs font-medium flex items-center justify-between gap-3 ${
               toastError
                 ? 'bg-red-50 border-red-200 text-red-700'
                 : 'bg-emerald-50 border-emerald-200 text-emerald-900'
             }`}
           >
-            {toastMsg}
+            <div className="flex items-center gap-2">
+              {toastError ? (
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 text-[#1D4B2C] shrink-0" />
+              )}
+              <span>{toastMsg}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setToastMsg('')}
+              className="p-1 rounded-lg opacity-70 hover:opacity-100"
+              aria-label="Dismiss message"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
           </div>
         )}
 
@@ -571,9 +620,7 @@ export default function MyCertificates() {
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               {certificates.map((cert) => {
-                const ev = Array.isArray(cert.events)
-                  ? cert.events[0]
-                  : cert.events;
+                const meta = extractEventMeta(cert);
                 const emailStatus = cert.email_dispatch_status || 'Pending';
 
                 return (
@@ -590,7 +637,7 @@ export default function MyCertificates() {
                     <div className="pt-4 space-y-3">
                       <div className="space-y-1">
                         <h3 className="text-sm font-bold text-gray-900">
-                          {ev?.title || 'DWCC Event Certificate'}
+                          {meta.title}
                         </h3>
                         <p className="text-[11px] text-gray-400">
                           Issued {formatShortDate(cert.issued_at)} · Email:{' '}
@@ -634,7 +681,11 @@ export default function MyCertificates() {
                                 : ''
                             }`}
                           />
-                          <span>Resend</span>
+                          <span>
+                            {resendingId === cert.certificate_id
+                              ? 'Resending...'
+                              : 'Resend'}
+                          </span>
                         </button>
                       </div>
                     </div>
@@ -656,9 +707,7 @@ export default function MyCertificates() {
                   Your certificate
                 </h3>
                 <p className="text-xs text-gray-500 mt-0.5">
-                  {(Array.isArray(selectedCert.events)
-                    ? selectedCert.events[0]?.title
-                    : selectedCert.events?.title) || 'DWCC Event'}
+                  {selectedMeta?.title || 'DWCC Event'}
                 </p>
               </div>
               <button

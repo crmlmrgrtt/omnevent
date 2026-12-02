@@ -2318,7 +2318,7 @@ async function evaluateScheduledNotifications(dbClient, profile) {
       .select(
         'registration_id, registration_status, events!inner(event_id, title, facility_clearances(event_date))'
       )
-      .eq('user_id', userId)
+      .eq('student_id', userId)
       .neq('registration_status', 'Cancelled');
 
     for (const reg of studentRegs || []) {
@@ -2906,7 +2906,8 @@ async function resolveEventDeliveryMessage(dbClient, eventId, fallbackMessage = 
       .maybeSingle();
 
     return String(tpl?.delivery_message || '').trim();
-  } catch {
+  } catch (err) {
+    console.warn('Failed to resolve event delivery message:', err);
     return '';
   }
 }
@@ -2967,10 +2968,15 @@ async function resolveStudentFullNameAndEmail(dbClient, studentId, profile) {
   }
 
   if (!fullname && dwccIdNumber) {
+    const safeId =
+      typeof sanitizeFilterValue === 'function'
+        ? sanitizeFilterValue(dwccIdNumber)
+        : dwccIdNumber.replace(/[%_*,().]/g, '');
+
     const { data: mlRow } = await dbClient
       .from('masterlist_entries')
       .select('full_name')
-      .ilike('dwcc_id_number', sanitizeFilterValue(dwccIdNumber))
+      .ilike('dwcc_id_number', safeId)
       .order('entry_id', { ascending: false })
       .limit(1)
       .maybeSingle();
@@ -3013,6 +3019,7 @@ async function issueCertificateAndEmailStudent(
     pdfBase64 = '',
     pdfFilePath = '',
     certificateUrl = '',
+    ctx = null,
   }
 ) {
   const { data: evRow, error: evErr } = await dbClient
@@ -3044,39 +3051,35 @@ async function issueCertificateAndEmailStudent(
     };
   }
 
-  const studentInfo = await resolveStudentFullNameAndEmail(
-    dbClient,
-    studentId,
-    profile
-  );
+  const existingCertQuery = existingCertificateId
+    ? dbClient
+        .from('issued_certificates')
+        .select('*')
+        .eq('certificate_id', existingCertificateId)
+        .maybeSingle()
+    : dbClient
+        .from('issued_certificates')
+        .select('*')
+        .eq('event_id', eventId)
+        .eq('student_id', studentId)
+        .order('certificate_id', { ascending: false })
+        .limit(1)
+        .maybeSingle();
 
-  const { data: tplRow } = await dbClient
-    .from('certificate_templates')
-    .select('*')
-    .eq('event_id', eventId)
-    .order('cert_template_id', { ascending: false })
-    .limit(1)
-    .maybeSingle();
-
-  let existingCert = null;
-  if (existingCertificateId) {
-    const { data } = await dbClient
-      .from('issued_certificates')
-      .select('*')
-      .eq('certificate_id', existingCertificateId)
-      .maybeSingle();
-    existingCert = data;
-  } else {
-    const { data } = await dbClient
-      .from('issued_certificates')
+  const [studentInfo, tplRes, existingCertRes] = await Promise.all([
+    resolveStudentFullNameAndEmail(dbClient, studentId, profile),
+    dbClient
+      .from('certificate_templates')
       .select('*')
       .eq('event_id', eventId)
-      .eq('student_id', studentId)
-      .order('certificate_id', { ascending: false })
+      .order('cert_template_id', { ascending: false })
       .limit(1)
-      .maybeSingle();
-    existingCert = data;
-  }
+      .maybeSingle(),
+    existingCertQuery,
+  ]);
+
+  const tplRow = tplRes?.data || null;
+  const existingCert = existingCertRes?.data || null;
 
   const clearances = Array.isArray(evRow.facility_clearances)
     ? evRow.facility_clearances
@@ -3100,16 +3103,25 @@ async function issueCertificateAndEmailStudent(
   const departmentName =
     deptObj?.department_name || 'Divine Word College of Calapan';
 
+  const isReissue = Boolean(existingCert?.certificate_id);
   const certificateCode =
     existingCert?.certificate_code || buildCertificateCode(eventId, studentId);
-  const issuedAtIso = existingCert?.issued_at || new Date().toISOString();
+  const nowIso = new Date().toISOString();
+  const issuedAtIso = isReissue ? nowIso : existingCert?.issued_at || nowIso;
+
+  const hasExplicitFilePath = Boolean(
+    String(pdfFilePath || '').trim() || String(existingCert?.pdf_file_path || '').trim()
+  );
   const storagePath =
     String(pdfFilePath || existingCert?.pdf_file_path || '').trim() ||
     `issued/${eventId}/${studentId}-${certificateCode}.pdf`;
 
+  const providedUrl = String(certificateUrl || '').trim();
+  const cleanPdfBase64 = String(pdfBase64 || '').trim() || null;
+
   const resolvedDownloadUrl =
-    String(certificateUrl || '').trim() ||
-    (await resolveCertificateSignedUrl(dbClient, storagePath));
+    providedUrl ||
+    (hasExplicitFilePath ? await resolveCertificateSignedUrl(dbClient, storagePath) : '');
 
   const renderedMessage = renderCertificateTemplateMessage(
     tplRow?.delivery_message,
@@ -3123,7 +3135,7 @@ async function issueCertificateAndEmailStudent(
   );
 
   let savedCert = existingCert || null;
-  if (existingCert?.certificate_id) {
+  if (isReissue) {
     const { data: updatedCert, error: updCertErr } = await dbClient
       .from('issued_certificates')
       .update({
@@ -3170,11 +3182,12 @@ async function issueCertificateAndEmailStudent(
 
   let emailSent = false;
   let emailError = null;
+  const normalizedEmail = String(studentInfo.email || '').trim().toLowerCase();
 
-  if (!studentInfo.email) {
+  if (!normalizedEmail) {
     emailError = 'Student email address is missing.';
-  } else if (!studentInfo.email.endsWith('@dwcc.edu.ph')) {
-    emailError = `Certificate email must be sent to an official @dwcc.edu.ph address (found: ${studentInfo.email}).`;
+  } else if (!/@dwcc\.edu\.ph$/i.test(normalizedEmail)) {
+    emailError = `Certificate email must be sent to an official @dwcc.edu.ph address (found: ${normalizedEmail}).`;
   } else {
     const { data: fnData, error: fnErr } = await dbClient.functions.invoke(
       'generate-certificate',
@@ -3186,9 +3199,9 @@ async function issueCertificateAndEmailStudent(
           eventId: evRow.event_id,
           student_id: studentId,
           studentId,
-          recipient_email: studentInfo.email,
-          recipientEmail: studentInfo.email,
-          email: studentInfo.email,
+          recipient_email: normalizedEmail,
+          recipientEmail: normalizedEmail,
+          email: normalizedEmail,
           student_name: studentInfo.fullname,
           studentName: studentInfo.fullname,
           fullname: studentInfo.fullname,
@@ -3203,8 +3216,8 @@ async function issueCertificateAndEmailStudent(
           departmentName: departmentName || null,
           certificate_code: certificateCode,
           certificateCode,
-          pdf_base64: pdfBase64 || null,
-          pdfBase64: pdfBase64 || null,
+          pdf_base64: cleanPdfBase64,
+          pdfBase64: cleanPdfBase64,
           pdf_file_path: storagePath,
           certificate_url: resolvedDownloadUrl || null,
           certificateUrl: resolvedDownloadUrl || null,
@@ -3237,25 +3250,41 @@ async function issueCertificateAndEmailStudent(
     email_dispatch_status: dispatchStatus,
   };
 
-  await dbClient.from('audit_logs').insert({
-    user_id: studentId,
-    action_performed:
-      `CERTIFICATE_ISSUED|${eventId}|${certificateCode}|${studentInfo.fullname}|EMAIL_${emailSent ? 'SENT' : 'FAILED'}`.slice(
-        0,
-        255
-      ),
-  });
+  const sideEffectsPromise = (async () => {
+    try {
+      await dbClient.from('audit_logs').insert({
+        user_id: studentId,
+        action_performed:
+          `CERTIFICATE_ISSUED|${eventId}|${certificateCode}|${studentInfo.fullname}|EMAIL_${emailSent ? 'SENT' : 'FAILED'}`.slice(
+            0,
+            255
+          ),
+      });
+    } catch (err) {
+      console.warn('Failed to write certificate audit log:', err);
+    }
 
-  if (typeof notifyUsers === 'function') {
-    await notifyUsers(dbClient, {
-      userIds: [studentId],
-      title: `Certificate Issued: ${evRow.title}`,
-      message: emailSent
-        ? `Your certificate (${certificateCode}) for "${evRow.title}" has been generated and sent to ${studentInfo.email}.`
-        : `Your certificate (${certificateCode}) for "${evRow.title}" has been generated. Email dispatch status: ${dispatchStatus} (${emailError || 'check email settings'}).`,
-      link: '/students/certificates',
-      dedupeKey: `stu-cert-issued-${eventId}-${studentId}-${certificateCode}`,
-    });
+    if (typeof notifyUsers === 'function') {
+      try {
+        await notifyUsers(dbClient, {
+          userIds: [studentId],
+          title: `Certificate Issued: ${evRow.title}`,
+          message: emailSent
+            ? `Your certificate (${certificateCode}) for "${evRow.title}" has been generated and sent to ${normalizedEmail}.`
+            : `Your certificate (${certificateCode}) for "${evRow.title}" has been generated. Email dispatch status: ${dispatchStatus} (${emailError || 'check email settings'}).`,
+          link: '/students/certificates',
+          dedupeKey: `stu-cert-issued-${eventId}-${studentId}-${certificateCode}`,
+        });
+      } catch (err) {
+        console.warn('Failed to send certificate notification:', err);
+      }
+    }
+  })();
+
+  if (ctx && typeof ctx.waitUntil === 'function') {
+    ctx.waitUntil(sideEffectsPromise);
+  } else {
+    await sideEffectsPromise;
   }
 
   return {
@@ -3263,14 +3292,14 @@ async function issueCertificateAndEmailStudent(
       certificate: {
         ...savedCert,
         issued_student_fullname: studentInfo.fullname,
-        recipient_email: studentInfo.email,
+        recipient_email: normalizedEmail,
         certificate_url: resolvedDownloadUrl || null,
         email_sent: emailSent,
         email_error: emailError,
       },
       emailSent,
       emailError,
-      recipientEmail: studentInfo.email,
+      recipientEmail: normalizedEmail,
     },
   };
 }
@@ -3318,57 +3347,161 @@ async function handlePublicAction(
   }
 
   if (action === 'verifyPublicCredential') {
-    const code = String(payload?.code || payload?.query || '').trim();
-    const safeCode = sanitizeFilterValue(code);
-    if (!code || !safeCode) {
+    const rawCode = String(payload?.code || payload?.query || '').trim();
+    const cleanCode = rawCode.replace(/[^A-Za-z0-9_-]/g, '');
+    if (!cleanCode) {
       return jsonResponse(
         { error: 'A certificate code or event ID is required.' },
         400
       );
     }
 
-    const { data: cert } = await dbClient
+    const queryClient =
+      typeof serviceClient !== 'undefined' && serviceClient
+        ? serviceClient
+        : typeof adminClient !== 'undefined' && adminClient
+          ? adminClient
+          : dbClient;
+
+    const upperCode = cleanCode.toUpperCase();
+    const { data: certRow, error: certErr } = await queryClient
       .from('issued_certificates')
-      .select(
-        `
-        certificate_id,
-        certificate_code,
-        issued_at,
-        users ( fullname, dwcc_id_number ),
-        events (
-          event_id,
-          title,
-          departments:organizing_department_id ( department_name, department_code )
-        )
-      `
-      )
-      .ilike('certificate_code', safeCode)
+      .select('*')
+      .or(`certificate_code.eq.${upperCode},certificate_code.eq.${cleanCode}`)
+      .limit(1)
       .maybeSingle();
 
-    if (cert) {
+    if (certErr) {
+      return jsonResponse(
+        { error: `Certificate lookup error: ${certErr.message}` },
+        500
+      );
+    }
+
+    if (certRow) {
+      const [{ data: userRow }, { data: eventRow }] = await Promise.all([
+        certRow.student_id
+          ? queryClient
+              .from('users')
+              .select('*')
+              .eq('user_id', certRow.student_id)
+              .maybeSingle()
+          : certRow.dwcc_id_number
+            ? queryClient
+                .from('users')
+                .select('*')
+                .eq('dwcc_id_number', certRow.dwcc_id_number)
+                .maybeSingle()
+            : Promise.resolve({ data: null }),
+        certRow.event_id
+          ? queryClient
+              .from('events')
+              .select(
+                `
+                event_id,
+                title,
+                organizing_department_id,
+                departments:organizing_department_id ( department_name, department_code )
+              `
+              )
+              .eq('event_id', certRow.event_id)
+              .maybeSingle()
+          : Promise.resolve({ data: null }),
+      ]);
+
+      // Resolve name from certificate row first, then users row (first+last or fullname)
+      let resolvedName = String(
+        certRow.issued_student_fullname ??
+          certRow.student_name ??
+          certRow.recipient_name ??
+          userRow?.fullname ??
+          userRow?.full_name ??
+          [userRow?.first_name, userRow?.last_name].filter(Boolean).join(' ') ??
+          ''
+      ).trim();
+
+      // Fallback to masterlist_entries if student has no users row yet
+      let resolvedIdNumber =
+        userRow?.dwcc_id_number || certRow.dwcc_id_number || '';
+
+      if (!resolvedName && resolvedIdNumber) {
+        const { data: mlRow } = await queryClient
+          .from('masterlist_entries')
+          .select('*')
+          .eq('dwcc_id_number', resolvedIdNumber)
+          .limit(1)
+          .maybeSingle();
+
+        if (mlRow) {
+          resolvedName = String(
+            mlRow.fullname ??
+              mlRow.full_name ??
+              [mlRow.first_name, mlRow.last_name].filter(Boolean).join(' ') ??
+              ''
+          ).trim();
+        }
+      }
+
+      const finalName = resolvedName || 'DWCC Student';
+      const normalizedUser = {
+        ...(userRow || {}),
+        fullname: finalName,
+        full_name: finalName,
+        dwcc_id_number: resolvedIdNumber,
+      };
+
       return jsonResponse({
-        data: { kind: 'certificate', type: 'certificate', valid: true, record: cert },
+        data: {
+          kind: 'certificate',
+          type: 'certificate',
+          valid: true,
+          record: {
+            ...certRow,
+            student_name: finalName,
+            recipient_name: finalName,
+            fullname: finalName,
+            issued_student_fullname: finalName,
+            dwcc_id_number: resolvedIdNumber,
+            users: normalizedUser,
+            events: eventRow || null,
+          },
+        },
       });
     }
 
-    const { data: ev } = await dbClient
-      .from('events')
-      .select(
-        `
-        event_id,
-        title,
-        approval_status,
-        audience_scope,
-        departments:organizing_department_id ( department_name, department_code )
-      `
-      )
-      .ilike('event_id', safeCode)
-      .maybeSingle();
+    const isNumericId = /^\d+$/.test(cleanCode);
+    const isUuid =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+        cleanCode
+      );
 
-    if (ev) {
-      return jsonResponse({
-        data: { kind: 'event', type: 'event', valid: true, record: ev },
-      });
+    if (isNumericId || isUuid) {
+      const { data: evRow, error: evErr } = await queryClient
+        .from('events')
+        .select(
+          `
+          event_id,
+          title,
+          approval_status,
+          audience_scope,
+          departments:organizing_department_id ( department_name, department_code )
+        `
+        )
+        .eq('event_id', isNumericId ? Number(cleanCode) : cleanCode)
+        .maybeSingle();
+
+      if (evErr) {
+        return jsonResponse(
+          { error: `Event lookup error: ${evErr.message}` },
+          500
+        );
+      }
+
+      if (evRow) {
+        return jsonResponse({
+          data: { kind: 'event', type: 'event', valid: true, record: evRow },
+        });
+      }
     }
 
     return jsonResponse(
@@ -11827,32 +11960,36 @@ if (action === 'cancelOfficerEvent') {
       return jsonResponse({ error: 'Event ID is required.' }, 400);
     }
 
-    let existingCertificate = null;
-    if (studentId) {
-      const { data: certRow, error: certErr } = await dbClient
-        .from('issued_certificates')
-        .select(
-          'certificate_id, certificate_code, pdf_file_path, email_dispatch_status, issued_student_fullname'
-        )
-        .eq('event_id', eventId)
-        .eq('student_id', studentId)
-        .maybeSingle();
+    const certPromise = studentId
+      ? dbClient
+          .from('issued_certificates')
+          .select(
+            'certificate_id, certificate_code, pdf_file_path, email_dispatch_status, issued_student_fullname'
+          )
+          .eq('event_id', eventId)
+          .eq('student_id', studentId)
+          .maybeSingle()
+      : Promise.resolve({ data: null, error: null });
 
-      if (certErr) {
-        return jsonResponse(
-          { error: `Failed to check existing certificate: ${certErr.message}` },
-          500
-        );
-      }
-      existingCertificate = certRow || null;
-    }
-
-    const { data: templateRow, error: tplErr } = await dbClient
+    const tplPromise = dbClient
       .from('certificate_templates')
-      .select('cert_template_id, template_file_path, placeholder_positions_json')
+      .select(
+        'cert_template_id, template_file_path, placeholder_positions_json, delivery_message'
+      )
       .eq('event_id', eventId)
       .maybeSingle();
 
+    const [
+      { data: certRow, error: certErr },
+      { data: templateRow, error: tplErr },
+    ] = await Promise.all([certPromise, tplPromise]);
+
+    if (certErr) {
+      return jsonResponse(
+        { error: `Failed to check existing certificate: ${certErr.message}` },
+        500
+      );
+    }
     if (tplErr) {
       return jsonResponse(
         { error: `Failed to load certificate template: ${tplErr.message}` },
@@ -11871,7 +12008,10 @@ if (action === 'cancelOfficerEvent') {
           'event-banners',
           'issued-certificates',
         ]) {
-          const cleanPath = tplPath.replace(new RegExp(`^${bucket}/`), '');
+          const cleanPath = tplPath.replace(
+            new RegExp(`^${bucket}/+`, 'i'),
+            ''
+          );
           const { data: signed } = await dbClient.storage
             .from(bucket)
             .createSignedUrl(cleanPath, 60 * 60);
@@ -11885,7 +12025,7 @@ if (action === 'cancelOfficerEvent') {
 
     return jsonResponse({
       data: {
-        existingCertificate,
+        existingCertificate: certRow || null,
         template: templateRow || null,
         templateImageUrl,
       },
@@ -11929,7 +12069,10 @@ if (action === 'cancelOfficerEvent') {
     }
 
     const storagePath = `issued/${eventId}/${studentId}-${certificateCode}.pdf`;
-    const cleanBase64 = pdfBase64.replace(/^data:application\/pdf;base64,/, '');
+    const cleanBase64 = pdfBase64
+      .replace(/^data:[^;]+;base64,/i, '')
+      .replace(/\s+/g, '')
+      .trim();
     const binaryStr = atob(cleanBase64);
     const bytes = new Uint8Array(binaryStr.length);
     for (let i = 0; i < binaryStr.length; i++) {
@@ -11998,6 +12141,7 @@ if (action === 'cancelOfficerEvent') {
     return jsonResponse({
       data: {
         certificate: insertedCert,
+        pdf_file_path: storagePath,
         downloadUrl,
       },
     });
@@ -12044,19 +12188,45 @@ if (action === 'cancelOfficerEvent') {
       );
     }
 
+    const pdfFilePath = String(
+      payload?.pdfFilePath ?? payload?.pdf_file_path ?? ''
+    ).trim();
+    const certificateUrl = String(
+      payload?.certificateUrl ?? payload?.certificate_url ?? ''
+    ).trim();
+    const hasStoredAsset = Boolean(pdfFilePath || certificateUrl);
+    const pdfBase64 = hasStoredAsset
+      ? ''
+      : String(payload?.pdfBase64 ?? payload?.pdf_base64 ?? '').trim();
+
     const certResult = await issueCertificateAndEmailStudent(dbClient, {
       studentId,
       eventId,
       profile: isSelf ? profile : null,
       existingCertificateId:
         payload?.certificateId ?? payload?.certificate_id ?? null,
-      pdfBase64: String(payload?.pdfBase64 ?? payload?.pdf_base64 ?? '').trim(),
-      pdfFilePath: String(
-        payload?.pdfFilePath ?? payload?.pdf_file_path ?? ''
+      recipientEmail: String(
+        payload?.recipientEmail ?? payload?.recipient_email ?? ''
       ).trim(),
-      certificateUrl: String(
-        payload?.certificateUrl ?? payload?.certificate_url ?? ''
+      studentName: String(
+        payload?.studentName ?? payload?.student_name ?? ''
       ).trim(),
+      eventTitle: String(
+        payload?.eventTitle ?? payload?.event_title ?? ''
+      ).trim(),
+      eventDate: String(payload?.eventDate ?? payload?.event_date ?? '').trim(),
+      certificateCode: String(
+        payload?.certificateCode ?? payload?.certificate_code ?? ''
+      ).trim(),
+      certificateMessage: String(
+        payload?.certificateMessage ??
+          payload?.certificate_message ??
+          payload?.email_body ??
+          ''
+      ).trim(),
+      pdfBase64,
+      pdfFilePath,
+      certificateUrl,
     });
 
     if (certResult.error) {
