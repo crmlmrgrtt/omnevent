@@ -1,11 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useOutletContext } from 'react-router-dom';
 import {
-  LayoutGrid,
-  UserCheck,
-  Calendar,
-  ClipboardCheck,
-  Award,
   Users,
   UserX,
   Search,
@@ -25,50 +20,35 @@ import {
   RefreshCw,
   Loader2,
   Lock,
+  UserCheck,
+  Calendar,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
-
-export const ADVISER_NAV_ITEMS = [
-  {
-    label: 'Overview',
-    to: '/adviser/overview',
-    icon: LayoutGrid,
-  },
-  {
-    label: 'Officer Access Management',
-    to: '/adviser/accounts',
-    icon: UserCheck,
-  },
-  {
-    label: 'Department Events',
-    to: '/adviser/events',
-    icon: Calendar,
-  },
-  {
-    label: 'Department Evaluations',
-    to: '/adviser/evaluations',
-    icon: ClipboardCheck,
-  },
-  {
-    label: 'Distributed Certificates',
-    to: '/adviser/certificates',
-    icon: Award,
-  },
-];
+import {
+  ADVISER_NAV_ITEMS,
+  normalizeSchoolYear,
+  formatDisplaySchoolYear,
+  resolveAcademicTerm,
+} from './Overview';
 
 const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
 const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
-const ACADEMIC_TERM_COVERAGE = ['1st Semester', '2nd Semester', 'Summer'];
+const ACADEMIC_TERM_COVERAGE = ['1st Semester', '2nd Semester'];
 
-const normalizeSchoolYear = (sy) =>
-  String(sy || '').replace(/\s*[–—-]\s*/g, '-').trim();
-
-const formatDisplaySY = (sy = '') => {
-  const clean = normalizeSchoolYear(sy);
-  return clean.includes('-') ? clean.replace('-', ' – ') : clean;
-};
+function sanitizeSemester(sem) {
+  const clean = String(sem || '').trim();
+  if (!clean) return '';
+  const lower = clean.toLowerCase();
+  if (lower === '1st' || lower === '1st sem' || lower === '1st semester') {
+    return '1st Semester';
+  }
+  if (lower === '2nd' || lower === '2nd sem' || lower === '2nd semester') {
+    return '2nd Semester';
+  }
+  return clean;
+}
 
 function readSharedSchoolYears() {
   try {
@@ -97,41 +77,13 @@ function readSharedSchoolYears() {
 }
 
 /**
- * Derives school year (e.g., "2025-2026") for an August–July academic calendar
- * covering the full academic year (1st Semester, 2nd Semester, and Summer):
- * - Aug (8) through Dec (12) -> `${year}-${year + 1}`
- * - Jan (1) through Jul (7)  -> `${year - 1}-${year}`
- */
-function getSchoolYearFromCreatedAt(dateInput) {
-  if (!dateInput) return '';
-
-  if (typeof dateInput === 'string') {
-    const dateOnlyMatch = dateInput.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
-    if (dateOnlyMatch) {
-      const year = Number(dateOnlyMatch[1]);
-      const month = Number(dateOnlyMatch[2]);
-      const startYear = month >= 8 ? year : year - 1;
-      return `${startYear}-${startYear + 1}`;
-    }
-  }
-
-  const dt = dateInput instanceof Date ? dateInput : new Date(dateInput);
-  if (Number.isNaN(dt.getTime())) return '';
-
-  const year = dt.getUTCFullYear();
-  const month = dt.getUTCMonth() + 1;
-  const startYear = month >= 8 ? year : year - 1;
-  return `${startYear}-${startYear + 1}`;
-}
-
-/**
  * Resolves covered terms for an officer account. Because a department officer
- * covers the whole academic year (1st Semester, 2nd Semester, and Summer),
+ * covers the whole academic year (1st Semester, 2nd Semester),
  * defaults to the full academic year coverage unless a specific single term is stored.
  */
 function resolveOfficerCoverage(item) {
   if (Array.isArray(item?.covered_terms) && item.covered_terms.length > 0) {
-    return item.covered_terms;
+    return item.covered_terms.map((t) => sanitizeSemester(t) || t);
   }
   const explicit = String(
     item?.semester ?? item?.term ?? item?.active_semester ?? ''
@@ -152,12 +104,13 @@ function getCreatedTimestamp(dateInput) {
 function normalizeStatus(status = '') {
   const s = String(status || '').trim().toLowerCase();
   if (
+    s === 'closed' ||
     s === 'inactive' ||
     s === 'disabled' ||
     s === 'deactivated' ||
     s === 'term_ended'
   ) {
-    return 'Inactive';
+    return 'Closed';
   }
   return 'Active';
 }
@@ -234,11 +187,17 @@ function generateInitialPassword(length = 12) {
   return chars.join('');
 }
 
-export default function Accounts() {
+export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) {
   const authContext = useAuth();
   const outletContext = useOutletContext() || {};
 
   const profile = authContext?.profile || outletContext?.profile || null;
+  const effectiveAcademicTerm =
+    propAcademicTerm ??
+    outletContext?.activeAcademicTerm ??
+    authContext?.activeAcademicTerm ??
+    null;
+
   const departmentId = Number(
     outletContext?.departmentId ?? profile?.department_id ?? 0
   );
@@ -251,8 +210,16 @@ export default function Accounts() {
     profile?.departments?.department_code ||
     'SIT';
 
-  const parentSY = normalizeSchoolYear(outletContext?.schoolYear || '');
-  const parentSem = String(outletContext?.semester || '').trim();
+  const parentTerm = useMemo(
+    () =>
+      resolveAcademicTerm(
+        effectiveAcademicTerm,
+        outletContext?.schoolYear || '',
+        outletContext?.semester || ''
+      ),
+    [effectiveAcademicTerm, outletContext?.schoolYear, outletContext?.semester]
+  );
+
   const onSelectSY = outletContext?.onSelectSchoolYear;
   const onSelectSem = outletContext?.onSelectSemester;
 
@@ -260,11 +227,10 @@ export default function Accounts() {
   const userSelectedSemRef = useRef(false);
   const copyTimerRef = useRef(null);
 
-  // Academic term options and active selection
-  const [schoolYear, setSchoolYear] = useState(parentSY);
-  const [semester, setSemester] = useState(parentSem);
+  const [schoolYear, setSchoolYear] = useState(parentTerm.schoolYear);
+  const [semester, setSemester] = useState(parentTerm.semester);
   const [backendActiveSY, setBackendActiveSY] = useState('');
-  const [schoolYearOptions, setSchoolYearOptions] = useState(() =>
+  const [availableSchoolYears, setAvailableSchoolYears] = useState(() =>
     readSharedSchoolYears()
   );
   const [semesterOptions, setSemesterOptions] = useState(ACADEMIC_TERM_COVERAGE);
@@ -273,12 +239,14 @@ export default function Accounts() {
   const [officers, setOfficers] = useState([]);
   const [allDirectoryAccounts, setAllDirectoryAccounts] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [bannerNotice, setBannerNotice] = useState(null);
   const [busyUserId, setBusyUserId] = useState(null);
   const [notifRefreshKey] = useState(0);
 
-  // Status confirmation modal state (only used when inactivating an Active officer)
+  // Status confirmation modal state (only used when closing an Active officer)
   const [statusModalTarget, setStatusModalTarget] = useState(null);
 
   // Issued credentials card shown after creating an officer account for handoff
@@ -308,6 +276,11 @@ export default function Accounts() {
 
   const fetchSeqRef = useRef(0);
 
+  const normalizedSchoolYear = useMemo(
+    () => normalizeSchoolYear(schoolYear),
+    [schoolYear]
+  );
+
   useEffect(() => {
     return () => {
       if (copyTimerRef.current) {
@@ -317,38 +290,49 @@ export default function Accounts() {
   }, []);
 
   useEffect(() => {
-    if (!userSelectedSYRef.current && parentSY) {
-      setSchoolYear(parentSY);
+    if (!effectiveAcademicTerm) return;
+    const resolved = resolveAcademicTerm(effectiveAcademicTerm, '', '');
+    if (!userSelectedSYRef.current && resolved.schoolYear) {
+      setSchoolYear(resolved.schoolYear);
     }
-  }, [parentSY]);
+    if (!userSelectedSemRef.current && resolved.semester) {
+      setSemester(resolved.semester);
+    }
+  }, [effectiveAcademicTerm]);
 
   useEffect(() => {
-    if (!userSelectedSemRef.current && parentSem) {
-      setSemester(parentSem);
+    if (!userSelectedSYRef.current && parentTerm.schoolYear) {
+      setSchoolYear(parentTerm.schoolYear);
     }
-  }, [parentSem]);
+  }, [parentTerm.schoolYear]);
 
-  const handleSchoolYearChange = useCallback(
-    (val) => {
-      const normalized = normalizeSchoolYear(val);
+  useEffect(() => {
+    if (!userSelectedSemRef.current && parentTerm.semester) {
+      setSemester(parentTerm.semester);
+    }
+  }, [parentTerm.semester]);
+
+  const handleSchoolYearFilterChange = useCallback(
+    (nextVal) => {
       userSelectedSYRef.current = true;
-      setSchoolYear(normalized);
+      const cleanSY = normalizeSchoolYear(nextVal);
+      setSchoolYear(cleanSY);
       setCurrentPage(1);
       if (typeof onSelectSY === 'function') {
-        onSelectSY(normalized);
+        onSelectSY(cleanSY);
       }
     },
     [onSelectSY]
   );
 
-  const handleSemesterChange = useCallback(
-    (val) => {
-      const trimmed = String(val || '').trim();
+  const handleSemesterFilterChange = useCallback(
+    (nextVal) => {
       userSelectedSemRef.current = true;
-      setSemester(trimmed);
+      const cleanSem = sanitizeSemester(nextVal);
+      setSemester(cleanSem);
       setCurrentPage(1);
       if (typeof onSelectSem === 'function') {
-        onSelectSem(trimmed);
+        onSelectSem(cleanSem);
       }
     },
     [onSelectSem]
@@ -367,18 +351,16 @@ export default function Accounts() {
           ? termData.schoolYears.map(normalizeSchoolYear).filter(Boolean)
           : [];
         const sems = Array.isArray(termData.semesters)
-          ? termData.semesters.map((s) => String(s || '').trim()).filter(Boolean)
+          ? termData.semesters.map(sanitizeSemester).filter(Boolean)
           : [];
         const activeFromApi = normalizeSchoolYear(termData.activeSchoolYear || '');
 
         if (!active) return;
-        if (activeFromApi) {
-          setBackendActiveSY(activeFromApi);
-        }
-        setSchoolYearOptions((prev) =>
-          Array.from(new Set([...years, ...prev, ...readSharedSchoolYears()])).sort(
-            (a, b) => b.localeCompare(a, undefined, { numeric: true })
-          )
+        setBackendActiveSY(activeFromApi);
+        setAvailableSchoolYears((prev) =>
+          Array.from(
+            new Set([...years, ...prev, ...readSharedSchoolYears()])
+          ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
         );
         if (sems.length > 0) {
           setSemesterOptions(
@@ -388,7 +370,7 @@ export default function Accounts() {
 
         if (!userSelectedSYRef.current) {
           const nextSY = normalizeSchoolYear(
-            parentSY || termData.activeSchoolYear || ''
+            activeFromApi || years[0] || parentTerm.schoolYear || ''
           );
           if (nextSY) {
             setSchoolYear((prev) => prev || nextSY);
@@ -399,7 +381,9 @@ export default function Accounts() {
         }
 
         if (!userSelectedSemRef.current) {
-          const nextSem = String(parentSem || termData.activeSemester || '').trim();
+          const nextSem = sanitizeSemester(
+            termData.activeSemester || parentTerm.semester || ''
+          );
           if (nextSem) {
             setSemester((prev) => prev || nextSem);
             if (typeof onSelectSem === 'function') {
@@ -409,7 +393,7 @@ export default function Accounts() {
         }
       } catch {
         if (!active) return;
-        setSchoolYearOptions((prev) =>
+        setAvailableSchoolYears((prev) =>
           Array.from(new Set([...prev, ...readSharedSchoolYears()])).sort(
             (a, b) => b.localeCompare(a, undefined, { numeric: true })
           )
@@ -424,126 +408,144 @@ export default function Accounts() {
     return () => {
       active = false;
     };
-  }, [departmentId, parentSY, parentSem, onSelectSY, onSelectSem]);
+  }, [
+    departmentId,
+    parentTerm.schoolYear,
+    parentTerm.semester,
+    onSelectSY,
+    onSelectSem,
+  ]);
 
-  const loadOfficerAccounts = useCallback(async () => {
-    if (!departmentId) {
-      setOfficers([]);
-      setAllDirectoryAccounts([]);
-      setLoading(false);
-      return;
-    }
-
-    const seq = ++fetchSeqRef.current;
-    setLoading(true);
-    setErrorMsg('');
-
-    try {
-      const response = await callProxy('getAdviserOfficerDirectory', {
-        departmentId,
-        department_id: departmentId,
-        fullAcademicYearCoverage: true,
-        includeInactive: true,
-      });
-      if (seq !== fetchSeqRef.current) return;
-
-      const payloadData = response?.data ?? response ?? {};
-      const list = Array.isArray(payloadData?.members)
-        ? payloadData.members
-        : Array.isArray(payloadData?.users)
-        ? payloadData.users
-        : [];
-
-      const payloadActiveSY = normalizeSchoolYear(
-        payloadData?.activeSchoolYear || payloadData?.active_school_year || ''
-      );
-      if (payloadActiveSY) {
-        setBackendActiveSY(payloadActiveSY);
+  const loadOfficerAccounts = useCallback(
+    async (isManualRefresh = false) => {
+      if (!departmentId) {
+        setOfficers([]);
+        setAllDirectoryAccounts([]);
+        setLoading(false);
+        setRefreshing(false);
+        return;
       }
 
-      setAllDirectoryAccounts(list);
+      const seq = ++fetchSeqRef.current;
+      if (isManualRefresh) setRefreshing(true);
+      else setLoading(true);
+      setErrorMsg('');
 
-      const officerOnly = list
-        .filter((item) => {
-          const roleName = String(
-            item?.role_name ||
+      try {
+        const response = await callProxy('getAdviserOfficerDirectory', {
+          departmentId,
+          department_id: departmentId,
+          fullAcademicYearCoverage: true,
+          includeClosed: true,
+        });
+        if (seq !== fetchSeqRef.current) return;
+
+        const payloadData = response?.data ?? response ?? {};
+        const list = Array.isArray(payloadData?.members)
+          ? payloadData.members
+          : Array.isArray(payloadData?.users)
+            ? payloadData.users
+            : [];
+
+        const payloadActiveSY = normalizeSchoolYear(
+          payloadData?.activeSchoolYear || payloadData?.active_school_year || ''
+        );
+        if (payloadActiveSY) {
+          setBackendActiveSY(payloadActiveSY);
+        }
+
+        if (
+          Array.isArray(payloadData?.availableSchoolYears) &&
+          payloadData.availableSchoolYears.length > 0
+        ) {
+          setAvailableSchoolYears((prev) =>
+            Array.from(
+              new Set([
+                ...prev,
+                ...payloadData.availableSchoolYears
+                  .map(normalizeSchoolYear)
+                  .filter(Boolean),
+              ])
+            ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+          );
+        }
+
+        setAllDirectoryAccounts(list);
+
+        const officerOnly = list
+          .filter((item) => {
+            const roleName = String(
+              item?.role_name ||
               (Array.isArray(item?.roles)
                 ? item.roles[0]?.role_name
                 : item?.roles?.role_name) ||
               ''
-          ).toLowerCase();
+            ).toLowerCase();
 
-          if (isExcludedStaffRole(roleName)) return false;
-          return roleName.includes('officer');
-        })
-        .map((item) => {
-          const status = normalizeStatus(item.account_status);
-          const createdAt = item.created_at || item.createdAt || '';
-          const createdSchoolYear = normalizeSchoolYear(
-            item.school_year ||
-              item.schoolYear ||
-              getSchoolYearFromCreatedAt(createdAt)
-          );
-          const coveredTerms = resolveOfficerCoverage(item);
-          return {
-            user_id: item.user_id,
-            dwcc_id_number: String(item.dwcc_id_number || '').trim() || '—',
-            fullname:
-              String(item.fullname || item.position || '').trim() ||
-              'Unnamed Officer',
-            email: String(item.email || '').trim() || '—',
-            year_and_section:
-              String(
-                item.year_and_section ||
-                  item.course_and_year ||
-                  item.section ||
-                  '—'
-              ).trim() || '—',
-            account_status: status,
-            is_active: status === 'Active',
-            role_name: item.role_name || 'Department Officer',
-            created_at: createdAt,
-            created_ts: getCreatedTimestamp(createdAt),
-            created_school_year: createdSchoolYear,
-            covered_terms: coveredTerms,
-            semester: coveredTerms.join(', '),
-          };
-        });
+            if (isExcludedStaffRole(roleName)) return false;
+            return roleName.includes('officer');
+          })
+          .map((item) => {
+            const status = normalizeStatus(item.account_status);
+            const createdAt = item.created_at || item.createdAt || '';
+            const createdSchoolYear = normalizeSchoolYear(
+              item.school_year || item.schoolYear || item.academic_year || ''
+            );
+            const coveredTerms = resolveOfficerCoverage(item);
+            return {
+              user_id: item.user_id,
+              dwcc_id_number: String(item.dwcc_id_number || '').trim() || '—',
+              fullname:
+                String(item.fullname || item.position || '').trim() ||
+                'Unnamed Officer',
+              email: String(item.email || '').trim() || '—',
+              account_status: status,
+              is_active: status === 'Active',
+              role_name: item.role_name || 'Department Officer',
+              created_at: createdAt,
+              created_ts: getCreatedTimestamp(createdAt),
+              created_school_year: createdSchoolYear,
+              covered_terms: coveredTerms,
+              semester: coveredTerms.join(', '),
+            };
+          });
 
-      setOfficers(officerOnly);
-    } catch (err) {
-      if (seq !== fetchSeqRef.current) return;
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Failed to load officer accounts.'
-      );
-    } finally {
-      if (seq === fetchSeqRef.current) {
-        setLoading(false);
+        setOfficers(officerOnly);
+        setLastUpdatedAt(new Date());
+      } catch (err) {
+        if (seq !== fetchSeqRef.current) return;
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : 'Failed to load officer accounts.'
+        );
+      } finally {
+        if (seq === fetchSeqRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
-    }
-  }, [departmentId]);
+    },
+    [departmentId]
+  );
 
   useEffect(() => {
     if (!termsLoaded) return;
-    loadOfficerAccounts();
+    loadOfficerAccounts(false);
   }, [termsLoaded, loadOfficerAccounts]);
 
-  const combinedSchoolYearOptions = useMemo(() => {
-    const derivedFromOfficers = officers
-      .map((o) => normalizeSchoolYear(o.created_school_year))
-      .filter(Boolean);
+  const dbSchoolYearOptions = useMemo(() => {
     return Array.from(
-      new Set([
-        ...schoolYearOptions.map(normalizeSchoolYear).filter(Boolean),
-        ...derivedFromOfficers,
-        ...readSharedSchoolYears(),
-      ])
+      new Set(availableSchoolYears.map(normalizeSchoolYear).filter(Boolean))
     ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-  }, [schoolYearOptions, officers]);
+  }, [availableSchoolYears]);
 
   const combinedSemesterOptions = useMemo(() => {
     return Array.from(
-      new Set([...ACADEMIC_TERM_COVERAGE, ...semesterOptions])
+      new Set([
+        ...ACADEMIC_TERM_COVERAGE,
+        ...semesterOptions.map(sanitizeSemester).filter(Boolean),
+      ])
     );
   }, [semesterOptions]);
 
@@ -552,21 +554,12 @@ export default function Accounts() {
     [allDirectoryAccounts, officers]
   );
 
-  // Active academic year to check for existing ACTIVE officer account (1 active per academic year, covering 1st Sem, 2nd Sem, and Summer)
   const targetAcademicYearForCreation = useMemo(() => {
-    const fromStorage = normalizeSchoolYear(
-      localStorage.getItem(SHARED_ACTIVE_SY_KEY) || ''
-    );
-    if (fromStorage) return fromStorage;
-
     if (backendActiveSY) return backendActiveSY;
-
-    const selected = normalizeSchoolYear(schoolYear);
-    if (selected) return selected;
-
-    if (combinedSchoolYearOptions[0]) return combinedSchoolYearOptions[0];
-    return getSchoolYearFromCreatedAt(new Date());
-  }, [schoolYear, backendActiveSY, combinedSchoolYearOptions]);
+    if (normalizedSchoolYear) return normalizedSchoolYear;
+    if (dbSchoolYearOptions.length > 0) return dbSchoolYearOptions[0];
+    return '';
+  }, [backendActiveSY, normalizedSchoolYear, dbSchoolYearOptions]);
 
   const existingActiveOfficerForAcademicYear = useMemo(() => {
     if (!targetAcademicYearForCreation) return null;
@@ -575,24 +568,31 @@ export default function Accounts() {
         (o) =>
           o.is_active &&
           normalizeSchoolYear(o.created_school_year) ===
-            targetAcademicYearForCreation
+          targetAcademicYearForCreation
       ) || null
     );
   }, [officers, targetAcademicYearForCreation]);
 
-  const isCreateDisabledForActiveYear = Boolean(
-    existingActiveOfficerForAcademicYear
-  );
+  const isCreateDisabledForActiveYear =
+    !targetAcademicYearForCreation ||
+    Boolean(existingActiveOfficerForAcademicYear);
 
   const openCreateOfficerModal = () => {
-    if (isCreateDisabledForActiveYear) {
+    if (!targetAcademicYearForCreation) {
       setBannerNotice({
         type: 'error',
-        text: `Only one active officer account is allowed per academic year (covering 1st Semester, 2nd Semester, and Summer). School Year ${formatDisplaySY(
+        text: 'No active academic year is available. Ask ISSO to activate an academic year first.',
+      });
+      return;
+    }
+
+    if (existingActiveOfficerForAcademicYear) {
+      setBannerNotice({
+        type: 'error',
+        text: `Only one active officer account is allowed per academic year (covering 1st Semester and 2nd Semester). Academic Year ${formatDisplaySchoolYear(
           targetAcademicYearForCreation
-        )} already has an active officer account (${
-          existingActiveOfficerForAcademicYear.fullname
-        } · ${existingActiveOfficerForAcademicYear.dwcc_id_number}).`,
+        )} already has an active officer account (${existingActiveOfficerForAcademicYear.fullname
+          } · ${existingActiveOfficerForAcademicYear.dwcc_id_number}).`,
       });
       return;
     }
@@ -625,11 +625,11 @@ export default function Accounts() {
     }));
   };
 
-  // Inactive / Past Term officer accounts are NOT filtered out by School Year or Academic Term View;
-  // Active officer accounts are scoped by the selected School Year and Academic Term View.
+  // Closed / Past Term officer accounts remain visible across academic year filters;
+  // Active officer accounts are scoped by the selected academic year.
   const termScopedOfficers = useMemo(() => {
-    const targetSY = normalizeSchoolYear(schoolYear);
-    const targetSem = String(semester || '').trim().toLowerCase();
+    const targetSY = normalizedSchoolYear;
+    const targetSem = sanitizeSemester(semester).toLowerCase();
 
     return officers.filter((o) => {
       if (!o.is_active) {
@@ -641,7 +641,7 @@ export default function Accounts() {
       if (targetSem) {
         const covered =
           Array.isArray(o.covered_terms) && o.covered_terms.length > 0
-            ? o.covered_terms.map((t) => String(t).toLowerCase())
+            ? o.covered_terms.map((t) => sanitizeSemester(t).toLowerCase())
             : ACADEMIC_TERM_COVERAGE.map((t) => t.toLowerCase());
         if (!covered.includes(targetSem)) {
           return false;
@@ -649,15 +649,15 @@ export default function Accounts() {
       }
       return true;
     });
-  }, [officers, schoolYear, semester]);
+  }, [officers, normalizedSchoolYear, semester]);
 
   const counts = useMemo(() => {
     const activeCount = termScopedOfficers.filter((o) => o.is_active).length;
-    const inactiveCount = officers.filter((o) => !o.is_active).length;
+    const closedCount = officers.filter((o) => !o.is_active).length;
     return {
       totalOfficers: termScopedOfficers.length,
       activeCount,
-      inactiveCount,
+      closedCount,
     };
   }, [termScopedOfficers, officers]);
 
@@ -666,14 +666,13 @@ export default function Accounts() {
 
     const filtered = termScopedOfficers.filter((o) => {
       if (statusFilter === 'active' && !o.is_active) return false;
-      if (statusFilter === 'inactive' && o.is_active) return false;
+      if (statusFilter === 'closed' && o.is_active) return false;
       if (!q) return true;
 
       return (
         o.fullname.toLowerCase().includes(q) ||
         o.dwcc_id_number.toLowerCase().includes(q) ||
         o.email.toLowerCase().includes(q) ||
-        o.year_and_section.toLowerCase().includes(q) ||
         o.created_school_year.toLowerCase().includes(q) ||
         String(o.semester || '').toLowerCase().includes(q) ||
         o.account_status.toLowerCase().includes(q)
@@ -695,9 +694,6 @@ export default function Accounts() {
       } else if (sortField === 'created_school_year') {
         valA = a.created_school_year;
         valB = b.created_school_year;
-      } else if (sortField === 'year_section') {
-        valA = a.year_and_section;
-        valB = b.year_and_section;
       } else if (sortField === 'account_status') {
         valA = a.account_status;
         valB = b.account_status;
@@ -753,9 +749,8 @@ export default function Accounts() {
 
   const openStatusConfirmModal = (officer) => {
     if (!officer?.user_id || busyUserId) return;
-    // Once inactivated, an officer account cannot be activated again
     if (!officer.is_active) return;
-    setStatusModalTarget({ officer, nextStatus: 'Inactive' });
+    setStatusModalTarget({ officer, nextStatus: 'Closed' });
   };
 
   const closeStatusConfirmModal = () => {
@@ -769,7 +764,7 @@ export default function Accounts() {
     const officer = statusModalTarget?.officer;
     if (!officer?.user_id || !officer.is_active || busyUserId) return;
 
-    const nextStatus = 'Inactive';
+    const nextStatus = 'Closed';
     setBusyUserId(officer.user_id);
     setBannerNotice(null);
 
@@ -783,8 +778,10 @@ export default function Accounts() {
         accountStatus: nextStatus,
         grantAccess: false,
         targetRole: 'Department Officer',
-        schoolYear: schoolYear || officer.created_school_year || undefined,
-        school_year: schoolYear || officer.created_school_year || undefined,
+        schoolYear:
+          normalizedSchoolYear || officer.created_school_year || undefined,
+        school_year:
+          normalizedSchoolYear || officer.created_school_year || undefined,
         covered_terms: ACADEMIC_TERM_COVERAGE,
       });
 
@@ -792,10 +789,10 @@ export default function Accounts() {
         prev.map((row) =>
           row.user_id === officer.user_id
             ? {
-                ...row,
-                account_status: nextStatus,
-                is_active: false,
-              }
+              ...row,
+              account_status: nextStatus,
+              is_active: false,
+            }
             : row
         )
       );
@@ -803,7 +800,7 @@ export default function Accounts() {
       setStatusModalTarget(null);
       setBannerNotice({
         type: 'success',
-        text: `Inactivated outgoing officer account for ${officer.fullname} (${officer.dwcc_id_number}). Inactive accounts cannot be reactivated; you may now create a new officer account and reuse the email.`,
+        text: `Closed outgoing officer account for ${officer.fullname} (${officer.dwcc_id_number}). Closed accounts cannot be reactivated; you may now create a new officer account and reuse the email.`,
       });
     } catch (err) {
       setBannerNotice({
@@ -811,7 +808,7 @@ export default function Accounts() {
         text:
           err instanceof Error
             ? err.message
-            : 'Failed to inactivate officer account.',
+            : 'Failed to close officer account.',
       });
     } finally {
       setBusyUserId(null);
@@ -822,12 +819,16 @@ export default function Accounts() {
     e.preventDefault();
     setFormError('');
 
-    const activeSY =
-      targetAcademicYearForCreation || getSchoolYearFromCreatedAt(new Date());
+    const activeSY = targetAcademicYearForCreation;
 
-    if (isCreateDisabledForActiveYear) {
+    if (!activeSY) {
+      setFormError('No active academic year is available.');
+      return;
+    }
+
+    if (existingActiveOfficerForAcademicYear) {
       setFormError(
-        `Only one active officer account is allowed per academic year (covering 1st Semester, 2nd Semester, and Summer). School Year ${formatDisplaySY(
+        `Only one active officer account is allowed per academic year (covering 1st Semester and 2nd Semester). Academic Year ${formatDisplaySchoolYear(
           activeSY
         )} already has an active officer account (${existingActiveOfficerForAcademicYear.fullname}).`
       );
@@ -882,9 +883,7 @@ export default function Accounts() {
         createdRecord?.createdAt ||
         new Date().toISOString();
       const derivedSY = normalizeSchoolYear(
-        createdRecord?.school_year ||
-          activeSY ||
-          getSchoolYearFromCreatedAt(createdAt)
+        createdRecord?.school_year || activeSY
       );
       const coveredTerms = resolveOfficerCoverage({
         ...createdRecord,
@@ -896,7 +895,6 @@ export default function Accounts() {
         dwcc_id_number: createdRecord?.dwcc_id_number || finalDwccId,
         fullname: createdRecord?.fullname || officerName,
         email: createdRecord?.email || email,
-        year_and_section: createdRecord?.year_and_section || '—',
         account_status: normalizedStatus,
         is_active: normalizedStatus === 'Active',
         role_name: createdRecord?.role_name || 'Department Officer',
@@ -930,12 +928,12 @@ export default function Accounts() {
       setCreateModalOpen(false);
       setBannerNotice({
         type: 'success',
-        text: `Created new active officer account (${newRow.dwcc_id_number}) for "${officerName}" covering School Year ${formatDisplaySY(
+        text: `Created new active officer account (${newRow.dwcc_id_number}) for "${officerName}" covering Academic Year ${formatDisplaySchoolYear(
           derivedSY
-        )} (1st Semester, 2nd Semester, and Summer).`,
+        )} (1st Semester and 2nd Semester).`,
       });
 
-      await loadOfficerAccounts();
+      await loadOfficerAccounts(true);
     } catch (err) {
       setFormError(
         err instanceof Error ? err.message : 'Failed to create officer account.'
@@ -952,8 +950,10 @@ export default function Accounts() {
       `ID Number: ${issuedCredentials.dwcc_id_number}`,
       `DWCC Email: ${issuedCredentials.email}`,
       `Password: ${issuedCredentials.password}`,
-      `Academic Year: ${formatDisplaySY(issuedCredentials.academic_year || '')}`,
-      `Coverage: 1st Semester, 2nd Semester, and Summer`,
+      `Academic Year: ${formatDisplaySchoolYear(
+        issuedCredentials.academic_year || ''
+      )}`,
+      `Coverage: 1st Semester and 2nd Semester`,
     ].join('\n');
 
     try {
@@ -969,16 +969,14 @@ export default function Accounts() {
   const renderSortIcon = (field) => {
     const isActive = sortField === field;
     return (
-      <span className="inline-flex flex-col ml-1 align-middle text-[#64748B]">
+      <span className="inline-flex flex-col ml-1 align-middle text-[#1D4B2C]/45">
         <ChevronUp
-          className={`w-2.5 h-2.5 -mb-0.5 ${
-            isActive && sortDir === 'asc' ? 'text-[#0A400C]' : ''
-          }`}
+          className={`w-2.5 h-2.5 -mb-0.5 ${isActive && sortDir === 'asc' ? 'text-[#1D4B2C]' : ''
+            }`}
         />
         <ChevronDown
-          className={`w-2.5 h-2.5 ${
-            isActive && sortDir === 'desc' ? 'text-[#0A400C]' : ''
-          }`}
+          className={`w-2.5 h-2.5 ${isActive && sortDir === 'desc' ? 'text-[#1D4B2C]' : ''
+            }`}
         />
       </span>
     );
@@ -998,80 +996,87 @@ export default function Accounts() {
     statusTargetOfficer && busyUserId === statusTargetOfficer.user_id;
 
   const activeTermLabel = useMemo(() => {
-    const syLabel = schoolYear ? formatDisplaySY(schoolYear) : 'All School Years';
+    const syLabel = formatDisplaySchoolYear(normalizedSchoolYear);
     const semLabel = semester
-      ? `${semester} (Full SY: 1st Sem, 2nd Sem, Summer)`
-      : '1st Sem · 2nd Sem · Summer';
+      ? `${semester} (Full SY: 1st & 2nd Sem)`
+      : '1st Sem · 2nd Sem';
     return `${syLabel} · ${semLabel}`;
-  }, [schoolYear, semester]);
+  }, [normalizedSchoolYear, semester]);
+
+  const syncedTimestampText = useMemo(() => {
+    if (!lastUpdatedAt) return 'Syncing...';
+    return lastUpdatedAt.toLocaleString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }, [lastUpdatedAt]);
 
   const headerSelectors = useMemo(
     () => (
-      <div className="flex flex-wrap items-center gap-4 text-xs">
-        <div className="flex flex-col">
-          <span className="text-[10px] font-semibold uppercase tracking-wider text-gray-400">
-            Assigned Department
-          </span>
-          <span className="font-semibold text-gray-900 mt-0.5">
-            {departmentName}
-          </span>
-        </div>
+      <div className="flex items-center gap-4 lg:gap-5 flex-wrap">
+        <div className="flex items-center gap-5 rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] px-3.5 py-1.5">
+          <div>
+            <label
+              htmlFor="adviser-school-year"
+              className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
+            >
+              ACADEMIC YEAR
+            </label>
+            <select
+              id="adviser-school-year"
+              value={normalizedSchoolYear}
+              onChange={(e) => handleSchoolYearFilterChange(e.target.value)}
+              className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+            >
+              <option value="">All School Years</option>
+              {availableSchoolYears.map((yr) => {
+                const norm = normalizeSchoolYear(yr);
+                return (
+                  <option key={norm} value={norm}>
+                    {formatDisplaySchoolYear(norm)}
+                  </option>
+                );
+              })}
+            </select>
+          </div>
 
-        <div className="h-7 w-px bg-gray-200/80 hidden xl:block" />
+          <div className="h-6 w-px bg-[#C6DFCF]" />
 
-        <div className="flex flex-col">
-          <label
-            htmlFor="adviser-accounts-sy"
-            className="text-[10px] font-semibold uppercase tracking-wider text-gray-400"
-          >
-            School Year
-          </label>
-          <select
-            id="adviser-accounts-sy"
-            value={schoolYear}
-            onChange={(e) => handleSchoolYearChange(e.target.value)}
-            className="mt-0.5 rounded-md border border-gray-200 bg-white px-2 py-1 text-xs font-medium text-gray-800 focus:border-[#1D4B2C] focus:outline-none"
-          >
-            <option value="">All School Years</option>
-            {combinedSchoolYearOptions.map((yr) => (
-              <option key={yr} value={yr}>
-                {formatDisplaySY(yr)}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div className="flex flex-col">
-          <label
-            htmlFor="adviser-accounts-sem"
-            className="text-[10px] font-semibold uppercase tracking-wider text-gray-400"
-          >
-            Academic Term View
-          </label>
-          <select
-            id="adviser-accounts-sem"
-            value={semester}
-            onChange={(e) => handleSemesterChange(e.target.value)}
-            className="mt-0.5 rounded-md border border-gray-200 bg-white px-2 py-1 text-xs font-medium text-gray-800 focus:border-[#1D4B2C] focus:outline-none"
-          >
-            <option value="">All Terms (1st, 2nd, Summer)</option>
-            {combinedSemesterOptions.map((sem) => (
-              <option key={sem} value={sem}>
-                {sem}
-              </option>
-            ))}
-          </select>
+          <div>
+            <label
+              htmlFor="adviser-semester"
+              className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
+            >
+              SEMESTER
+            </label>
+            <select
+              id="adviser-semester"
+              value={semester}
+              onChange={(e) => handleSemesterFilterChange(e.target.value)}
+              className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+            >
+              <option value="">All Semesters</option>
+              {semesterOptions.map((sem) => (
+                <option key={sem} value={sem}>
+                  {sem}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
       </div>
     ),
     [
-      departmentName,
-      schoolYear,
-      combinedSchoolYearOptions,
+      normalizedSchoolYear,
+      handleSchoolYearFilterChange,
+      dbSchoolYearOptions,
+      backendActiveSY,
       semester,
+      handleSemesterFilterChange,
       combinedSemesterOptions,
-      handleSchoolYearChange,
-      handleSemesterChange,
     ]
   );
 
@@ -1083,75 +1088,139 @@ export default function Accounts() {
         sectionLabel="WORKSPACE"
         navItems={ADVISER_NAV_ITEMS}
         headerTitle="Officer Access Management"
-        headerSubtitle={`${departmentName} · ${activeTermLabel}`}
+        headerSubtitle="Department officer credential provisioning and term handover governance"
         headerCenter={headerSelectors}
-        footerTagline="Oversight, made simple. Monitor your department. Officers cover 1st Semester, 2nd Semester, and Summer."
+        footerTagline="Oversight, made simple. Monitor your department. Officers cover 1st Semester and 2nd Semester."
       >
-        <div className="space-y-5">
-          {/* Page Header Row */}
-          <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
-            <div>
-              <h1 className="text-[22px] font-bold tracking-tight text-gray-900">
-                Officer Access Management
-              </h1>
-              <p className="text-[13px] text-gray-500 mt-0.5">
-                Each department officer covers the full academic year
-                (1st Semester, 2nd Semester, and Summer). Inactivate outgoing
-                officer accounts at year end and create new officer accounts
-                while keeping student accounts intact.
-              </p>
+        <div className="space-y-6">
+          {/* INSTITUTIONAL BANNER HEADER */}
+          <div className="rounded-2xl border border-[#C5D9CE] bg-[#F7FAF8] p-5 sm:p-6 shadow-2xs">
+            <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4 border-b border-[#DCE8E0] pb-4">
+              <div>
+                <p className="text-[11px] font-bold tracking-wider uppercase text-[#1D4B2C]">
+                  DIVINE WORD COLLEGE OF CALAPAN · {departmentName.toUpperCase()}
+                </p>
+                <h1 className="text-2xl sm:text-[26px] font-bold tracking-tight text-gray-900 mt-1">
+                  Officer Access Management
+                </h1>
+                <p className="text-xs text-gray-600 mt-1">
+                  Provision department officer credentials for{' '}
+                  <span className="font-semibold text-gray-900">
+                    {activeTermLabel}
+                  </span>{' '}
+                  and close outgoing accounts at academic year end while keeping student accounts intact.
+                </p>
+              </div>
+
+              <div className="flex flex-col sm:items-end gap-1.5 shrink-0">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => loadOfficerAccounts(true)}
+                    disabled={loading || refreshing}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-gray-200 bg-white hover:bg-[#F2F7F4] hover:border-[#C6DFCF] hover:text-[#1D4B2C] text-xs font-semibold text-gray-700 transition-colors disabled:opacity-50 cursor-pointer"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${loading || refreshing ? 'animate-spin' : ''
+                        }`}
+                    />
+                    <span>Sync Data</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={loading || isCreateDisabledForActiveYear}
+                    onClick={openCreateOfficerModal}
+                    title={
+                      !targetAcademicYearForCreation
+                        ? 'No active academic year available'
+                        : existingActiveOfficerForAcademicYear
+                          ? `Academic Year ${formatDisplaySchoolYear(
+                            targetAcademicYearForCreation
+                          )} already has an active officer account`
+                          : `Create officer account for A.Y. ${formatDisplaySchoolYear(
+                            targetAcademicYearForCreation
+                          )} (1st Sem, 2nd Sem)`
+                    }
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-[#1D4B2C] hover:bg-[#153921] text-white transition-colors shadow-2xs disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-[#1D4B2C] cursor-pointer"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    <span>Create Officer Account</span>
+                  </button>
+                </div>
+
+                {!loading &&
+                  targetAcademicYearForCreation &&
+                  existingActiveOfficerForAcademicYear && (
+                    <span className="text-[11px] font-medium text-gray-500">
+                      A.Y.{' '}
+                      {formatDisplaySchoolYear(targetAcademicYearForCreation)}{' '}
+                      already has an active officer account
+                    </span>
+                  )}
+              </div>
             </div>
 
-            <div className="flex flex-col sm:items-end gap-1 self-start">
-              <button
-                type="button"
-                disabled={loading || isCreateDisabledForActiveYear}
-                onClick={openCreateOfficerModal}
-                title={
-                  isCreateDisabledForActiveYear
-                    ? `School Year ${formatDisplaySY(
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-4 text-xs">
+              <div className="rounded-xl bg-white border border-gray-200/80 px-3.5 py-2.5 flex items-center justify-between gap-2">
+                <div>
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                    Academic Year
+                  </p>
+                  <p className="font-bold text-gray-900 mt-0.5">
+                    {targetAcademicYearForCreation
+                      ? `A.Y. ${formatDisplaySchoolYear(
                         targetAcademicYearForCreation
-                      )} already has an active officer account`
-                    : `Create officer account for SY ${formatDisplaySY(
-                        targetAcademicYearForCreation
-                      )} (1st Sem, 2nd Sem, Summer)`
-                }
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-[12px] font-semibold bg-[#1D4B2C] hover:bg-[#0A400C] text-white transition-colors shadow-xs disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-[#1D4B2C]"
-              >
-                <UserPlus className="w-3.5 h-3.5" />
-                Create Officer Account
-              </button>
+                      )} · 1st & 2nd Semester`
+                      : 'No active academic year set'}
+                  </p>
+                </div>
+                {!loading && existingActiveOfficerForAcademicYear ? (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10.5px] font-semibold bg-[#E1EFE6] text-[#1D4B2C] border border-[#C5D9CE]">
+                    <ShieldCheck className="w-3 h-3" />
+                    1 active officer assigned
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10.5px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                    <AlertCircle className="w-3 h-3" />
+                    {targetAcademicYearForCreation
+                      ? 'No active academic year'
+                      : 'Awaiting active academic year'}
+                  </span>
+                )}
+              </div>
 
-              {!loading && isCreateDisabledForActiveYear && (
-                <span className="text-[11px] font-medium text-gray-500">
-                  SY {formatDisplaySY(targetAcademicYearForCreation)} already has
-                  an active officer account
-                </span>
-              )}
+              <div className="rounded-xl bg-white border border-gray-200/80 px-3.5 py-2.5">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                  Last Synced
+                </p>
+                <p className="font-semibold text-gray-700 mt-0.5 tabular-nums">
+                  {syncedTimestampText}
+                </p>
+              </div>
             </div>
           </div>
 
-          {/* Feedback Banner */}
+          {/* FEEDBACK BANNER */}
           {bannerNotice && (
             <div
-              className={`flex items-center justify-between gap-3 px-4 py-2.5 rounded-2xl border text-[12.5px] ${
-                bannerNotice.type === 'success'
-                  ? 'bg-[#F2F7F4] border-[#C5D9CE] text-[#0A400C]'
-                  : 'bg-[#FEF2F2] border-[#FECACA] text-[#991B1B]'
-              }`}
+              className={`flex items-center justify-between gap-3 px-4 py-3 rounded-xl border text-xs font-medium ${bannerNotice.type === 'success'
+                  ? 'bg-[#E1EFE6] border-[#C5D9CE] text-[#1D4B2C]'
+                  : 'bg-red-50 border-red-200 text-red-700'
+                }`}
             >
               <div className="flex items-center gap-2">
                 {bannerNotice.type === 'success' ? (
                   <CheckCircle2 className="w-4 h-4 shrink-0 text-[#1D4B2C]" />
                 ) : (
-                  <AlertCircle className="w-4 h-4 shrink-0 text-[#DC2626]" />
+                  <AlertCircle className="w-4 h-4 shrink-0 text-red-600" />
                 )}
                 <span>{bannerNotice.text}</span>
               </div>
               <button
                 type="button"
                 onClick={() => setBannerNotice(null)}
-                className="text-current opacity-70 hover:opacity-100"
+                className="p-1 hover:opacity-75 cursor-pointer"
                 aria-label="Dismiss notification"
               >
                 <X className="w-3.5 h-3.5" />
@@ -1159,23 +1228,25 @@ export default function Accounts() {
             </div>
           )}
 
-          {/* Newly Created Officer Credential Handoff Card */}
+          {/* NEWLY CREATED OFFICER CREDENTIAL HANDOFF CARD */}
           {issuedCredentials && (
-            <div className="rounded-2xl border border-[#C5D9CE] bg-[#F2F7F4] p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div className="rounded-2xl border border-[#C5D9CE] bg-[#F7FAF8] p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 shadow-2xs">
               <div className="space-y-1">
-                <div className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0A400C]">
-                  <KeyRound className="w-3.5 h-3.5 text-[#1D4B2C]" />
+                <div className="inline-flex items-center gap-1.5 text-xs font-bold text-[#1D4B2C]">
+                  <KeyRound className="w-3.5 h-3.5" />
                   <span>
-                    New Officer Credentials Ready for Handoff — Name:{' '}
+                    New Officer Credentials Ready for Handoff —{' '}
                     {issuedCredentials.fullname}
                   </span>
                 </div>
-                <p className="text-[12px] text-gray-700 font-mono">
-                  ID Number: {issuedCredentials.dwcc_id_number} · DWCC Email:{' '}
+                <p className="text-xs text-gray-700 font-mono">
+                  ID: {issuedCredentials.dwcc_id_number} · Email:{' '}
                   {issuedCredentials.email} · Password:{' '}
                   {issuedCredentials.password} · A.Y.:{' '}
-                  {formatDisplaySY(issuedCredentials.academic_year || '')} ·
-                  Covers: 1st Sem, 2nd Sem &amp; Summer
+                  {formatDisplaySchoolYear(
+                    issuedCredentials.academic_year || ''
+                  )}{' '}
+                  (1st &amp; 2nd Sem)
                 </p>
               </div>
 
@@ -1183,7 +1254,7 @@ export default function Accounts() {
                 <button
                   type="button"
                   onClick={handleCopyCredentials}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-[#C5D9CE] text-[12px] font-semibold text-[#1D4B2C] hover:bg-[#E1EFE6] transition-colors"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-[#C5D9CE] text-xs font-semibold text-[#1D4B2C] hover:bg-[#E1EFE6] transition-colors cursor-pointer"
                 >
                   {copiedCreds ? (
                     <>
@@ -1200,7 +1271,7 @@ export default function Accounts() {
                 <button
                   type="button"
                   onClick={() => setIssuedCredentials(null)}
-                  className="p-1.5 rounded-lg text-gray-500 hover:bg-white/70"
+                  className="p-1.5 rounded-lg text-gray-500 hover:bg-white/70 cursor-pointer"
                   aria-label="Close credential summary"
                 >
                   <X className="w-4 h-4" />
@@ -1209,241 +1280,277 @@ export default function Accounts() {
             </div>
           )}
 
-          {/* Top Two KPI Summary Cards */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div className="bg-white rounded-2xl border border-[#DCE6DF] p-5 flex flex-col justify-between shadow-2xs">
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <p className="text-[12.5px] font-medium text-gray-500">
-                    Active Officer Accounts
-                  </p>
-                  <p className="text-[28px] font-bold text-gray-900 leading-tight mt-1.5">
-                    {loading ? '—' : counts.activeCount}
-                  </p>
-                </div>
-                <div className="w-9 h-9 rounded-xl border border-[#DCE6DF] bg-[#F2F7F4] flex items-center justify-center text-[#1D4B2C] shrink-0">
-                  <Users className="w-4 h-4" />
-                </div>
+          {/* 3-CARD KPI SUMMARY STRIP */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {/* Card 1: Active Officer Accounts */}
+            <button
+              type="button"
+              onClick={() => {
+                setStatusFilter((prev) =>
+                  prev === 'active' ? 'all' : 'active'
+                );
+                setCurrentPage(1);
+              }}
+              className={`text-left rounded-2xl border p-5 shadow-2xs transition-colors flex items-start justify-between gap-3 cursor-pointer ${statusFilter === 'active'
+                  ? 'border-[#1D4B2C] bg-[#F7FAF8]'
+                  : 'border-gray-200/90 bg-white hover:border-[#1D4B2C]/50'
+                }`}
+            >
+              <div>
+                <p className="text-xs font-medium text-gray-500">
+                  Active officer accounts
+                </p>
+                <p className="text-2xl sm:text-[28px] font-bold text-gray-900 mt-1.5 tabular-nums">
+                  {loading ? '—' : counts.activeCount}
+                </p>
+                <p className="text-[11px] text-[#1D4B2C] font-medium mt-1">
+                  Full SY (1st &amp; 2nd Semester)
+                </p>
               </div>
+              <div className="w-9 h-9 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center shrink-0">
+                <UserCheck className="w-4 h-4" />
+              </div>
+            </button>
 
-              <div className="mt-4 pt-3 border-t border-[#EAF2ED] flex items-center justify-between gap-2">
-                <span className="text-[11.5px] text-gray-500">
-                  Full SY (1st, 2nd &amp; Summer)
-                </span>
-                <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-[#E1EFE6] text-[#1D4B2C] border border-[#C5D9CE]">
-                  Active credentials
-                </span>
+            {/* Card 2: Closed / Past Term Officer Accounts */}
+            <button
+              type="button"
+              onClick={() => {
+                setStatusFilter((prev) =>
+                  prev === 'closed' ? 'all' : 'closed'
+                );
+                setCurrentPage(1);
+              }}
+              className={`text-left rounded-2xl border p-5 shadow-2xs transition-colors flex items-start justify-between gap-3 cursor-pointer ${statusFilter === 'closed'
+                  ? 'border-[#1D4B2C] bg-[#F7FAF8]'
+                  : 'border-gray-200/90 bg-white hover:border-[#1D4B2C]/50'
+                }`}
+            >
+              <div>
+                <p className="text-xs font-medium text-gray-500">
+                  Closed / past term accounts
+                </p>
+                <p className="text-2xl sm:text-[28px] font-bold text-gray-900 mt-1.5 tabular-nums">
+                  {loading ? '—' : counts.closedCount}
+                </p>
+                <p className="text-[11px] text-gray-400 mt-1">
+                  Preserved across all term filters
+                </p>
               </div>
-            </div>
+              <div className="w-9 h-9 rounded-xl bg-gray-100 text-gray-600 flex items-center justify-center shrink-0">
+                <UserX className="w-4 h-4" />
+              </div>
+            </button>
 
-            <div className="bg-white rounded-2xl border border-[#DCE6DF] p-5 flex flex-col justify-between shadow-2xs">
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <p className="text-[12.5px] font-medium text-gray-500">
-                    Inactive / Past Term Officer Accounts
-                  </p>
-                  <p className="text-[28px] font-bold text-gray-900 leading-tight mt-1.5">
-                    {loading ? '—' : counts.inactiveCount}
-                  </p>
-                </div>
-                <div className="w-9 h-9 rounded-xl border border-[#DCE6DF] bg-[#F2F7F4] flex items-center justify-center text-[#1D4B2C] shrink-0">
-                  <UserX className="w-4 h-4" />
-                </div>
+            {/* Card 3: Total Officer Accounts in View */}
+            <button
+              type="button"
+              onClick={() => {
+                setStatusFilter('all');
+                setCurrentPage(1);
+              }}
+              className={`text-left rounded-2xl border p-5 shadow-2xs transition-colors flex items-start justify-between gap-3 cursor-pointer ${statusFilter === 'all'
+                  ? 'border-[#1D4B2C] bg-[#F7FAF8]'
+                  : 'border-gray-200/90 bg-white hover:border-[#1D4B2C]/50'
+                }`}
+            >
+              <div>
+                <p className="text-xs font-medium text-gray-500">
+                  Officer accounts in view
+                </p>
+                <p className="text-2xl sm:text-[28px] font-bold text-gray-900 mt-1.5 tabular-nums">
+                  {loading ? '—' : counts.totalOfficers}
+                </p>
+                <p className="text-[11px] text-[#1D4B2C] font-medium mt-1 truncate">
+                  {departmentCode} directory
+                </p>
               </div>
-
-              <div className="mt-4 pt-3 border-t border-[#EAF2ED] flex items-center justify-between gap-2">
-                <span className="text-[11.5px] text-gray-500 truncate">
-                  {departmentName} · Unaffected by term filter
-                </span>
-                <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-[#F2F7F4] text-gray-600 border border-[#DCE6DF] shrink-0">
-                  {counts.totalOfficers} officer accounts in view
-                </span>
+              <div className="w-9 h-9 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center shrink-0">
+                <Users className="w-4 h-4" />
               </div>
-            </div>
+            </button>
           </div>
 
-          {/* Main Officer Accounts Card */}
-          <div className="bg-white rounded-2xl border border-[#DCE6DF] overflow-hidden shadow-2xs">
-            <div className="p-5 pb-4 space-y-4">
+          {/* MAIN OFFICER ACCOUNTS TABLE CARD */}
+          <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-5">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-gray-100 pb-4">
               <div>
-                <h2 className="text-[15px] font-bold text-gray-900">
-                  Department officer accounts
+                <h2 className="text-base font-bold text-gray-900">
+                  Department Officer Accounts
                 </h2>
-                <p className="text-[12px] text-gray-500 mt-0.5">
-                  School years run August–July and officers cover the full
-                  academic year (1st Semester, 2nd Semester, and Summer).
-                  Inactive accounts remain visible across term filters and cannot
-                  be reactivated once inactivated.
+                <p className="text-xs text-gray-500 mt-1">
+                  Officers cover the full academic year (1st Semester and 2nd Semester). Closed accounts remain visible across term filters and cannot be reactivated.
                 </p>
               </div>
 
-              <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
-                <div className="relative w-full lg:max-w-[330px]">
-                  <Search className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type="text"
-                    value={searchQuery}
-                    onChange={(e) => {
-                      setSearchQuery(e.target.value);
-                      setCurrentPage(1);
-                    }}
-                    placeholder="Search by name, email, ID number, or SY"
-                    className="w-full pl-8.5 pr-3 py-1.5 text-[12.5px] rounded-xl border border-[#DCE6DF] bg-white text-gray-900 placeholder:text-gray-400 focus:outline-none focus:border-[#1D4B2C]"
-                  />
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setStatusFilter('all');
-                      setCurrentPage(1);
-                    }}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[12px] font-semibold transition-colors border ${
-                      statusFilter === 'all'
-                        ? 'bg-[#E1EFE6] border-[#C5D9CE] text-[#1D4B2C]'
-                        : 'bg-white border-[#DCE6DF] text-gray-600 hover:bg-[#F2F7F4]'
+              {/* Filter Pills */}
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStatusFilter('all');
+                    setCurrentPage(1);
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors border cursor-pointer ${statusFilter === 'all'
+                      ? 'bg-[#E1EFE6] border-[#C5D9CE] text-[#1D4B2C]'
+                      : 'bg-white border-gray-200 text-gray-600 hover:bg-[#F2F7F4]'
                     }`}
-                  >
-                    <span>All Officers</span>
-                    <span
-                      className={`px-1.5 rounded-full text-[10.5px] font-bold ${
-                        statusFilter === 'all'
-                          ? 'bg-white text-[#1D4B2C]'
-                          : 'bg-[#F2F7F4] text-gray-600'
+                >
+                  <span>All Officers</span>
+                  <span
+                    className={`px-1.5 rounded-full text-[10.5px] font-bold tabular-nums ${statusFilter === 'all'
+                        ? 'bg-white text-[#1D4B2C]'
+                        : 'bg-gray-100 text-gray-600'
                       }`}
-                    >
-                      {counts.totalOfficers}
-                    </span>
-                  </button>
+                  >
+                    {counts.totalOfficers}
+                  </span>
+                </button>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setStatusFilter('active');
-                      setCurrentPage(1);
-                    }}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[12px] font-semibold transition-colors border ${
-                      statusFilter === 'active'
-                        ? 'bg-[#E1EFE6] border-[#C5D9CE] text-[#1D4B2C]'
-                        : 'bg-white border-[#DCE6DF] text-gray-600 hover:bg-[#F2F7F4]'
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStatusFilter('active');
+                    setCurrentPage(1);
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors border cursor-pointer ${statusFilter === 'active'
+                      ? 'bg-[#E1EFE6] border-[#C5D9CE] text-[#1D4B2C]'
+                      : 'bg-white border-gray-200 text-gray-600 hover:bg-[#F2F7F4]'
                     }`}
-                  >
-                    <span>Active</span>
-                    <span
-                      className={`px-1.5 rounded-full text-[10.5px] font-bold ${
-                        statusFilter === 'active'
-                          ? 'bg-white text-[#1D4B2C]'
-                          : 'bg-[#F2F7F4] text-gray-600'
+                >
+                  <span>Active</span>
+                  <span
+                    className={`px-1.5 rounded-full text-[10.5px] font-bold tabular-nums ${statusFilter === 'active'
+                        ? 'bg-white text-[#1D4B2C]'
+                        : 'bg-gray-100 text-gray-600'
                       }`}
-                    >
-                      {counts.activeCount}
-                    </span>
-                  </button>
+                  >
+                    {counts.activeCount}
+                  </span>
+                </button>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setStatusFilter('inactive');
-                      setCurrentPage(1);
-                    }}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[12px] font-semibold transition-colors border ${
-                      statusFilter === 'inactive'
-                        ? 'bg-[#E1EFE6] border-[#C5D9CE] text-[#1D4B2C]'
-                        : 'bg-white border-[#DCE6DF] text-gray-600 hover:bg-[#F2F7F4]'
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStatusFilter('closed');
+                    setCurrentPage(1);
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors border cursor-pointer ${statusFilter === 'closed'
+                      ? 'bg-[#E1EFE6] border-[#C5D9CE] text-[#1D4B2C]'
+                      : 'bg-white border-gray-200 text-gray-600 hover:bg-[#F2F7F4]'
                     }`}
-                  >
-                    <span>Inactive</span>
-                    <span
-                      className={`px-1.5 rounded-full text-[10.5px] font-bold ${
-                        statusFilter === 'inactive'
-                          ? 'bg-white text-[#1D4B2C]'
-                          : 'bg-[#F2F7F4] text-gray-600'
+                >
+                  <span>Closed</span>
+                  <span
+                    className={`px-1.5 rounded-full text-[10.5px] font-bold tabular-nums ${statusFilter === 'closed'
+                        ? 'bg-white text-[#1D4B2C]'
+                        : 'bg-gray-100 text-gray-600'
                       }`}
-                    >
-                      {counts.inactiveCount}
-                    </span>
-                  </button>
-                </div>
+                  >
+                    {counts.closedCount}
+                  </span>
+                </button>
               </div>
             </div>
 
-            <div className="overflow-x-auto border-t border-[#DCE6DF]">
-              <table className="w-full text-left border-collapse">
+            {/* Search Toolbar */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="relative w-full sm:max-w-sm">
+                <Search className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    setCurrentPage(1);
+                  }}
+                  placeholder="Search by name, email, ID number, or SY..."
+                  className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-gray-200 bg-white text-gray-800 placeholder:text-gray-400 focus:outline-none focus:border-[#1D4B2C]"
+                />
+              </div>
+
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setCurrentPage(1);
+                  }}
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-gray-500 hover:text-[#1D4B2C] self-start sm:self-auto cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>Clear Search</span>
+                </button>
+              )}
+            </div>
+
+            {/* Table Container */}
+            <div className="overflow-x-auto border border-gray-200/90 rounded-xl shadow-2xs">
+              <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="bg-[#F2F7F4] border-b border-[#DCE6DF] text-[10.5px] font-semibold uppercase tracking-wider text-gray-500">
-                    <th className="py-2.5 px-5">
+                  <tr className="bg-[#EEF5F0] border-b border-[#D5E4DA] text-[10px] font-bold uppercase tracking-wider text-[#1D4B2C]">
+                    <th className="py-3.5 px-4">
                       <button
                         type="button"
                         onClick={() => handleToggleSort('dwcc_id_number')}
-                        className="inline-flex items-center uppercase hover:text-gray-900"
+                        className="inline-flex items-center uppercase hover:opacity-80 cursor-pointer"
                       >
-                        ID NUMBER
+                        ID Number
                         {renderSortIcon('dwcc_id_number')}
                       </button>
                     </th>
-                    <th className="py-2.5 px-4">
+                    <th className="py-3.5 px-3.5">
                       <button
                         type="button"
                         onClick={() => handleToggleSort('fullname')}
-                        className="inline-flex items-center uppercase hover:text-gray-900"
+                        className="inline-flex items-center uppercase hover:opacity-80 cursor-pointer"
                       >
-                        NAME &amp; DWCC EMAIL
+                        Name &amp; DWCC Email
                         {renderSortIcon('fullname')}
                       </button>
                     </th>
-                    <th className="py-2.5 px-4">
+                    <th className="py-3.5 px-3.5">
                       <button
                         type="button"
                         onClick={() => handleToggleSort('created_school_year')}
-                        className="inline-flex items-center uppercase hover:text-gray-900"
+                        className="inline-flex items-center uppercase hover:opacity-80 cursor-pointer"
                       >
-                        ACADEMIC YEAR &amp; COVERAGE
+                        Academic Year &amp; Coverage
                         {renderSortIcon('created_school_year')}
                       </button>
                     </th>
-                    <th className="py-2.5 px-4">
-                      <button
-                        type="button"
-                        onClick={() => handleToggleSort('year_section')}
-                        className="inline-flex items-center uppercase hover:text-gray-900"
-                      >
-                        YEAR &amp; SECTION
-                        {renderSortIcon('year_section')}
-                      </button>
-                    </th>
-                    <th className="py-2.5 px-4">
+                    <th className="py-3.5 px-3.5">
                       <button
                         type="button"
                         onClick={() => handleToggleSort('created_at')}
-                        className="inline-flex items-center uppercase hover:text-gray-900"
+                        className="inline-flex items-center uppercase hover:opacity-80 cursor-pointer"
                       >
-                        CREATED
+                        Created
                         {renderSortIcon('created_at')}
                       </button>
                     </th>
-                    <th className="py-2.5 px-4">
+                    <th className="py-3.5 px-3.5">
                       <button
                         type="button"
                         onClick={() => handleToggleSort('account_status')}
-                        className="inline-flex items-center uppercase hover:text-gray-900"
+                        className="inline-flex items-center uppercase hover:opacity-80 cursor-pointer"
                       >
-                        ACCOUNT STATUS
+                        Account Status
                         {renderSortIcon('account_status')}
                       </button>
                     </th>
-                    <th className="py-2.5 px-5 text-right uppercase">
-                      TERM HANDOVER ACTION
+                    <th className="py-3.5 px-4 text-right uppercase">
+                      Term Handover Action
                     </th>
                   </tr>
                 </thead>
 
-                <tbody className="divide-y divide-[#EAF2ED] text-[12.5px]">
+                <tbody className="divide-y divide-gray-100 bg-white">
                   {loading ? (
                     <tr>
                       <td
-                        colSpan={7}
-                        className="py-10 px-5 text-center text-gray-500"
+                        colSpan={6}
+                        className="py-10 px-4 text-center text-gray-400"
                       >
                         Loading officer accounts...
                       </td>
@@ -1451,8 +1558,8 @@ export default function Accounts() {
                   ) : errorMsg ? (
                     <tr>
                       <td
-                        colSpan={7}
-                        className="py-10 px-5 text-center text-[#B91C1C]"
+                        colSpan={6}
+                        className="py-10 px-4 text-center text-red-700"
                       >
                         {errorMsg}
                       </td>
@@ -1460,54 +1567,59 @@ export default function Accounts() {
                   ) : paginatedOfficers.length === 0 ? (
                     <tr>
                       <td
-                        colSpan={7}
-                        className="py-10 px-5 text-center text-gray-500"
+                        colSpan={6}
+                        className="py-10 px-4 text-center text-gray-400"
                       >
                         No officer accounts found for this filter. Click
                         &ldquo;Create Officer Account&rdquo; to provision an
-                        account covering 1st Semester, 2nd Semester, and Summer.
+                        account covering 1st Semester and 2nd Semester.
                       </td>
                     </tr>
                   ) : (
-                    paginatedOfficers.map((officer) => {
+                    paginatedOfficers.map((officer, idx) => {
                       const isBusy = busyUserId === officer.user_id;
                       const createdDateLabel = officer.created_ts
                         ? new Date(officer.created_ts).toLocaleDateString(
-                            'en-US',
-                            {
-                              month: 'short',
-                              day: 'numeric',
-                              year: 'numeric',
-                            }
-                          )
+                          'en-US',
+                          {
+                            month: 'short',
+                            day: 'numeric',
+                            year: 'numeric',
+                          }
+                        )
                         : '—';
 
                       return (
                         <tr
                           key={officer.user_id}
-                          className="hover:bg-[#F2F7F4]/60 transition-colors"
+                          className={`transition-colors hover:bg-[#F2F7F4]/80 ${idx % 2 === 1 ? 'bg-[#FAFDFB]' : 'bg-white'
+                            }`}
                         >
-                          <td className="py-3 px-5 font-mono text-[12px] text-gray-500 whitespace-nowrap">
-                            {officer.dwcc_id_number}
+                          <td className="py-3.5 px-4 whitespace-nowrap">
+                            <span className="inline-block px-2 py-0.5 rounded bg-[#E1EFE6]/70 text-[#1D4B2C] font-mono text-[10.5px] font-semibold">
+                              {officer.dwcc_id_number}
+                            </span>
                           </td>
 
-                          <td className="py-3 px-4">
+                          <td className="py-3.5 px-3.5">
                             <div className="font-bold text-gray-900">
                               {officer.fullname}
                             </div>
-                            <div className="text-[11px] text-gray-400 font-mono">
+                            <div className="text-[11px] text-gray-500 font-mono mt-0.5">
                               {officer.email}
                             </div>
                           </td>
 
-                          <td className="py-3 px-4 whitespace-nowrap">
+                          <td className="py-3.5 px-3.5 whitespace-nowrap">
                             {officer.created_school_year ? (
                               <div className="space-y-1">
-                                <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-[#F2F7F4] text-[#1D4B2C] border border-[#DCE6DF]">
-                                  {formatDisplaySY(officer.created_school_year)}
+                                <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10.5px] font-semibold bg-[#F2F7F4] text-[#1D4B2C] border border-[#DCE6DF]">
+                                  {formatDisplaySchoolYear(
+                                    officer.created_school_year
+                                  )}
                                 </span>
-                                <div className="text-[10.5px] text-gray-500">
-                                  1st Sem · 2nd Sem · Summer
+                                <div className="text-[10.5px] text-gray-400">
+                                  1st Sem · 2nd Sem
                                 </div>
                               </div>
                             ) : (
@@ -1515,47 +1627,41 @@ export default function Accounts() {
                             )}
                           </td>
 
-                          <td className="py-3 px-4 text-gray-500 whitespace-nowrap">
-                            {officer.year_and_section}
-                          </td>
-
-                          <td className="py-3 px-4 text-gray-500 whitespace-nowrap tabular-nums">
+                          <td className="py-3.5 px-3.5 text-gray-600 whitespace-nowrap tabular-nums">
                             {createdDateLabel}
                           </td>
 
-                          <td className="py-3 px-4 whitespace-nowrap">
+                          <td className="py-3.5 px-3.5 whitespace-nowrap">
                             {officer.is_active ? (
-                              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-[#E1EFE6] text-[#1D4B2C] border border-[#C5D9CE]">
+                              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10.5px] font-semibold bg-[#E1EFE6] text-[#1D4B2C] border border-[#C5D9CE]">
                                 <ShieldCheck className="w-3 h-3" />
                                 Active Officer
                               </span>
                             ) : (
-                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-[#F4F7F5] text-gray-600 border border-[#DCE6DF]">
-                                Inactive (Term Ended)
+                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10.5px] font-semibold bg-gray-100 text-gray-600 border border-gray-200">
+                                Closed (Term Ended)
                               </span>
                             )}
                           </td>
 
-                          <td className="py-3 px-5 text-right whitespace-nowrap">
+                          <td className="py-3.5 px-4 text-right whitespace-nowrap">
                             {officer.is_active ? (
                               <button
                                 type="button"
                                 disabled={isBusy}
                                 onClick={() => openStatusConfirmModal(officer)}
-                                className="inline-flex items-center justify-center gap-1.5 min-w-[144px] px-3 py-1.5 rounded-xl text-[11.5px] font-semibold bg-white hover:bg-[#FEF2F2] text-[#B91C1C] border border-[#FECACA] transition-colors disabled:opacity-50"
+                                className="inline-flex items-center justify-center gap-1.5 min-w-[144px] px-3 py-1.5 rounded-xl text-[11px] font-semibold bg-white hover:bg-red-50 text-red-700 border border-red-200 transition-colors disabled:opacity-50 cursor-pointer"
                               >
                                 <UserX className="w-3.5 h-3.5" />
-                                {isBusy
-                                  ? 'Inactivating...'
-                                  : 'Inactivate Account'}
+                                {isBusy ? 'Closing...' : 'Close Account'}
                               </button>
                             ) : (
                               <span
-                                title="Inactive officer accounts cannot be reactivated"
-                                className="inline-flex items-center justify-center gap-1.5 min-w-[144px] px-3 py-1.5 rounded-xl text-[11.5px] font-medium bg-[#F4F7F5] text-gray-400 border border-[#DCE6DF] cursor-not-allowed select-none"
+                                title="Closed officer accounts cannot be reactivated"
+                                className="inline-flex items-center justify-center gap-1.5 min-w-[144px] px-3 py-1.5 rounded-xl text-[11px] font-medium bg-gray-100 text-gray-400 border border-gray-200 cursor-not-allowed select-none"
                               >
                                 <Lock className="w-3 h-3" />
-                                Permanently Inactive
+                                Permanently Closed
                               </span>
                             )}
                           </td>
@@ -1568,11 +1674,18 @@ export default function Accounts() {
             </div>
 
             {/* Pagination Footer */}
-            <div className="px-5 py-3 border-t border-[#DCE6DF] bg-white flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 text-[11.5px] text-gray-500">
-              <div className="flex flex-wrap items-center gap-3">
+            <div className="pt-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 text-xs text-gray-500">
+              <div className="flex flex-wrap items-center gap-3 tabular-nums">
                 <span>
-                  Showing {showingStart}–{showingEnd} of{' '}
-                  {filteredAndSortedOfficers.length} officer accounts
+                  Showing{' '}
+                  <span className="font-semibold text-gray-800">
+                    {showingStart}–{showingEnd}
+                  </span>{' '}
+                  of{' '}
+                  <span className="font-semibold text-gray-800">
+                    {filteredAndSortedOfficers.length}
+                  </span>{' '}
+                  officer accounts
                 </span>
 
                 <label className="inline-flex items-center gap-1.5">
@@ -1582,7 +1695,7 @@ export default function Accounts() {
                       setPageSize(Number(e.target.value));
                       setCurrentPage(1);
                     }}
-                    className="px-2 py-1 rounded-lg border border-[#DCE6DF] bg-white text-[11.5px] font-semibold text-gray-800 focus:outline-none focus:border-[#1D4B2C]"
+                    className="px-2.5 py-1.5 rounded-xl border border-gray-200 bg-white text-xs font-semibold text-gray-700 focus:outline-none focus:border-[#1D4B2C] cursor-pointer"
                   >
                     <option value={8}>8 per page</option>
                     <option value={15}>15 per page</option>
@@ -1596,7 +1709,7 @@ export default function Accounts() {
                   type="button"
                   disabled={safePage <= 1}
                   onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#DCE6DF] bg-white text-gray-800 hover:bg-[#F2F7F4] disabled:opacity-40 disabled:pointer-events-none"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-gray-200 bg-white text-xs font-semibold text-gray-700 hover:bg-[#F2F7F4] hover:border-[#C6DFCF] hover:text-[#1D4B2C] disabled:opacity-45 disabled:pointer-events-none cursor-pointer"
                 >
                   <ChevronLeft className="w-3.5 h-3.5" />
                   Previous
@@ -1607,11 +1720,10 @@ export default function Accounts() {
                     key={pageNum}
                     type="button"
                     onClick={() => setCurrentPage(pageNum)}
-                    className={`min-w-[28px] h-7 px-2 rounded-lg text-[11.5px] font-semibold transition-colors ${
-                      pageNum === safePage
+                    className={`w-8 h-8 rounded-xl text-xs font-bold transition-colors cursor-pointer tabular-nums ${pageNum === safePage
                         ? 'bg-[#1D4B2C] text-white'
-                        : 'border border-[#DCE6DF] bg-white text-gray-800 hover:bg-[#F2F7F4]'
-                    }`}
+                        : 'border border-gray-200 bg-white text-gray-700 hover:bg-[#F2F7F4] hover:border-[#C6DFCF] hover:text-[#1D4B2C]'
+                      }`}
                   >
                     {pageNum}
                   </button>
@@ -1623,7 +1735,7 @@ export default function Accounts() {
                   onClick={() =>
                     setCurrentPage((p) => Math.min(totalPages, p + 1))
                   }
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#DCE6DF] bg-white text-gray-800 hover:bg-[#F2F7F4] disabled:opacity-40 disabled:pointer-events-none"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-gray-200 bg-white text-xs font-semibold text-gray-700 hover:bg-[#F2F7F4] hover:border-[#C6DFCF] hover:text-[#1D4B2C] disabled:opacity-45 disabled:pointer-events-none cursor-pointer"
                 >
                   Next
                   <ChevronRight className="w-3.5 h-3.5" />
@@ -1632,45 +1744,41 @@ export default function Accounts() {
             </div>
 
             {/* Officer Term Handoff Callout Strip */}
-            <div className="mx-5 mb-5 px-4 py-3 rounded-xl bg-[#F2F7F4] border border-[#C5D9CE] flex items-center gap-2.5 text-[11.5px] text-[#0A400C]">
+            <div className="px-4 py-3 rounded-xl bg-[#F7FAF8] border border-[#DCE8E0] flex items-center gap-2.5 text-xs text-[#1D4B2C]">
               <Info className="w-4 h-4 text-[#1D4B2C] shrink-0" />
               <span>
                 <strong className="font-bold">Full academic year coverage:</strong>{' '}
                 Only one active officer account is permitted per academic year,
-                covering 1st Semester, 2nd Semester, and Summer. Once
-                inactivated, an officer account cannot be reactivated; create a
+                covering 1st Semester and 2nd Semester. Once
+                closed, an officer account cannot be reactivated; create a
                 new officer account for the incoming officer while keeping student
                 accounts separate.
               </span>
             </div>
-          </div>
+          </section>
         </div>
       </SidebarLayout>
 
-      {/* Inactivate Officer Confirmation Modal */}
+      {/* Closed Officer Confirmation Modal */}
       {statusTargetOfficer && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-[1px] p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="adviser-status-modal-title"
         >
-          <div className="w-full max-w-[460px] rounded-2xl border border-gray-200/90 bg-white p-6 shadow-xl">
-            <div className="flex items-start justify-between gap-4">
+          <div className="w-full max-w-[460px] rounded-2xl border border-gray-200 bg-white shadow-xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-[#DCE8E0] bg-[#F7FAF8] flex items-start justify-between gap-4">
               <div>
+                <p className="text-[11px] font-mono font-bold text-[#1D4B2C]">
+                  {statusTargetOfficer.dwcc_id_number || 'OFFICER ACCOUNT'}
+                </p>
                 <h3
                   id="adviser-status-modal-title"
-                  className="text-lg font-bold tracking-tight text-gray-900"
+                  className="text-base font-bold tracking-tight text-gray-900 mt-0.5"
                 >
-                  Inactivate officer account?
+                  Close officer account?
                 </h3>
-                <p className="text-xs text-gray-400 mt-0.5">
-                  {statusTargetOfficer.fullname || '—'}
-                  {statusTargetOfficer.dwcc_id_number &&
-                  statusTargetOfficer.dwcc_id_number !== '—'
-                    ? ` - ${statusTargetOfficer.dwcc_id_number}`
-                    : ''}
-                </p>
               </div>
 
               <button
@@ -1678,45 +1786,53 @@ export default function Accounts() {
                 onClick={closeStatusConfirmModal}
                 disabled={isTogglingTarget}
                 aria-label="Close modal"
-                className="rounded-lg p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-600 disabled:opacity-45 transition"
+                className="rounded-lg p-1.5 text-gray-400 hover:bg-gray-100 hover:text-gray-700 disabled:opacity-45 transition cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <p className="mt-4 text-xs sm:text-[13px] leading-relaxed text-gray-600">
-              This will permanently mark the officer account as inactive and
-              revoke active officer access across 1st Semester, 2nd Semester, and
-              Summer. Inactive accounts cannot be reactivated later, though
-              historical department records and certificates are preserved.
-            </p>
+            <div className="p-6">
+              <p className="text-xs leading-relaxed text-gray-600">
+                This will permanently mark{' '}
+                <span className="font-bold text-gray-900">
+                  {statusTargetOfficer.fullname || 'this officer'}
+                </span>{' '}
+                as <span className="font-semibold text-red-700">Closed</span>{' '}
+                and revoke active officer access across 1st Semester and 2nd
+                Semester. Closed accounts cannot be reactivated later, though
+                historical department records and certificates are preserved.
+              </p>
 
-            <div className="mt-4 rounded-xl border border-gray-200/80 bg-[#f6f8f7] px-3.5 py-2.5 text-xs text-gray-500">
-              Department: {departmentName} ({departmentCode}) · Term:{' '}
-              {activeTermLabel}
-            </div>
+              <div className="mt-4 rounded-xl border border-gray-200/80 bg-[#FAFDFB] px-3.5 py-2.5 text-xs text-gray-600">
+                <span className="font-semibold text-gray-800">Department:</span>{' '}
+                {departmentName} ({departmentCode}) ·{' '}
+                <span className="font-semibold text-gray-800">Term:</span>{' '}
+                {activeTermLabel}
+              </div>
 
-            <div className="mt-6 flex items-center justify-end gap-2.5">
-              <button
-                type="button"
-                onClick={closeStatusConfirmModal}
-                disabled={isTogglingTarget}
-                className="rounded-lg border border-gray-200 bg-white px-4 py-2 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-45 transition"
-              >
-                Cancel
-              </button>
+              <div className="mt-6 pt-3 border-t border-gray-100 flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={closeStatusConfirmModal}
+                  disabled={isTogglingTarget}
+                  className="rounded-xl border border-gray-200 bg-white px-4 py-2 text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-45 transition cursor-pointer"
+                >
+                  Cancel
+                </button>
 
-              <button
-                type="button"
-                onClick={handleConfirmToggleOfficerStatus}
-                disabled={isTogglingTarget}
-                className="inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-medium text-white bg-[#c53b2b] hover:bg-[#a93022] disabled:opacity-50 transition"
-              >
-                {isTogglingTarget && (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                )}
-                <span>Inactivate account</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmToggleOfficerStatus}
+                  disabled={isTogglingTarget}
+                  className="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 transition cursor-pointer"
+                >
+                  {isTogglingTarget && (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  )}
+                  <span>Close Account</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -1724,26 +1840,28 @@ export default function Accounts() {
 
       {/* Create Officer Account Modal */}
       {createModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
-          <div className="w-full max-w-md rounded-2xl bg-white border border-[#DCE6DF] shadow-xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-[#DCE6DF] flex items-center justify-between">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-[1px] p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white border border-gray-200 shadow-xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-[#DCE8E0] bg-[#F7FAF8] flex items-start justify-between gap-3">
               <div>
-                <h3 className="text-[15px] font-bold text-gray-900">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-[#1D4B2C]">
+                  {departmentCode} · A.Y.{' '}
+                  {formatDisplaySchoolYear(
+                    newOfficerForm.academic_year || targetAcademicYearForCreation
+                  )}
+                </p>
+                <h3 className="text-base font-bold text-gray-900 mt-0.5">
                   Create Officer Account
                 </h3>
-                <p className="text-[12px] text-gray-500 mt-0.5">
+                <p className="text-xs text-gray-500 mt-0.5">
                   Provision a new active officer account under {departmentName}{' '}
-                  for Active A.Y.{' '}
-                  {formatDisplaySY(
-                    newOfficerForm.academic_year || targetAcademicYearForCreation
-                  )}{' '}
-                  (covering 1st Semester, 2nd Semester, and Summer).
+                  (covering 1st Semester and 2nd Semester).
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => !creatingAccount && setCreateModalOpen(false)}
-                className="p-1 rounded-lg text-gray-500 hover:bg-[#F2F7F4]"
+                className="p-1.5 rounded-lg text-gray-400 hover:bg-gray-100 hover:text-gray-700 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1751,23 +1869,23 @@ export default function Accounts() {
 
             <form
               onSubmit={handleCreateOfficerAccount}
-              className="p-5 space-y-3.5"
+              className="p-6 space-y-3.5"
             >
               {formError && (
-                <div className="px-3 py-2 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-[12px] text-[#991B1B]">
+                <div className="px-3.5 py-2.5 rounded-xl bg-red-50 border border-red-200 text-xs font-medium text-red-700">
                   {formError}
                 </div>
               )}
 
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="block text-[12px] font-semibold text-gray-900">
+                  <label className="block text-xs font-semibold text-gray-700">
                     ID Number *
                   </label>
                   <button
                     type="button"
                     onClick={handleRegenerateDwccId}
-                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#1D4B2C] hover:text-[#0A400C]"
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#1D4B2C] hover:text-[#153921] cursor-pointer"
                     title="Generate next Officer ID Number"
                   >
                     <RefreshCw className="h-3 w-3" />
@@ -1780,7 +1898,7 @@ export default function Accounts() {
                   readOnly
                   value={newOfficerForm.dwcc_id_number}
                   placeholder={`OFF-${departmentCode || 'GEN'}-001`}
-                  className="w-full px-3 py-2 rounded-xl border border-[#C5D9CE] bg-[#F2F7F4]/70 text-[#0A400C] font-semibold font-mono text-[12.5px] cursor-not-allowed focus:outline-none"
+                  className="w-full px-3.5 py-2 rounded-xl border border-[#C5D9CE] bg-[#F7FAF8] text-[#1D4B2C] font-semibold font-mono text-xs cursor-not-allowed focus:outline-none"
                 />
                 <p className="text-[11px] text-gray-400 mt-1">
                   Format: OFF-{departmentCode || 'GEN'}-(Number)
@@ -1788,7 +1906,7 @@ export default function Accounts() {
               </div>
 
               <div>
-                <label className="block text-[12px] font-semibold text-gray-900 mb-1">
+                <label className="block text-xs font-semibold text-gray-700 mb-1">
                   Name *
                 </label>
                 <input
@@ -1802,12 +1920,12 @@ export default function Accounts() {
                     }))
                   }
                   placeholder="Enter officer full name"
-                  className="w-full px-3 py-2 rounded-xl border border-[#DCE6DF] text-[12.5px] focus:outline-none focus:border-[#1D4B2C]"
+                  className="w-full px-3.5 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C]"
                 />
               </div>
 
               <div>
-                <label className="block text-[12px] font-semibold text-gray-900 mb-1">
+                <label className="block text-xs font-semibold text-gray-700 mb-1">
                   DWCC Email *
                 </label>
                 <input
@@ -1821,27 +1939,27 @@ export default function Accounts() {
                     }))
                   }
                   placeholder="e.g., officer.sit@dwcc.edu.ph"
-                  className="w-full px-3 py-2 rounded-xl border border-[#DCE6DF] text-[12.5px] focus:outline-none focus:border-[#1D4B2C]"
+                  className="w-full px-3.5 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C]"
                 />
               </div>
 
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="block text-[12px] font-semibold text-gray-900">
+                  <label className="block text-xs font-semibold text-gray-700">
                     Password *
                   </label>
                   <div className="flex items-center gap-2.5">
                     <button
                       type="button"
                       onClick={() => setShowPassword((prev) => !prev)}
-                      className="text-[11px] font-medium text-gray-500 hover:text-gray-800"
+                      className="text-[11px] font-medium text-gray-500 hover:text-gray-800 cursor-pointer"
                     >
                       {showPassword ? 'Hide' : 'Show'}
                     </button>
                     <button
                       type="button"
                       onClick={handleRegeneratePassword}
-                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#1D4B2C] hover:text-[#0A400C]"
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#1D4B2C] hover:text-[#153921] cursor-pointer"
                       title="Generate a new initial password"
                     >
                       <RefreshCw className="h-3 w-3" />
@@ -1861,12 +1979,12 @@ export default function Accounts() {
                     }))
                   }
                   placeholder="Enter initial password (8+ chars)"
-                  className="w-full px-3 py-2 rounded-xl border border-[#DCE6DF] font-mono text-[12.5px] focus:outline-none focus:border-[#1D4B2C]"
+                  className="w-full px-3.5 py-2 rounded-xl border border-gray-200 font-mono text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C]"
                 />
               </div>
 
               <div>
-                <label className="block text-[12px] font-semibold text-gray-900 mb-1">
+                <label className="block text-xs font-semibold text-gray-700 mb-1">
                   Academic Year (Active)
                 </label>
                 <input
@@ -1874,32 +1992,31 @@ export default function Accounts() {
                   readOnly
                   disabled
                   value={
-                    formatDisplaySY(
+                    formatDisplaySchoolYear(
                       newOfficerForm.academic_year ||
-                        targetAcademicYearForCreation
+                      targetAcademicYearForCreation
                     ) || '—'
                   }
-                  className="w-full px-3 py-2 rounded-xl border border-[#DCE6DF] bg-[#F4F7F5] text-gray-700 font-medium text-[12.5px] cursor-not-allowed focus:outline-none"
+                  className="w-full px-3.5 py-2 rounded-xl border border-gray-200 bg-gray-50 text-gray-700 font-medium text-xs cursor-not-allowed focus:outline-none"
                 />
                 <p className="text-[11px] text-gray-400 mt-1">
-                  Locked to active academic year · Covers 1st Semester, 2nd
-                  Semester, and Summer.
+                  Covers 1st Semester and 2nd Semester.
                 </p>
               </div>
 
-              <div className="pt-2 flex items-center justify-end gap-2">
+              <div className="pt-3 border-t border-gray-100 flex items-center justify-end gap-2.5">
                 <button
                   type="button"
                   disabled={creatingAccount}
                   onClick={() => setCreateModalOpen(false)}
-                  className="px-3.5 py-1.5 rounded-xl border border-[#DCE6DF] text-[12px] font-semibold text-gray-600 hover:bg-[#F2F7F4]"
+                  className="px-4 py-2 rounded-xl border border-gray-200 text-xs font-semibold text-gray-700 hover:bg-gray-50 cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={creatingAccount || isCreateDisabledForActiveYear}
-                  className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-[#1D4B2C] hover:bg-[#0A400C] text-white text-[12px] font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                 >
                   <UserPlus className="w-3.5 h-3.5" />
                   {creatingAccount ? 'Creating...' : 'Create Officer Account'}

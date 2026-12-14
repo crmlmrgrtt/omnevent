@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   Calendar,
   Award,
@@ -6,17 +7,46 @@ import {
   CheckCircle2,
   X,
   Receipt,
+  Coins,
   CreditCard,
+  Clock,
+  MapPin,
+  Users,
+  Tag,
+  AlertCircle,
+  Sparkles,
+  Sun,
+  Lock,
+  ArrowRight,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 
-export const STUDENT_NAV_ITEMS = [
+export const ALL_STUDENT_NAV_ITEMS = [
   { label: 'Events', to: '/students/events', icon: Calendar },
   { label: 'Evaluations', to: '/students/evaluations', icon: ClipboardCheck },
   { label: 'Certificates', to: '/students/certificates', icon: Award },
+  { label: 'Fines & Ledger', to: '/students/fines', icon: Coins },
 ];
+
+export const INACTIVE_STUDENT_NAV_ITEMS = ALL_STUDENT_NAV_ITEMS.filter((item) =>
+  ['/students/certificates', '/students/fines'].includes(item.to)
+);
+
+export const STUDENT_NAV_ITEMS = ALL_STUDENT_NAV_ITEMS;
+
+function isStudentAccountInactive(profile) {
+  const roleName = String(
+    profile?.role_name ?? profile?.roles?.role_name ?? 'student'
+  )
+    .trim()
+    .toLowerCase();
+  const status = String(profile?.account_status ?? '')
+    .trim()
+    .toLowerCase();
+  return roleName.includes('student') && status === 'inactive';
+}
 
 function formatTime12h(timeStr) {
   if (!timeStr) return '';
@@ -27,6 +57,20 @@ function formatTime12h(timeStr) {
   const suffix = h >= 12 ? 'PM' : 'AM';
   const hour12 = h % 12 === 0 ? 12 : h % 12;
   return `${hour12}:${m} ${suffix}`;
+}
+
+function parseDeadlineDate(value, endOfDayForDateOnly = true) {
+  if (!value) return null;
+  const str = String(value).trim();
+  const dateOnlyMatch = str.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (dateOnlyMatch) {
+    const [, y, m, d] = dateOnlyMatch.map(Number);
+    return endOfDayForDateOnly
+      ? new Date(y, m - 1, d, 23, 59, 59, 999)
+      : new Date(y, m - 1, d, 0, 0, 0, 0);
+  }
+  const dt = new Date(str);
+  return Number.isNaN(dt.getTime()) ? null : dt;
 }
 
 function formatDateDisplay(value) {
@@ -52,8 +96,8 @@ function formatDateDisplay(value) {
 
 function formatShortDate(value) {
   if (!value) return '';
-  const dt = new Date(value);
-  if (Number.isNaN(dt.getTime())) return '';
+  const dt = parseDeadlineDate(value, true);
+  if (!dt) return '';
   return dt.toLocaleDateString('en-US', {
     month: 'short',
     day: 'numeric',
@@ -82,12 +126,85 @@ function fileToBase64(file) {
   });
 }
 
+function parseStudentYearLevel(rawCourseOrYear = '') {
+  const match = String(rawCourseOrYear || '').match(
+    /\b([1-6])\b|[-–—\s]([1-6])[A-Za-z0-9]*$/
+  );
+  const raw = match?.[1] || match?.[2] || '';
+  return raw ? Number(raw) : null;
+}
+
+function getEventRequirementStatusForStudent(ev, profile) {
+  const reqType = String(ev?.requirement_type || 'Optional').trim() || 'Optional';
+  if (reqType === 'Optional') {
+    return {
+      isRequired: false,
+      isYearRestricted: false,
+      targetYear: null,
+      label: 'Optional',
+    };
+  }
+
+  const sameDept =
+    Boolean(profile?.department_id) &&
+    Number(ev?.organizing_department_id) === Number(profile.department_id);
+
+  if (!sameDept) {
+    return {
+      isRequired: false,
+      isYearRestricted: false,
+      targetYear: null,
+      label: 'Optional',
+    };
+  }
+
+  if (reqType === 'Department Required') {
+    return {
+      isRequired: true,
+      isYearRestricted: false,
+      targetYear: null,
+      label: 'Required · Department',
+    };
+  }
+
+  if (reqType === 'Year Level Required') {
+    const targetYear = Number(ev?.required_year_level || 0) || null;
+    const studentYear = parseStudentYearLevel(
+      profile?.course_and_year ??
+        profile?.program_year ??
+        profile?.year_level ??
+        profile?.yearLevel ??
+        ''
+    );
+    const matchesYear = Boolean(
+      targetYear && studentYear && Number(targetYear) === Number(studentYear)
+    );
+    return {
+      isRequired: matchesYear,
+      isYearRestricted: Boolean(targetYear && !matchesYear),
+      targetYear,
+      label: targetYear
+        ? matchesYear
+          ? `Required · Year ${targetYear}`
+          : `Year ${targetYear} Only`
+        : 'Year Level Required',
+    };
+  }
+
+  return {
+    isRequired: false,
+    isYearRestricted: false,
+    targetYear: null,
+    label: reqType,
+  };
+}
+
 function getApprovedClearance(ev) {
   const clearances = Array.isArray(ev?.facility_clearances)
     ? ev.facility_clearances
     : ev?.facility_clearances
-    ? [ev.facility_clearances]
-    : [];
+      ? [ev.facility_clearances]
+      : [];
 
   return (
     clearances.find((c) => c.clearance_status === 'Approved') ||
@@ -96,29 +213,69 @@ function getApprovedClearance(ev) {
   );
 }
 
-function isEventClosed(ev, now = new Date()) {
+function getRemainingSlots(ev) {
+  const explicitRemaining = ev?.remaining_slots ?? ev?.remainingSlots;
+  if (
+    explicitRemaining !== undefined &&
+    explicitRemaining !== null &&
+    explicitRemaining !== ''
+  ) {
+    const parsedRem = Number(explicitRemaining);
+    if (Number.isFinite(parsedRem) && parsedRem >= 0) {
+      return parsedRem;
+    }
+  }
+
+  const maxCap = Number(
+    ev?.max_registration_limit ?? ev?.maxRegistrationLimit ?? 0
+  );
+  if (!Number.isFinite(maxCap) || maxCap <= 0) {
+    return null;
+  }
+
+  const explicitCount =
+    ev?.active_registrations_count ??
+    ev?.registered_count ??
+    ev?.registeredCount;
+  if (
+    explicitCount !== undefined &&
+    explicitCount !== null &&
+    explicitCount !== ''
+  ) {
+    const parsedCount = Number(explicitCount);
+    if (Number.isFinite(parsedCount) && parsedCount >= 0) {
+      return Math.max(0, maxCap - parsedCount);
+    }
+  }
+
+  const regs = Array.isArray(ev?.event_registrations)
+    ? ev.event_registrations
+    : Array.isArray(ev?.registrations)
+      ? ev.registrations
+      : [];
+
+  const activeCount = regs.filter((r) => {
+    const status = String(r?.registration_status || '').trim().toLowerCase();
+    return status !== 'cancelled' && status !== 'payment rejected';
+  }).length;
+
+  return Math.max(0, maxCap - activeCount);
+}
+
+function isEventEnded(ev, now = new Date()) {
   if (!ev) return false;
 
-  const statusText = String(ev.approval_status || ev.status || '')
+  const statusText = String(
+    ev.event_status || ev.approval_status || ev.status || ''
+  )
     .trim()
     .toLowerCase();
-  if (
-    ['closed', 'completed', 'ended', 'cancelled', 'archived'].includes(
-      statusText
-    )
-  ) {
+  if (['completed', 'ended', 'cancelled', 'archived'].includes(statusText)) {
     return true;
   }
 
   if (ev.is_closed === true || ev.isClosed === true) {
     return true;
-  }
-
-  if (ev.registration_deadline) {
-    const deadlineDt = new Date(ev.registration_deadline);
-    if (!Number.isNaN(deadlineDt.getTime()) && deadlineDt < now) {
-      return true;
-    }
   }
 
   const clearance = getApprovedClearance(ev);
@@ -150,8 +307,84 @@ function isEventClosed(ev, now = new Date()) {
   return false;
 }
 
+function getRegistrationState(ev, now = new Date(), slotsLeft = null) {
+  if (!ev) {
+    return {
+      isOpen: false,
+      label: 'Registration closed',
+      reason: 'closed',
+    };
+  }
+
+  const statusText = String(
+    ev.event_status || ev.approval_status || ev.status || ''
+  )
+    .trim()
+    .toLowerCase();
+  if (
+    ['closed', 'completed', 'ended', 'cancelled', 'archived'].includes(
+      statusText
+    ) ||
+    ev.is_closed === true ||
+    ev.isClosed === true ||
+    isEventEnded(ev, now)
+  ) {
+    return {
+      isOpen: false,
+      label: 'Registration closed',
+      reason: 'closed',
+    };
+  }
+
+  const deadlineDt = parseDeadlineDate(ev.registration_deadline, true);
+  const deadlinePassed = Boolean(deadlineDt && deadlineDt < now);
+  const isFull = slotsLeft !== null && slotsLeft <= 0;
+
+  const regStatusRaw = String(ev.registration_status || '')
+    .trim()
+    .toLowerCase();
+
+  if (regStatusRaw === 'not yet open') {
+    return {
+      isOpen: false,
+      label: 'Not yet open',
+      reason: 'not_yet_open',
+    };
+  }
+
+  if (regStatusRaw === 'full' || isFull) {
+    return {
+      isOpen: false,
+      label: 'Registration full',
+      reason: 'full',
+    };
+  }
+
+  if (regStatusRaw === 'closed' || deadlinePassed) {
+    return {
+      isOpen: false,
+      label: 'Registration closed',
+      reason: 'closed',
+    };
+  }
+
+  return {
+    isOpen: true,
+    label: 'Open',
+    reason: 'open',
+  };
+}
+
 function getEventScheduleAndVenue(ev) {
   const approvedClearance = getApprovedClearance(ev);
+  const modalityLower = String(ev?.modality ?? ev?.event_modality ?? '')
+    .trim()
+    .toLowerCase();
+  const isOnline =
+    modalityLower === 'online' ||
+    modalityLower === 'virtual' ||
+    modalityLower.includes('online') ||
+    modalityLower.includes('virtual');
 
   const venueObj = approvedClearance?.venues
     ? Array.isArray(approvedClearance.venues)
@@ -159,27 +392,40 @@ function getEventScheduleAndVenue(ev) {
       : approvedClearance.venues
     : null;
 
-  const scheduleLabel = approvedClearance?.event_date
-    ? `${formatDateDisplay(approvedClearance.event_date)}${
-        approvedClearance.start_time
-          ? ` · ${formatTime12h(approvedClearance.start_time)}${
-              approvedClearance.end_time
-                ? ` – ${formatTime12h(approvedClearance.end_time)}`
-                : ''
-            }`
-          : ''
-      }`
-    : ev?.registration_deadline
-    ? `Closes ${formatDateDisplay(ev.registration_deadline)}`
-    : 'Schedule TBA';
+  const dateText = approvedClearance?.event_date
+    ? formatDateDisplay(approvedClearance.event_date)
+    : ev?.event_date
+      ? formatDateDisplay(ev.event_date)
+      : ev?.proposed_event_date
+        ? formatDateDisplay(ev.proposed_event_date)
+        : 'Date TBA';
+
+  const startTime = approvedClearance?.start_time || ev?.start_time || '';
+  const endTime = approvedClearance?.end_time || ev?.end_time || '';
+  const timeRangeText = startTime
+    ? `${formatTime12h(startTime)}${endTime ? ` – ${formatTime12h(endTime)}` : ''}`
+    : '';
+
+  const scheduleLabel =
+    approvedClearance?.event_date || ev?.event_date
+      ? `${dateText}${timeRangeText ? ` · ${timeRangeText}` : ''}`
+      : ev?.registration_deadline
+        ? `Closes ${formatDateDisplay(ev.registration_deadline)}`
+        : 'Schedule TBA';
 
   const venueLabel =
     venueObj?.venue_name ||
-    (/\[Modality:\s*Online\]/i.test(ev?.description || '')
-      ? 'Online Session'
-      : 'DWCC Campus Venue');
+    ev?.venue_name ||
+    (isOnline ? 'Online Session' : 'DWCC Campus Venue');
 
-  return { scheduleLabel, venueLabel };
+  return {
+    scheduleLabel,
+    dateText,
+    timeRangeText,
+    venueLabel,
+    isOnline,
+    clearanceStatus: approvedClearance?.clearance_status || null,
+  };
 }
 
 function getRegistrationBadgeStyle(status) {
@@ -195,14 +441,30 @@ function getRegistrationBadgeStyle(status) {
 
 export default function BrowseEvents() {
   const { profile } = useAuth();
-  const [activeTab, setActiveTab] = useState('available'); // 'available' | 'registrations'
+  const isInactiveStudent = useMemo(
+    () => isStudentAccountInactive(profile),
+    [profile]
+  );
+  const navItems = useMemo(
+    () =>
+      isInactiveStudent ? INACTIVE_STUDENT_NAV_ITEMS : ALL_STUDENT_NAV_ITEMS,
+    [isInactiveStudent]
+  );
+
+  const [activeTab, setActiveTab] = useState('available');
   const [availableEvents, setAvailableEvents] = useState([]);
   const [registrations, setRegistrations] = useState([]);
+  const [isVacation, setIsVacation] = useState(false);
+  const [vacationMessage, setVacationMessage] = useState('');
+  const [activeAcademicYear, setActiveAcademicYear] = useState(null);
   const [loadingEvents, setLoadingEvents] = useState(true);
   const [registeringId, setRegisteringId] = useState(null);
   const [cancellingRegId, setCancellingRegId] = useState(null);
   const [feedback, setFeedback] = useState(null);
   const [notifRefreshKey, setNotifRefreshKey] = useState(0);
+
+  // Event details modal state
+  const [selectedEventDetail, setSelectedEventDetail] = useState(null);
 
   // Paid event modal state
   const [pendingPaidEvent, setPendingPaidEvent] = useState(null);
@@ -213,34 +475,66 @@ export default function BrowseEvents() {
 
   const fetchEventsAndRegistrations = useCallback(async () => {
     if (!profile?.user_id) return;
+    if (isInactiveStudent) {
+      setAvailableEvents([]);
+      setRegistrations([]);
+      setLoadingEvents(false);
+      return;
+    }
+
     setLoadingEvents(true);
 
     try {
       const payload = await callProxy('getStudentEventsAndRegistrations', {
         userId: profile.user_id,
         departmentId: profile.department_id,
+        _ts: Date.now(),
       });
 
-      const rawEvents = Array.isArray(payload?.events) ? payload.events : [];
-      const myRegs = Array.isArray(payload?.registrations)
-        ? payload.registrations
+      const sourceObj =
+        payload?.data && typeof payload.data === 'object'
+          ? payload.data
+          : payload;
+
+      const vacationFlag = Boolean(
+        sourceObj?.is_vacation ||
+          ('active_academic_year' in (sourceObj || {}) &&
+            !sourceObj?.active_academic_year)
+      );
+
+      setIsVacation(vacationFlag);
+      setActiveAcademicYear(sourceObj?.active_academic_year ?? null);
+      setVacationMessage(
+        String(sourceObj?.vacation_message || '').trim() ||
+          'There is currently no active academic year or term in session. Campus and departmental events are paused for the academic break / vacation and will appear once the new term opens.'
+      );
+
+      const rawEvents = Array.isArray(sourceObj?.events)
+        ? sourceObj.events
+        : [];
+      const myRegs = Array.isArray(sourceObj?.registrations)
+        ? sourceObj.registrations
         : [];
 
-      // Enforce published status & audience scope on client as well
-      const eligiblePublished = rawEvents.filter((ev) => {
-        const isPublished =
-          String(ev?.approval_status || '').trim() === 'Published';
-        const scope = String(ev?.audience_scope || '').trim().toLowerCase();
-        const isOpenToAll =
-          scope === 'open to all dwcc' ||
-          scope === 'campus-wide' ||
-          scope === 'all';
-        const isSameDept =
-          profile?.department_id &&
-          Number(ev?.organizing_department_id) === Number(profile.department_id);
+      const eligiblePublished = vacationFlag
+        ? []
+        : rawEvents.filter((ev) => {
+            const statusVal = String(
+              ev?.event_status ?? ev?.approval_status ?? ''
+            ).trim();
+            const isPublished = statusVal === 'Published';
+            const scope = String(ev?.audience_scope || '').trim().toLowerCase();
+            const isOpenToAll =
+              scope === 'open to all dwcc' ||
+              scope === 'campus-wide' ||
+              scope === 'all';
+            const isSameDept =
+              profile?.department_id &&
+              Number(ev?.organizing_department_id) ===
+                Number(profile.department_id);
 
-        return isPublished && (isOpenToAll || isSameDept);
-      });
+            return isPublished && (isOpenToAll || isSameDept);
+          });
 
       setAvailableEvents(eligiblePublished);
       setRegistrations(myRegs);
@@ -252,7 +546,7 @@ export default function BrowseEvents() {
     } finally {
       setLoadingEvents(false);
     }
-  }, [profile?.user_id, profile?.department_id]);
+  }, [profile?.user_id, profile?.department_id, isInactiveStudent]);
 
   useEffect(() => {
     fetchEventsAndRegistrations();
@@ -264,7 +558,11 @@ export default function BrowseEvents() {
       const statusLower = String(reg?.registration_status || '')
         .trim()
         .toLowerCase();
-      if (statusLower !== 'cancelled' && !map.has(String(reg.event_id))) {
+      if (
+        statusLower !== 'cancelled' &&
+        statusLower !== 'payment rejected' &&
+        !map.has(String(reg.event_id))
+      ) {
         map.set(String(reg.event_id), reg);
       }
     });
@@ -272,7 +570,9 @@ export default function BrowseEvents() {
   }, [registrations]);
 
   const submitRegistration = async (ev, paymentDetails = {}) => {
-    if (!profile?.user_id || !ev?.event_id) return;
+    if (!profile?.user_id || !ev?.event_id || isVacation || isInactiveStudent) {
+      return;
+    }
     setRegisteringId(ev.event_id);
     setFeedback(null);
     setModalError('');
@@ -288,8 +588,9 @@ export default function BrowseEvents() {
         receiptFilePath: paymentDetails.receiptFilePath || null,
       });
 
+      const createdReg = res?.data?.registration ?? res?.registration ?? res;
       const isPendingPayment =
-        res?.registration_status === 'Pending Payment Verification';
+        createdReg?.registration_status === 'Pending Payment Verification';
 
       setFeedback({
         type: 'success',
@@ -300,6 +601,7 @@ export default function BrowseEvents() {
 
       setNotifRefreshKey((k) => k + 1);
       setPendingPaidEvent(null);
+      setSelectedEventDetail(null);
       setPaymentReferenceNo('');
       setReceiptFile(null);
       setReceiptFilePath('');
@@ -317,10 +619,38 @@ export default function BrowseEvents() {
   };
 
   const handleRegisterClick = async (ev) => {
+    if (isInactiveStudent) {
+      setFeedback({
+        type: 'error',
+        text: 'Your account is Inactive. Only Certificates and Fines & Ledger are available.',
+      });
+      return;
+    }
+
+    if (isVacation) {
+      setFeedback({
+        type: 'error',
+        text: 'Event registration is unavailable during the academic break / vacation.',
+      });
+      return;
+    }
+
+    const reqInfo = getEventRequirementStatusForStudent(ev, profile);
+    if (reqInfo.isYearRestricted) {
+      setFeedback({
+        type: 'error',
+        text: reqInfo.targetYear
+          ? `This event is required for Year ${reqInfo.targetYear} students.`
+          : 'This event is restricted to a specific year level.',
+      });
+      return;
+    }
+
     const fee = Number(ev?.registration_fee ?? ev?.registrationFee ?? 0);
     const isPaid = Boolean(ev?.is_paid_event ?? ev?.isPaidEvent) || fee > 0;
 
     if (isPaid) {
+      setSelectedEventDetail(null);
       setPendingPaidEvent({ ...ev, feeAmount: fee });
       setPaymentReferenceNo('');
       setReceiptFile(null);
@@ -333,10 +663,11 @@ export default function BrowseEvents() {
   };
 
   const handleCancelRegistration = async (reg) => {
+    if (isInactiveStudent) return;
     const regKey = reg?.registration_id ?? reg?.event_id;
     if (!profile?.user_id || !regKey) return;
 
-    if (reg.isPastEvent || isEventClosed(reg.event)) {
+    if (reg.isPastEvent || isEventEnded(reg.event)) {
       setFeedback({
         type: 'error',
         text: 'This event is already closed. Registration can no longer be cancelled.',
@@ -379,7 +710,7 @@ export default function BrowseEvents() {
 
   const handlePaidModalSubmit = async (e) => {
     e.preventDefault();
-    if (!pendingPaidEvent) return;
+    if (!pendingPaidEvent || isInactiveStudent) return;
 
     const cleanRef = paymentReferenceNo.trim();
 
@@ -437,24 +768,208 @@ export default function BrowseEvents() {
     setReceiptFilePath(file.name);
   };
 
+  const openEventDetailsFromCard = (e, ev) => {
+    if (isInactiveStudent) return;
+    if (e.target.closest('button, a, input, select, textarea')) return;
+    setSelectedEventDetail(ev);
+  };
+
+  // Derived data for Event Details Modal
+  const detailMeta = useMemo(() => {
+    if (!selectedEventDetail || isInactiveStudent) return null;
+    const ev = selectedEventDetail;
+    const slotsLeft = getRemainingSlots(ev);
+    const now = new Date();
+    const regState = getRegistrationState(ev, now, slotsLeft);
+    const reqInfo = getEventRequirementStatusForStudent(ev, profile);
+    const myReg = activeRegistrationByEventId.get(String(ev.event_id));
+    const fee = Number(ev?.registration_fee ?? ev?.registrationFee ?? 0);
+    const isPaid = Boolean(ev?.is_paid_event ?? ev?.isPaidEvent) || fee > 0;
+    const schedule = getEventScheduleAndVenue(ev);
+    const maxCap = Number(ev?.max_registration_limit ?? 0);
+    const regCount = Number(
+      ev?.registered_count ??
+        (Array.isArray(ev?.event_registrations)
+          ? ev.event_registrations.filter((r) => {
+              const s = String(r?.registration_status || '')
+                .trim()
+                .toLowerCase();
+              return s !== 'cancelled' && s !== 'payment rejected';
+            }).length
+          : 0)
+    );
+
+    return {
+      ev,
+      slotsLeft,
+      regState,
+      reqInfo,
+      myReg,
+      fee,
+      isPaid,
+      schedule,
+      maxCap,
+      regCount,
+    };
+  }, [selectedEventDetail, profile, activeRegistrationByEventId, isInactiveStudent]);
+
+  if (isInactiveStudent) {
+    return (
+      <SidebarLayout
+        key={notifRefreshKey}
+        portalLabel="DWCC STUDENT PORTAL"
+        navItems={navItems}
+      >
+        <div className="space-y-6">
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+            <div>
+              <p className="text-[11px] font-bold tracking-wider uppercase text-amber-800">
+                INACTIVE ACCOUNT · LIMITED ACCESS
+              </p>
+              <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900 mt-1">
+                Student Dashboard
+              </h1>
+              <p className="text-xs text-gray-500 mt-1">
+                Your account status is currently Inactive. Only your Certificates
+                and Fines &amp; Ledger are available.
+              </p>
+            </div>
+
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200/80 self-start sm:self-auto">
+              <Lock className="w-3.5 h-3.5 text-amber-700" />
+              <span>Account Status: Inactive</span>
+            </span>
+          </div>
+
+          <div className="rounded-2xl border border-amber-200/90 bg-amber-50/70 p-4 sm:p-5 flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+            <div className="space-y-1 text-xs text-amber-950">
+              <p className="font-bold">
+                Events, Registrations, and Evaluations are unavailable while
+                Inactive
+              </p>
+              <p className="text-amber-900/90 leading-relaxed">
+                You can still view and download your previously issued
+                certificates and check your fines &amp; ledger records below.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+            <Link
+              to="/students/certificates"
+              className="rounded-2xl border border-gray-200 bg-white p-6 hover:border-[#1D4B2C]/40 hover:shadow-md transition-all flex flex-col justify-between gap-5 group"
+            >
+              <div className="flex items-start justify-between gap-4">
+                <div className="w-11 h-11 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center">
+                  <Award className="w-5 h-5" />
+                </div>
+                <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-[#E1EFE6] text-[#1D4B2C]">
+                  Available
+                </span>
+              </div>
+
+              <div className="space-y-1">
+                <h2 className="text-base font-bold text-gray-900 group-hover:text-[#1D4B2C] transition-colors">
+                  My Certificates
+                </h2>
+                <p className="text-xs text-gray-500 leading-relaxed">
+                  View and download certificates earned from attended events.
+                </p>
+              </div>
+
+              <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#1D4B2C]">
+                <span>Open Certificates</span>
+                <ArrowRight className="w-4 h-4 group-hover:translate-x-0.5 transition-transform" />
+              </div>
+            </Link>
+
+            <Link
+              to="/students/fines"
+              className="rounded-2xl border border-gray-200 bg-white p-6 hover:border-[#1D4B2C]/40 hover:shadow-md transition-all flex flex-col justify-between gap-5 group"
+            >
+              <div className="flex items-start justify-between gap-4">
+                <div className="w-11 h-11 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center">
+                  <Coins className="w-5 h-5" />
+                </div>
+                <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-[#E1EFE6] text-[#1D4B2C]">
+                  Available
+                </span>
+              </div>
+
+              <div className="space-y-1">
+                <h2 className="text-base font-bold text-gray-900 group-hover:text-[#1D4B2C] transition-colors">
+                  Fines &amp; Ledger
+                </h2>
+                <p className="text-xs text-gray-500 leading-relaxed">
+                  Review your required event attendance records, fines, and
+                  settlement status.
+                </p>
+              </div>
+
+              <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#1D4B2C]">
+                <span>Open Fines &amp; Ledger</span>
+                <ArrowRight className="w-4 h-4 group-hover:translate-x-0.5 transition-transform" />
+              </div>
+            </Link>
+          </div>
+        </div>
+      </SidebarLayout>
+    );
+  }
+
   return (
     <SidebarLayout
       key={notifRefreshKey}
       portalLabel="DWCC STUDENT PORTAL"
-      navItems={STUDENT_NAV_ITEMS}
+      navItems={navItems}
     >
       <div className="space-y-6">
         {/* Hero Header */}
-        <div>
-          <p className="text-[11px] font-bold tracking-wider uppercase text-[#1D4B2C]">
-            EVENTS
-          </p>
-          <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900 mt-1">
-            Discover what’s happening
-          </h1>
-          <p className="text-xs text-gray-500 mt-1">
-            Find your next campus experience and track all past and current registrations.
-          </p>
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+          <div>
+            <p className="text-[11px] font-bold tracking-wider uppercase text-[#1D4B2C]">
+              EVENTS
+            </p>
+            <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900 mt-1">
+              Discover what’s happening
+            </h1>
+            <p className="text-xs text-gray-500 mt-1">
+              Click any event to view complete details, or track all past and
+              current registrations.
+            </p>
+          </div>
+
+          {!loadingEvents && (
+            <span
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11px] font-semibold self-start sm:self-auto ${
+                isVacation
+                  ? 'bg-amber-50 text-amber-800 border border-amber-200/80'
+                  : 'bg-[#E1EFE6] text-[#1D4B2C] border border-[#C6DFCF]'
+              }`}
+            >
+              {isVacation ? (
+                <>
+                  <Sun className="w-3.5 h-3.5 text-amber-600" />
+                  <span>Academic Break / Vacation</span>
+                </>
+              ) : (
+                <>
+                  <Calendar className="w-3.5 h-3.5 text-[#1D4B2C]" />
+                  <span>
+                    {[
+                      activeAcademicYear?.school_year
+                        ? `AY ${activeAcademicYear.school_year}`
+                        : null,
+                      activeAcademicYear?.active_semester || null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+                </>
+              )}
+            </span>
+          )}
         </div>
 
         {/* Underline Tabs */}
@@ -468,7 +983,7 @@ export default function BrowseEvents() {
                 : 'border-transparent text-gray-500 hover:text-gray-900'
             }`}
           >
-            Available Events ({availableEvents.length})
+            Available Events ({isVacation ? 0 : availableEvents.length})
           </button>
           <button
             type="button"
@@ -501,14 +1016,18 @@ export default function BrowseEvents() {
         <div className="flex items-center justify-between pt-1">
           <h2 className="text-sm font-bold text-gray-900">
             {activeTab === 'available'
-              ? 'Published events available to you'
+              ? isVacation
+                ? 'Term status'
+                : 'Published events available to you'
               : 'All past & current registrations'}
           </h2>
           <span className="text-xs text-gray-400">
             {activeTab === 'available'
-              ? `${availableEvents.length} ${
-                  availableEvents.length === 1 ? 'event' : 'events'
-                }`
+              ? isVacation
+                ? 'No active term'
+                : `${availableEvents.length} ${
+                    availableEvents.length === 1 ? 'event' : 'events'
+                  }`
               : `${registrations.length} ${
                   registrations.length === 1 ? 'record' : 'records'
                 }`}
@@ -526,37 +1045,56 @@ export default function BrowseEvents() {
                 />
               ))}
             </div>
+          ) : isVacation ? (
+            <div className="rounded-2xl border border-amber-200/80 bg-gradient-to-br from-amber-50/70 via-white to-[#F2F7F4] p-8 sm:p-12 text-center space-y-3">
+              <div className="mx-auto w-12 h-12 rounded-2xl bg-amber-100/90 text-amber-700 flex items-center justify-center shadow-2xs">
+                <Sun className="w-6 h-6" />
+              </div>
+              <div className="space-y-1.5 max-w-lg mx-auto">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-amber-800">
+                  ACADEMIC BREAK · VACATION
+                </p>
+                <h3 className="text-base sm:text-lg font-bold text-gray-900">
+                  It’s currently academic vacation
+                </h3>
+                <p className="text-xs sm:text-sm text-gray-600 leading-relaxed">
+                  {vacationMessage}
+                </p>
+              </div>
+              <p className="text-[11px] text-gray-500 pt-1">
+                Your student account remains active—you can still review{' '}
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('registrations')}
+                  className="font-semibold text-[#1D4B2C] underline underline-offset-2 hover:text-[#153921]"
+                >
+                  My Registrations
+                </button>
+                , past evaluations, certificates, and fines &amp; ledger.
+              </p>
+            </div>
           ) : availableEvents.length === 0 ? (
             <div className="rounded-2xl border border-gray-200/80 p-10 text-center space-y-1">
               <p className="text-sm font-semibold text-gray-900">
                 No published events available right now
               </p>
               <p className="text-xs text-gray-500">
-                Check back soon for published departmental and open-to-all DWCC activities.
+                Check back soon for published departmental and open-to-all DWCC
+                activities.
               </p>
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
               {availableEvents.map((ev) => {
-                const activeRegs = (ev.event_registrations || []).filter(
-                  (r) => r.registration_status !== 'Cancelled'
-                ).length;
-                const slotsLeft =
-                  typeof ev.max_registration_limit === 'number' &&
-                  ev.max_registration_limit > 0
-                    ? Math.max(0, ev.max_registration_limit - activeRegs)
-                    : null;
-
+                const slotsLeft = getRemainingSlots(ev);
                 const now = new Date();
-                const deadlinePassed =
-                  ev.registration_deadline &&
-                  new Date(ev.registration_deadline) < now;
-                const isFull = slotsLeft !== null && slotsLeft <= 0;
-                const isClosed = Boolean(
-                  deadlinePassed || isFull || isEventClosed(ev, now)
-                );
+                const regState = getRegistrationState(ev, now, slotsLeft);
+                const isClosed = !regState.isOpen;
 
-                const myReg = activeRegistrationByEventId.get(String(ev.event_id));
+                const reqInfo = getEventRequirementStatusForStudent(ev, profile);
+                const myReg = activeRegistrationByEventId.get(
+                  String(ev.event_id)
+                );
                 const isRegistered = Boolean(myReg);
 
                 const fee = Number(
@@ -565,12 +1103,22 @@ export default function BrowseEvents() {
                 const isPaid =
                   Boolean(ev?.is_paid_event ?? ev?.isPaidEvent) || fee > 0;
 
-                const { scheduleLabel, venueLabel } = getEventScheduleAndVenue(ev);
+                const { scheduleLabel, venueLabel } =
+                  getEventScheduleAndVenue(ev);
 
                 return (
                   <article
                     key={ev.event_id}
-                    className="rounded-2xl border border-gray-200 bg-white overflow-hidden flex flex-col justify-between shadow-2xs hover:shadow-md transition-shadow"
+                    onClick={(e) => openEventDetailsFromCard(e, ev)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setSelectedEventDetail(ev);
+                      }
+                    }}
+                    className="rounded-2xl border border-gray-200 bg-white overflow-hidden flex flex-col justify-between shadow-2xs hover:shadow-md hover:border-[#1D4B2C]/35 transition-all cursor-pointer group"
                   >
                     <div>
                       {/* Top Event Banner */}
@@ -579,7 +1127,7 @@ export default function BrowseEvents() {
                           <img
                             src={ev.banner_url}
                             alt={ev.title}
-                            className="w-full h-full object-cover"
+                            className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-200"
                           />
                         ) : (
                           <div className="w-full h-full bg-gradient-to-br from-[#1D4B2C] to-[#12331D] p-4 flex flex-col justify-between text-white">
@@ -592,7 +1140,15 @@ export default function BrowseEvents() {
                           </div>
                         )}
 
-                        {/* Fee & Scope Pill */}
+                        {/* Requirement & Fee Pills */}
+                        <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5">
+                          {reqInfo.isRequired && (
+                            <span className="px-2.5 py-0.5 rounded-full bg-[#1D4B2C] text-white text-[10px] font-bold shadow-2xs">
+                              {reqInfo.label}
+                            </span>
+                          )}
+                        </div>
+
                         <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5">
                           <span
                             className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold shadow-2xs ${
@@ -610,14 +1166,15 @@ export default function BrowseEvents() {
                       <div className="p-4 space-y-2.5">
                         <div className="flex items-center justify-between gap-2">
                           <p className="text-[11px] font-semibold text-[#1D4B2C]">
-                            {ev.departments?.department_name || 'Department Event'}
+                            {ev.departments?.department_name ||
+                              'Department Event'}
                           </p>
                           <span className="text-[10px] font-medium text-gray-400">
-                            {ev.audience_scope || 'Open to All DWCC'}
+                            {ev.audience_scope || 'Campus-Wide'}
                           </span>
                         </div>
 
-                        <h3 className="text-sm font-bold text-gray-900 leading-snug line-clamp-2 min-h-[2.5rem]">
+                        <h3 className="text-sm font-bold text-gray-900 group-hover:text-[#1D4B2C] transition-colors leading-snug line-clamp-2 min-h-[2.5rem]">
                           {ev.title}
                         </h3>
 
@@ -635,14 +1192,24 @@ export default function BrowseEvents() {
                         {isClosed ? (
                           <>
                             <p className="font-semibold text-gray-500">
-                              Registration closed
+                              {regState.label}
                             </p>
                             {ev.registration_deadline && (
                               <p className="text-gray-400">
-                                Deadline passed ·{' '}
-                                {formatShortDate(ev.registration_deadline)}
+                                {regState.reason === 'closed'
+                                  ? `Deadline · ${formatShortDate(ev.registration_deadline)}`
+                                  : `Register by ${formatShortDate(ev.registration_deadline)}`}
                               </p>
                             )}
+                          </>
+                        ) : reqInfo.isYearRestricted ? (
+                          <>
+                            <p className="font-semibold text-amber-800">
+                              {reqInfo.label}
+                            </p>
+                            <p className="text-gray-400">
+                              Not required for your year level
+                            </p>
                           </>
                         ) : (
                           <>
@@ -674,20 +1241,33 @@ export default function BrowseEvents() {
                           disabled
                           className="px-3.5 py-2 rounded-xl bg-gray-100 text-gray-400 text-xs font-semibold cursor-not-allowed shrink-0"
                         >
-                          Registration closed
+                          {regState.label}
+                        </button>
+                      ) : reqInfo.isYearRestricted ? (
+                        <button
+                          type="button"
+                          disabled
+                          className="px-3.5 py-2 rounded-xl bg-gray-100 text-gray-400 text-xs font-semibold cursor-not-allowed shrink-0"
+                        >
+                          {reqInfo.targetYear
+                            ? `Year ${reqInfo.targetYear} Only`
+                            : 'Restricted'}
                         </button>
                       ) : (
                         <button
                           type="button"
                           disabled={registeringId === ev.event_id}
-                          onClick={() => handleRegisterClick(ev)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleRegisterClick(ev);
+                          }}
                           className="px-4 py-2 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold transition-colors disabled:opacity-50 shrink-0"
                         >
                           {registeringId === ev.event_id
                             ? 'Registering...'
                             : isPaid
-                            ? 'Pay & Register'
-                            : 'Register'}
+                              ? 'Pay & Register'
+                              : 'Register'}
                         </button>
                       )}
                     </div>
@@ -697,7 +1277,7 @@ export default function BrowseEvents() {
             </div>
           )
         ) : (
-          /* MY REGISTRATIONS TAB (Includes all past & current event registrations) */
+          /* MY REGISTRATIONS TAB */
           loadingEvents ? (
             <div className="space-y-3">
               {[1, 2, 3].map((n) => (
@@ -720,7 +1300,9 @@ export default function BrowseEvents() {
             <div className="space-y-3">
               {registrations.map((reg) => {
                 const ev = reg.event || {};
-                const { scheduleLabel, venueLabel } = getEventScheduleAndVenue(ev);
+                const { scheduleLabel, venueLabel } =
+                  getEventScheduleAndVenue(ev);
+                const reqInfo = getEventRequirementStatusForStudent(ev, profile);
                 const fee = Number(
                   reg.registrationFee ?? ev.registration_fee ?? 0
                 );
@@ -729,28 +1311,49 @@ export default function BrowseEvents() {
                   .trim()
                   .toLowerCase();
                 const isCancelled = statusLower === 'cancelled';
-                const eventClosed = Boolean(
-                  reg.isPastEvent || isEventClosed(ev)
-                );
+                const eventClosed = Boolean(reg.isPastEvent || isEventEnded(ev));
                 const showCancelButton = !isCancelled && !reg.hasAttended;
                 const isCancelDisabled =
-                  eventClosed || cancellingRegId === (reg.registration_id ?? reg.event_id);
+                  eventClosed ||
+                  cancellingRegId === (reg.registration_id ?? reg.event_id);
                 const regKey = reg.registration_id ?? reg.event_id;
+
+                const matchedAvailable = availableEvents.find(
+                  (a) => String(a.event_id) === String(reg.event_id)
+                );
+                const detailTarget = matchedAvailable || {
+                  ...ev,
+                  event_id: ev.event_id || reg.event_id,
+                  title: ev.title || reg.event_id,
+                };
 
                 return (
                   <article
-                    key={reg.registration_id ?? `${reg.event_id}-${reg.registration_timestamp}`}
-                    className="rounded-2xl border border-gray-200 bg-white p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-2xs"
+                    key={
+                      reg.registration_id ??
+                      `${reg.event_id}-${reg.registration_timestamp}`
+                    }
+                    onClick={(e) => {
+                      if (e.target.closest('button, a')) return;
+                      setSelectedEventDetail(detailTarget);
+                    }}
+                    className="rounded-2xl border border-gray-200 bg-white p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-2xs hover:border-[#1D4B2C]/35 transition-colors cursor-pointer"
                   >
                     <div className="space-y-1.5">
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className="text-[11px] font-semibold text-[#1D4B2C]">
-                          {ev.departments?.department_name || 'Department Event'}
+                          {ev.departments?.department_name ||
+                            'Department Event'}
                         </span>
                         <span className="text-gray-300">·</span>
                         <span className="font-mono text-[11px] text-gray-400">
                           {reg.event_id}
                         </span>
+                        {reqInfo.isRequired && (
+                          <span className="px-2 py-0.5 rounded-md bg-[#E1EFE6] text-[#1D4B2C] text-[10px] font-bold">
+                            {reqInfo.label}
+                          </span>
+                        )}
                         {eventClosed && (
                           <span className="px-2 py-0.5 rounded-md bg-gray-100 text-gray-600 text-[10px] font-semibold">
                             {reg.isPastEvent ? 'Past Event' : 'Closed'}
@@ -763,7 +1366,9 @@ export default function BrowseEvents() {
                               : 'bg-[#F2F7F4] text-[#1D4B2C]'
                           }`}
                         >
-                          {isPaid ? `Paid (${formatFeeAmount(fee)})` : 'Free Event'}
+                          {isPaid
+                            ? `Paid (${formatFeeAmount(fee)})`
+                            : 'Free Event'}
                         </span>
                       </div>
 
@@ -806,8 +1411,10 @@ export default function BrowseEvents() {
                         {reg.hasAttended
                           ? 'Attended'
                           : reg.registration_timestamp
-                          ? `Registered ${formatDateDisplay(reg.registration_timestamp)}`
-                          : ''}
+                            ? `Registered ${formatDateDisplay(
+                                reg.registration_timestamp
+                              )}`
+                            : ''}
                       </span>
 
                       {showCancelButton && (
@@ -819,7 +1426,10 @@ export default function BrowseEvents() {
                               ? 'Event is already closed and cannot be cancelled'
                               : 'Cancel your registration'
                           }
-                          onClick={() => handleCancelRegistration(reg)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleCancelRegistration(reg);
+                          }}
                           className={`px-3 py-1.5 rounded-lg border text-[11px] font-semibold transition-colors ${
                             eventClosed
                               ? 'border-gray-200 bg-gray-100 text-gray-400 cursor-not-allowed'
@@ -844,6 +1454,284 @@ export default function BrowseEvents() {
           Discover. Participate. Be part of campus life.
         </p>
       </div>
+
+      {/* COMPLETE EVENT DETAILS MODAL */}
+      {detailMeta && (
+        <div
+          onClick={() => setSelectedEventDetail(null)}
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-2xl rounded-2xl border border-gray-200 bg-white shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
+          >
+            {/* Modal Banner */}
+            <div className="relative h-44 sm:h-52 bg-[#1D4B2C] shrink-0">
+              {detailMeta.ev.banner_url ? (
+                <img
+                  src={detailMeta.ev.banner_url}
+                  alt={detailMeta.ev.title}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <div className="w-full h-full bg-gradient-to-br from-[#1D4B2C] to-[#0F2717] p-6 flex flex-col justify-end text-white">
+                  <span className="text-[10px] font-bold tracking-wider uppercase text-emerald-300">
+                    {detailMeta.ev.departments?.department_code || 'DWCC'} EVENT
+                  </span>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setSelectedEventDetail(null)}
+                className="absolute top-3.5 right-3.5 p-2 rounded-full bg-black/55 hover:bg-black/75 text-white transition-colors"
+                aria-label="Close event details modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+
+              <div className="absolute bottom-3 left-3.5 flex items-center gap-2 flex-wrap">
+                <span className="px-2.5 py-1 rounded-full bg-white/95 text-[#1D4B2C] text-[11px] font-bold shadow-xs">
+                  {detailMeta.ev.departments?.department_name ||
+                    detailMeta.ev.department_name ||
+                    'DWCC Event'}
+                </span>
+                <span className="px-2.5 py-1 rounded-full bg-black/60 text-white text-[11px] font-medium">
+                  {detailMeta.ev.audience_scope || 'Campus-Wide'}
+                </span>
+                {detailMeta.ev.modality && (
+                  <span className="px-2.5 py-1 rounded-full bg-black/60 text-white text-[11px] font-medium">
+                    {detailMeta.ev.modality}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* Scrollable Body */}
+            <div className="p-6 overflow-y-auto space-y-5 flex-1">
+              <div>
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="font-mono text-[11px] text-gray-400">
+                    {detailMeta.ev.event_id}
+                  </span>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span
+                      className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                        detailMeta.isPaid
+                          ? 'bg-amber-100 text-amber-900'
+                          : 'bg-[#E1EFE6] text-[#1D4B2C]'
+                      }`}
+                    >
+                      {detailMeta.isPaid
+                        ? `Fee: ${formatFeeAmount(detailMeta.fee)}`
+                        : 'Free Event'}
+                    </span>
+                    <span
+                      className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                        detailMeta.reqInfo.isRequired
+                          ? 'bg-[#1D4B2C] text-white'
+                          : 'bg-gray-100 text-gray-700'
+                      }`}
+                    >
+                      {detailMeta.reqInfo.label}
+                    </span>
+                  </div>
+                </div>
+
+                <h2 className="text-xl font-bold text-gray-900 mt-1.5">
+                  {detailMeta.ev.title}
+                </h2>
+              </div>
+
+              {/* Description */}
+              <div className="space-y-1.5">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-gray-400">
+                  About This Event
+                </h3>
+                <p className="text-xs sm:text-sm text-gray-700 leading-relaxed whitespace-pre-line">
+                  {detailMeta.ev.description?.trim()
+                    ? detailMeta.ev.description
+                    : 'No additional event description has been provided by the organizer.'}
+                </p>
+              </div>
+
+              {/* Metadata Grid */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-2xl bg-[#F7FAF8] border border-gray-200/80 p-4 text-xs">
+                <div className="flex items-start gap-2.5">
+                  <Calendar className="w-4 h-4 text-[#1D4B2C] shrink-0 mt-0.5" />
+                  <div>
+                    <p className="text-[11px] text-gray-400">Event Date</p>
+                    <p className="font-semibold text-gray-900">
+                      {detailMeta.schedule.dateText}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-start gap-2.5">
+                  <Clock className="w-4 h-4 text-[#1D4B2C] shrink-0 mt-0.5" />
+                  <div>
+                    <p className="text-[11px] text-gray-400">Time</p>
+                    <p className="font-semibold text-gray-900">
+                      {detailMeta.schedule.timeRangeText || 'To be announced'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-start gap-2.5">
+                  <MapPin className="w-4 h-4 text-[#1D4B2C] shrink-0 mt-0.5" />
+                  <div>
+                    <p className="text-[11px] text-gray-400">Venue / Location</p>
+                    <p className="font-semibold text-gray-900">
+                      {detailMeta.schedule.venueLabel}
+                    </p>
+                    {detailMeta.schedule.clearanceStatus && (
+                      <p className="text-[11px] text-gray-500">
+                        Facility Status: {detailMeta.schedule.clearanceStatus}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-start gap-2.5">
+                  <Users className="w-4 h-4 text-[#1D4B2C] shrink-0 mt-0.5" />
+                  <div>
+                    <p className="text-[11px] text-gray-400">
+                      Capacity &amp; Slots
+                    </p>
+                    <p className="font-semibold text-gray-900">
+                      {detailMeta.maxCap > 0
+                        ? `${detailMeta.regCount} / ${detailMeta.maxCap} registered${
+                            detailMeta.slotsLeft !== null
+                              ? ` (${detailMeta.slotsLeft} slots left)`
+                              : ''
+                          }`
+                        : `${detailMeta.regCount} registered (No cap)`}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-start gap-2.5">
+                  <Tag className="w-4 h-4 text-[#1D4B2C] shrink-0 mt-0.5" />
+                  <div>
+                    <p className="text-[11px] text-gray-400">
+                      Registration Deadline &amp; Status
+                    </p>
+                    <p className="font-semibold text-gray-900">
+                      {detailMeta.ev.registration_deadline
+                        ? formatDateDisplay(detailMeta.ev.registration_deadline)
+                        : 'No deadline set'}{' '}
+                      ·{' '}
+                      <span className="text-[#1D4B2C]">
+                        {detailMeta.regState.label}
+                      </span>
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-start gap-2.5">
+                  <Sparkles className="w-4 h-4 text-[#1D4B2C] shrink-0 mt-0.5" />
+                  <div>
+                    <p className="text-[11px] text-gray-400">
+                      Requirement &amp; Fine Points
+                    </p>
+                    <p className="font-semibold text-gray-900">
+                      {detailMeta.ev.requirement_type || 'Optional'}
+                      {detailMeta.ev.required_year_level
+                        ? ` (Year ${detailMeta.ev.required_year_level})`
+                        : ''}
+                      {detailMeta.ev.fine_points !== null &&
+                      detailMeta.ev.fine_points !== undefined
+                        ? ` · ${detailMeta.ev.fine_points} pts`
+                        : ''}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {(detailMeta.ev.school_year || detailMeta.ev.semester) && (
+                <p className="text-[11px] text-gray-400">
+                  Academic Term:{' '}
+                  <span className="font-medium text-gray-600">
+                    {[detailMeta.ev.school_year, detailMeta.ev.semester]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+                </p>
+              )}
+
+              {detailMeta.reqInfo.isYearRestricted && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-amber-700 shrink-0" />
+                  <span>
+                    {detailMeta.reqInfo.targetYear
+                      ? `This event is configured for Year ${detailMeta.reqInfo.targetYear} students.`
+                      : 'This event is restricted to a specific year level.'}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* Modal Footer */}
+            <div className="px-6 py-4 border-t border-gray-100 bg-gray-50/60 flex items-center justify-between gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => setSelectedEventDetail(null)}
+                className="px-4 py-2 rounded-xl border border-gray-200 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50"
+              >
+                Close
+              </button>
+
+              {detailMeta.myReg ? (
+                <span className="px-4 py-2 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] text-xs font-semibold">
+                  {detailMeta.myReg.registration_status ===
+                  'Pending Payment Verification'
+                    ? 'Pending Payment Verification'
+                    : `Registered (${detailMeta.myReg.registration_status})`}
+                </span>
+              ) : isVacation ? (
+                <button
+                  type="button"
+                  disabled
+                  className="px-4 py-2 rounded-xl bg-gray-200 text-gray-400 text-xs font-semibold cursor-not-allowed"
+                >
+                  Academic Break / Vacation
+                </button>
+              ) : !detailMeta.regState.isOpen ? (
+                <button
+                  type="button"
+                  disabled
+                  className="px-4 py-2 rounded-xl bg-gray-200 text-gray-400 text-xs font-semibold cursor-not-allowed"
+                >
+                  {detailMeta.regState.label}
+                </button>
+              ) : detailMeta.reqInfo.isYearRestricted ? (
+                <button
+                  type="button"
+                  disabled
+                  className="px-4 py-2 rounded-xl bg-gray-200 text-gray-400 text-xs font-semibold cursor-not-allowed"
+                >
+                  {detailMeta.reqInfo.targetYear
+                    ? `Year ${detailMeta.reqInfo.targetYear} Only`
+                    : 'Restricted'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={registeringId === detailMeta.ev.event_id}
+                  onClick={() => handleRegisterClick(detailMeta.ev)}
+                  className="px-5 py-2 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold transition-colors disabled:opacity-50"
+                >
+                  {registeringId === detailMeta.ev.event_id
+                    ? 'Registering...'
+                    : detailMeta.isPaid
+                      ? `Pay ${formatFeeAmount(detailMeta.fee)} & Register`
+                      : 'Register for Event'}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* PAID EVENT REGISTRATION / PROOF OF PAYMENT MODAL */}
       {pendingPaidEvent && (

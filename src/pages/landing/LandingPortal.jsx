@@ -18,6 +18,9 @@ import { useAuth } from '../../context/AuthContext';
 import { getDefaultRouteForRole } from '../../shared/PageGuard';
 import './landing.css';
 
+const CLOSED_ACCOUNT_CERTIFICATES_ROUTE = '/closed/certificates';
+const INACTIVE_STUDENT_CERTIFICATES_ROUTE = '/students/certificates';
+
 const FEATURE_ITEMS = [
     {
         icon: ClipboardCheck,
@@ -31,7 +34,7 @@ const FEATURE_ITEMS = [
     },
     {
         icon: MailCheck,
-        title: 'Direct Gmail Distribution',
+        title: 'Direct Email Distribution',
         description: 'Eliminates manual issuing and follow-up delays',
     },
 ];
@@ -54,6 +57,41 @@ function buildFullName({ firstName = '', middleName = '', lastName = '' }) {
     return last && given ? `${last}, ${given}` : last || given;
 }
 
+function getAccountStatus(account) {
+    return String(account?.account_status ?? account?.status ?? '')
+        .trim()
+        .toLowerCase();
+}
+
+function isClosedAccount(account) {
+    return getAccountStatus(account) === 'closed';
+}
+
+function isInactiveAccount(account) {
+    return getAccountStatus(account) === 'inactive';
+}
+
+function isInactiveAccountError(err, msg = '') {
+    const code = String(err?.code || '').trim().toUpperCase();
+    const accountStatus = String(err?.account_status || '').trim().toLowerCase();
+    return (
+        code === 'ACCOUNT_NOT_ACTIVE' ||
+        code === 'ACCOUNT_INACTIVE' ||
+        accountStatus === 'inactive' ||
+        /\binactive\b/i.test(msg)
+    );
+}
+
+function resolvePostLoginRoute(account, fallbackRole, { noActiveTerm = false } = {}) {
+    if (isClosedAccount(account)) {
+        return CLOSED_ACCOUNT_CERTIFICATES_ROUTE;
+    }
+    if (isInactiveAccount(account) && noActiveTerm) {
+        return INACTIVE_STUDENT_CERTIFICATES_ROUTE;
+    }
+    return getDefaultRouteForRole(account?.role_name || fallbackRole);
+}
+
 export default function LandingPortal({ initialTab = 'signin' }) {
     const auth = useAuth();
     const currentUser = auth.user || auth.profile || auth.session || null;
@@ -61,6 +99,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
         role,
         loading,
         profileError,
+        accountStatusError,
         timedOutMessage,
         clearTimedOutMessage,
         signOut,
@@ -71,11 +110,22 @@ export default function LandingPortal({ initialTab = 'signin' }) {
 
     const [activeTab, setActiveTab] = useState(initialTab);
     const [departments, setDepartments] = useState([]);
+    const [hasActiveTerm, setHasActiveTerm] = useState(true);
 
     // Sign In state
     const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');
     const [showPassword, setShowPassword] = useState(false);
+
+    // Sign-In Inactive Account OTP Reactivation state
+    const [reactivationStep, setReactivationStep] = useState(false);
+    const [formerDwccEmail, setFormerDwccEmail] = useState('');
+    const [personalGmail, setPersonalGmail] = useState('');
+    const [reactivationOtpSentTo, setReactivationOtpSentTo] = useState('');
+    const [reactivationDwccId, setReactivationDwccId] = useState('');
+    const [reactivationPassword, setReactivationPassword] = useState('');
+    const [reactivationOtp, setReactivationOtp] = useState('');
+    const [resendingReactivationOtp, setResendingReactivationOtp] = useState(false);
 
     // Sign Up & OTP Activation state
     const [signupStep, setSignupStep] = useState('form');
@@ -100,15 +150,21 @@ export default function LandingPortal({ initialTab = 'signin' }) {
     const [verifyResult, setVerifyResult] = useState(null);
     const [verifyNotFound, setVerifyNotFound] = useState(false);
 
-    // Shared UI & Petition Modal state
+    // Shared UI state
     const [errorMsg, setErrorMsg] = useState('');
     const [successMsg, setSuccessMsg] = useState('');
     const [submitting, setSubmitting] = useState(false);
-    const [showPetitionModal, setShowPetitionModal] = useState(false);
-    const [petitionId, setPetitionId] = useState('');
-    const [petitionEmail, setPetitionEmail] = useState('');
-    const [petitionPersonalEmail, setPetitionPersonalEmail] = useState('');
-    const [petitionReason, setPetitionReason] = useState('');
+
+    const resetReactivationState = () => {
+        setReactivationStep(false);
+        setFormerDwccEmail('');
+        setPersonalGmail('');
+        setReactivationOtpSentTo('');
+        setReactivationDwccId('');
+        setReactivationPassword('');
+        setReactivationOtp('');
+        setResendingReactivationOtp(false);
+    };
 
     const resetSignUpForm = () => {
         setDwccId('');
@@ -139,20 +195,50 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                     setDepartmentId((prev) => prev || String(list[0].department_id));
                 }
             })
-            .catch(() => { });
+            .catch(() => {});
+
+        callProxy('getAcademicTerms')
+            .then((res) => {
+                const termData = res?.data || res || {};
+                if (!active) return;
+                if (typeof termData?.hasActiveTerm === 'boolean') {
+                    setHasActiveTerm(termData.hasActiveTerm);
+                } else {
+                    const activeSY = cleanText(
+                        termData?.activeSchoolYear || termData?.active_school_year || ''
+                    );
+                    setHasActiveTerm(Boolean(activeSY));
+                }
+            })
+            .catch(() => {});
+
         return () => {
             active = false;
         };
     }, []);
 
     useEffect(() => {
-        if (loading || profileError || !currentUser || hasRedirected.current) return;
-        const target = getDefaultRouteForRole(role);
+        if (loading || profileError || accountStatusError || !currentUser || hasRedirected.current) {
+            return;
+        }
+        const activeAccount = auth.profile || currentUser;
+        const target = resolvePostLoginRoute(activeAccount, role, {
+            noActiveTerm: !hasActiveTerm,
+        });
         if (target && window.location.pathname !== target) {
             hasRedirected.current = true;
             navigate(target, { replace: true });
         }
-    }, [loading, profileError, currentUser, role, navigate]);
+    }, [
+        loading,
+        profileError,
+        accountStatusError,
+        currentUser,
+        auth.profile,
+        role,
+        hasActiveTerm,
+        navigate,
+    ]);
 
     useEffect(() => {
         if (!showPrivacyModal) return;
@@ -171,6 +257,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
         setSuccessMsg('');
         setVerifyResult(null);
         setVerifyNotFound(false);
+        resetReactivationState();
         if (tab !== 'signup') {
             setSignupStep('form');
             setOtpCode('');
@@ -179,6 +266,71 @@ export default function LandingPortal({ initialTab = 'signin' }) {
         if (typeof clearTimedOutMessage === 'function') {
             clearTimedOutMessage();
         }
+    };
+
+    const completeLoginSession = async (
+        loginEmail,
+        loginPassword,
+        { noActiveTerm = false } = {}
+    ) => {
+        const loggedInProfile = await loginWithProxy(loginEmail, loginPassword);
+        if (typeof auth.refreshSession === 'function') {
+            await auth.refreshSession();
+        } else if (typeof auth.setUser === 'function') {
+            auth.setUser(loggedInProfile);
+        }
+        setEmail('');
+        setPassword('');
+        setShowPassword(false);
+        resetReactivationState();
+
+        const resolvedNoActiveTerm = noActiveTerm || !hasActiveTerm;
+        const target = resolvePostLoginRoute(loggedInProfile, role, {
+            noActiveTerm: resolvedNoActiveTerm,
+        });
+        if (target && !hasRedirected.current) {
+            hasRedirected.current = true;
+            navigate(target, { replace: true });
+        }
+    };
+
+    const requestReactivationOtpWithRecipient = async ({
+        dwccAccountEmail,
+        dwccIdNumber,
+        recipientEmail,
+    }) => {
+        const cleanDwccEmail = cleanText(dwccAccountEmail).toLowerCase();
+        const cleanDwccId = cleanText(dwccIdNumber);
+        const cleanPersonalEmail = cleanText(recipientEmail).toLowerCase();
+
+        const otpRes = await callProxy('requestActivationOtp', {
+            email: cleanDwccEmail,
+            account_email: cleanDwccEmail,
+            dwcc_id_number: cleanDwccId,
+            personal_email: cleanPersonalEmail,
+            delivery_email: cleanPersonalEmail,
+        });
+
+        if (otpRes?.error) {
+            return { error: otpRes.error, code: otpRes?.code || '' };
+        }
+
+        const otpInfo = otpRes?.data || {};
+        return {
+            data: {
+                ...otpInfo,
+                requiresActivationOtp: Boolean(
+                    otpInfo.requiresActivationOtp ?? otpInfo.otpSent
+                ),
+                dwccAccountEmail: otpInfo.account_email || cleanDwccEmail,
+                dwccIdNumber: otpInfo.dwcc_id_number || cleanDwccId,
+                sentToEmail:
+                    otpInfo.delivery_email ||
+                    otpInfo.personal_email ||
+                    otpInfo.email ||
+                    cleanPersonalEmail,
+            },
+        };
     };
 
     const handleSignIn = async (e) => {
@@ -190,24 +342,183 @@ export default function LandingPortal({ initialTab = 'signin' }) {
             clearTimedOutMessage();
         }
 
-        try {
-            const profile = await loginWithProxy(email.trim(), password);
-            if (typeof auth.refreshSession === 'function') {
-                await auth.refreshSession();
-            } else if (typeof auth.setUser === 'function') {
-                auth.setUser(profile);
-            }
-            setEmail('');
-            setPassword('');
-            setShowPassword(false);
+        const cleanEmail = email.trim().toLowerCase();
+        const rawPass = password;
 
-            const target = getDefaultRouteForRole(profile?.role_name || role);
-            if (target && !hasRedirected.current) {
-                hasRedirected.current = true;
-                navigate(target, { replace: true });
+        try {
+            await completeLoginSession(cleanEmail, rawPass);
+        } catch (err) {
+            const msg = String(err?.message || 'Sign in failed.');
+
+            if (isInactiveAccountError(err, msg)) {
+                try {
+                    const otpOutcome = await requestReactivationOtpWithRecipient({
+                        dwccAccountEmail: cleanEmail,
+                        dwccIdNumber: '',
+                        recipientEmail: personalGmail,
+                    });
+
+                    const errCode = String(otpOutcome?.code || '').trim().toUpperCase();
+                    const info = otpOutcome?.data || {};
+
+                    // When there is no active academic term, ignore reactivation errors,
+                    // sign in to the restricted view, and redirect to /students/certificates.
+                    if (
+                        errCode === 'NO_ACTIVE_TERM' ||
+                        (!otpOutcome?.error && info.requiresActivationOtp === false)
+                    ) {
+                        setHasActiveTerm(false);
+                        setErrorMsg('');
+                        await completeLoginSession(cleanEmail, rawPass, {
+                            noActiveTerm: true,
+                        });
+                        return;
+                    }
+
+                    if (otpOutcome?.error) {
+                        setErrorMsg(otpOutcome.error);
+                        return;
+                    }
+
+                    setHasActiveTerm(true);
+                    setFormerDwccEmail(cleanEmail);
+                    setPersonalGmail((prev) =>
+                        cleanEmail.endsWith('@dwcc.edu.ph') ? prev : prev || info.sentToEmail || ''
+                    );
+                    setReactivationDwccId(info.dwccIdNumber || '');
+                    setReactivationOtpSentTo(info.sentToEmail || '');
+                    setReactivationPassword(rawPass);
+                    setReactivationOtp('');
+                    setReactivationStep(true);
+                    setSuccessMsg(
+                        info.sentToEmail
+                            ? `A 6-digit reactivation OTP has been sent to ${info.sentToEmail}${
+                                  info.school_year
+                                      ? ` for ${info.school_year} (${info.active_semester || ''})`
+                                      : ''
+                              }.`
+                            : 'Enter your former DWCC account and active personal Gmail to receive and verify your 6-digit reactivation OTP.'
+                    );
+                } catch {
+                    // When no active academic term exists, complete login and go to /students/certificates
+                    setHasActiveTerm(false);
+                    setErrorMsg('');
+                    await completeLoginSession(cleanEmail, rawPass, {
+                        noActiveTerm: true,
+                    });
+                }
+                return;
+            }
+
+            setErrorMsg(msg);
+        } finally {
+            setSubmitting(false);
+        }
+    };
+
+    const handleSendReactivationOtp = async (e) => {
+        if (e) e.preventDefault();
+        const cleanDwccEmail = cleanText(formerDwccEmail).toLowerCase();
+        const cleanPersonalEmail = cleanText(personalGmail).toLowerCase();
+
+        if (!cleanDwccEmail && !cleanText(reactivationDwccId)) {
+            setErrorMsg('Please enter your former DWCC account email or DWCC Student ID.');
+            return;
+        }
+        if (!cleanPersonalEmail) {
+            setErrorMsg('Please enter your current active personal Gmail address.');
+            return;
+        }
+
+        setResendingReactivationOtp(true);
+        setErrorMsg('');
+        setSuccessMsg('');
+
+        try {
+            const outcome = await requestReactivationOtpWithRecipient({
+                dwccAccountEmail: cleanDwccEmail,
+                dwccIdNumber: reactivationDwccId,
+                recipientEmail: cleanPersonalEmail,
+            });
+
+            if (outcome?.error) {
+                setErrorMsg(outcome.error);
+                return;
+            }
+
+            const info = outcome?.data || {};
+            setFormerDwccEmail(info.dwccAccountEmail || cleanDwccEmail);
+            setReactivationDwccId(info.dwccIdNumber || reactivationDwccId);
+            setReactivationOtpSentTo(info.sentToEmail || cleanPersonalEmail);
+            setSuccessMsg(
+                `A 6-digit reactivation OTP has been sent to ${
+                    info.sentToEmail || cleanPersonalEmail
+                }.`
+            );
+        } catch (err) {
+            setErrorMsg(err?.message || 'Unable to send reactivation OTP.');
+        } finally {
+            setResendingReactivationOtp(false);
+        }
+    };
+
+    const handleVerifyReactivationOtp = async (e) => {
+        e.preventDefault();
+        const cleanDwccEmail = cleanText(formerDwccEmail).toLowerCase();
+        const cleanPersonalEmail = cleanText(personalGmail).toLowerCase();
+        const cleanedOtp = cleanText(reactivationOtp).replace(/\s+/g, '');
+
+        if (!cleanDwccEmail && !cleanText(reactivationDwccId)) {
+            setErrorMsg('Please enter your former DWCC account email or DWCC Student ID.');
+            return;
+        }
+        if (!cleanPersonalEmail) {
+            setErrorMsg('Please enter your current active personal Gmail address.');
+            return;
+        }
+        if (!cleanedOtp) {
+            setErrorMsg('Please enter the 6-digit reactivation OTP.');
+            return;
+        }
+
+        setSubmitting(true);
+        setErrorMsg('');
+        setSuccessMsg('');
+
+        try {
+            const verifyRes = await callProxy('verifyStudentActivation', {
+                email: cleanDwccEmail,
+                account_email: cleanDwccEmail,
+                personal_email: cleanPersonalEmail,
+                delivery_email: cleanPersonalEmail,
+                dwcc_id_number: reactivationDwccId,
+                otp: cleanedOtp,
+            });
+
+            if (verifyRes?.error) {
+                setErrorMsg(verifyRes.error);
+                return;
+            }
+
+            const activatedDwcc =
+                verifyRes?.data?.dwcc_id_number || reactivationDwccId;
+            if (activatedDwcc) {
+                setReactivationDwccId(activatedDwcc);
+            }
+
+            const loginIdentifier =
+                verifyRes?.data?.email || cleanDwccEmail || email.trim().toLowerCase();
+            const loginSecret = reactivationPassword || password;
+
+            if (loginIdentifier && loginSecret) {
+                await completeLoginSession(loginIdentifier, loginSecret);
+            } else {
+                resetReactivationState();
+                setEmail(loginIdentifier);
+                setSuccessMsg('Account activated! Please sign in with your DWCC account.');
             }
         } catch (err) {
-            setErrorMsg(err?.message || 'Sign in failed.');
+            setErrorMsg(err?.message || 'Invalid or expired reactivation OTP.');
         } finally {
             setSubmitting(false);
         }
@@ -273,6 +584,21 @@ export default function LandingPortal({ initialTab = 'signin' }) {
 
         setSubmitting(true);
         try {
+            const otpReqRes = await callProxy('requestSignupOtp', {
+                dwcc_id_number: cleanId,
+                fullname,
+                first_name: cleanFirst,
+                middle_name: cleanMiddle || null,
+                last_name: cleanLast,
+                department_id: Number(departmentId) || null,
+                email: cleanEmail,
+            });
+
+            if (otpReqRes?.error) {
+                setErrorMsg(otpReqRes.error);
+                return;
+            }
+
             const signUpRes = await callProxy('signUp', {
                 dwcc_id_number: cleanId,
                 fullname,
@@ -285,7 +611,8 @@ export default function LandingPortal({ initialTab = 'signin' }) {
             });
 
             const signUpData = signUpRes?.data ?? signUpRes;
-            const targetEmail = signUpData?.email || cleanEmail;
+            const targetEmail =
+                signUpData?.email || otpReqRes?.data?.email || cleanEmail;
 
             setPendingOtpEmail(targetEmail);
             setPendingDwccId(cleanId);
@@ -377,36 +704,10 @@ export default function LandingPortal({ initialTab = 'signin' }) {
         }
     };
 
-    const handlePetitionSubmit = async (e) => {
-        e.preventDefault();
-        setSubmitting(true);
-
-        const cleanDwccEmail = petitionEmail.trim().toLowerCase();
-        const cleanPersonalEmail = petitionPersonalEmail.trim().toLowerCase();
-
-        try {
-            await callProxy('submitAccountPetition', {
-                dwcc_id_number: cleanText(petitionId),
-                email: cleanDwccEmail,
-                former_dwcc_email: cleanDwccEmail,
-                personal_email: cleanPersonalEmail,
-                reason: cleanText(petitionReason),
-            });
-
-            alert('Reactivation petition submitted to ISSO System Admin.');
-            setShowPetitionModal(false);
-            setPetitionId('');
-            setPetitionEmail('');
-            setPetitionPersonalEmail('');
-            setPetitionReason('');
-        } catch (err) {
-            alert(err?.message || 'Failed to submit reactivation petition.');
-        } finally {
-            setSubmitting(false);
-        }
-    };
-
     const isBusy = submitting || loading;
+    const bannerError =
+        errorMsg ||
+        (!submitting && !reactivationStep ? accountStatusError?.message || profileError : '');
 
     return (
         <div className="landing-canvas">
@@ -508,13 +809,13 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                             </div>
                         )}
 
-                        {(errorMsg || profileError) && (
+                        {bannerError && (
                             <div className="mb-4 p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 space-y-1">
-                                <p>{errorMsg || `Profile error: ${profileError}`}</p>
+                                <p>{bannerError}</p>
                                 {currentUser && (
                                     <button
                                         type="button"
-                                        onClick={signOut}
+                                        onClick={() => signOut()}
                                         className="underline font-semibold"
                                     >
                                         Reset Session
@@ -529,7 +830,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                             </div>
                         )}
 
-                        {activeTab === 'signin' && (
+                        {activeTab === 'signin' && !reactivationStep && (
                             <div>
                                 <div className="text-center mb-6">
                                     <h2 className="text-xl font-bold text-gray-900">Welcome back</h2>
@@ -605,6 +906,125 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                                         Create an account
                                     </button>
                                 </p>
+                            </div>
+                        )}
+
+                        {activeTab === 'signin' && reactivationStep && (
+                            <div className="space-y-4">
+                                <div className="text-center">
+                                    <div className="w-10 h-10 rounded-full bg-emerald-50 border border-emerald-200 text-[#1D4B2C] flex items-center justify-center mx-auto mb-2.5">
+                                        <KeyRound className="w-5 h-5" />
+                                    </div>
+                                    <h2 className="text-xl font-bold text-gray-900">
+                                        Reactivate your account
+                                    </h2>
+                                    <p className="text-xs text-gray-500 mt-1">
+                                        Enter your former DWCC account and active personal Gmail to send and verify your 6-digit OTP
+                                        {reactivationOtpSentTo ? (
+                                            <>
+                                                {' '}(sent to{' '}
+                                                <span className="font-semibold text-gray-800">
+                                                    {reactivationOtpSentTo}
+                                                </span>
+                                                )
+                                            </>
+                                        ) : null}
+                                        .
+                                    </p>
+                                </div>
+
+                                <form onSubmit={handleVerifyReactivationOtp} className="space-y-3">
+                                    <div>
+                                        <label className="block text-xs font-semibold text-gray-700 mb-1">
+                                            Former DWCC Account Email
+                                        </label>
+                                        <input
+                                            type="email"
+                                            required
+                                            placeholder="e.g., juan.delacruz@dwcc.edu.ph"
+                                            value={formerDwccEmail}
+                                            onChange={(e) => setFormerDwccEmail(e.target.value)}
+                                            className="landing-field"
+                                        />
+                                    </div>
+
+                                    <div>
+                                        <label className="block text-xs font-semibold text-gray-700 mb-1">
+                                            Active Personal Gmail
+                                        </label>
+                                        <div className="flex gap-2">
+                                            <input
+                                                type="email"
+                                                required
+                                                placeholder="e.g., juandelacruz.personal@gmail.com"
+                                                value={personalGmail}
+                                                onChange={(e) => setPersonalGmail(e.target.value)}
+                                                className="landing-field flex-1"
+                                            />
+                                            <button
+                                                type="button"
+                                                disabled={resendingReactivationOtp || submitting}
+                                                onClick={handleSendReactivationOtp}
+                                                className="px-3 py-2 rounded-xl border border-[#1D4B2C]/30 bg-emerald-50 text-[#1D4B2C] text-xs font-semibold hover:bg-emerald-100 disabled:opacity-50 shrink-0"
+                                            >
+                                                {resendingReactivationOtp ? 'Sending...' : 'Send OTP'}
+                                            </button>
+                                        </div>
+                                    </div>
+
+                                    <div>
+                                        <label className="block text-xs font-semibold text-gray-700 mb-1">
+                                            Reactivation OTP
+                                        </label>
+                                        <input
+                                            type="text"
+                                            inputMode="numeric"
+                                            autoComplete="one-time-code"
+                                            required
+                                            placeholder="Enter 6-digit OTP"
+                                            value={reactivationOtp}
+                                            onChange={(e) => setReactivationOtp(e.target.value)}
+                                            className="landing-field font-mono text-center tracking-widest text-base"
+                                        />
+                                    </div>
+
+                                    <button
+                                        type="submit"
+                                        disabled={submitting || !reactivationOtp.trim()}
+                                        className="landing-submit-btn"
+                                    >
+                                        {submitting
+                                            ? 'Activating & Signing In...'
+                                            : 'Verify OTP & Sign In'}
+                                    </button>
+                                </form>
+
+                                <div className="flex items-center justify-between text-xs pt-1">
+                                    <button
+                                        type="button"
+                                        disabled={resendingReactivationOtp || submitting}
+                                        onClick={handleSendReactivationOtp}
+                                        className="inline-flex items-center gap-1.5 font-semibold text-[#1D4B2C] hover:underline disabled:opacity-50"
+                                    >
+                                        <RotateCcw className="w-3.5 h-3.5" />
+                                        <span>
+                                            {resendingReactivationOtp ? 'Resending...' : 'Resend OTP'}
+                                        </span>
+                                    </button>
+
+                                    <button
+                                        type="button"
+                                        disabled={submitting || resendingReactivationOtp}
+                                        onClick={() => {
+                                            resetReactivationState();
+                                            setErrorMsg('');
+                                            setSuccessMsg('');
+                                        }}
+                                        className="text-gray-500 hover:text-gray-800 hover:underline disabled:opacity-50"
+                                    >
+                                        Back to Sign In
+                                    </button>
+                                </div>
                             </div>
                         )}
 
@@ -951,15 +1371,8 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                         )}
                     </div>
 
-                    <div className="pt-4 mt-4 border-t border-gray-100 flex items-center justify-between text-[11px] text-gray-400 shrink-0">
-                        <span>Graduated or inactive account?</span>
-                        <button
-                            type="button"
-                            onClick={() => setShowPetitionModal(true)}
-                            className="font-semibold text-[#1D4B2C] hover:underline"
-                        >
-                            Request Certificate Access
-                        </button>
+                    <div className="pt-4 mt-4 border-t border-gray-100 text-center text-[11px] text-gray-400 shrink-0">
+                        Closed accounts can sign in above to view and download stored certificates.
                     </div>
                 </div>
             </div>
@@ -1047,7 +1460,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                                 <p>This Notice applies to the following individuals whose personal data we process through OmnEvent:</p>
                                 <ul className="list-disc pl-5 mt-1 space-y-0.5">
                                     <li><strong>Students</strong> — currently enrolled DWCC students creating accounts, verifying enrollment against department semester masterlists, logging RFID event attendance, submitting post-event evaluations, and claiming digital certificates</li>
-                                    <li><strong>Graduated or Inactive Students</strong> — former DWCC students requesting certificate access or verifying previously issued event certificates</li>
+                                    <li><strong>Graduated or Inactive Students</strong> — former DWCC students accessing stored certificates or verifying previously issued event certificates</li>
                                     <li><strong>Student Organization Officers &amp; Event Organizers</strong> — authorized student leaders managing event proposals, attendance logs, and event evaluations</li>
                                     <li><strong>Faculty Advisers &amp; Campus Administrators</strong> — DWCC personnel reviewing, approving, and auditing campus events and institutional records</li>
                                 </ul>
@@ -1076,7 +1489,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                                     <li><strong>Verify Enrollment Status</strong> — automatically cross-reference your DWCC Student ID, name, and department against your department&apos;s official semester masterlist prior to activating your account</li>
                                     <li><strong>Authenticate &amp; Secure Access</strong> — create your student portal account, manage role-based dashboard permissions, and prevent unauthorized access</li>
                                     <li><strong>Manage Event Attendance &amp; Evaluations</strong> — record accurate RFID attendance and gate digital certificate access behind required post-event feedback</li>
-                                    <li><strong>Issue &amp; Verify Digital Certificates</strong> — generate authentic, verifiable event certificates for current, graduated, or inactive students</li>
+                                    <li><strong>Issue &amp; Verify Digital Certificates</strong> — generate authentic, verifiable event certificates for current, graduated, or closed accounts</li>
                                 </ul>
                             </div>
 
@@ -1099,7 +1512,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                                 </p>
                                 <ul className="list-disc pl-5 mt-1 space-y-0.5">
                                     <li><strong>Active Account &amp; Masterlist Verification Data</strong> — retained while you remain an active student at DWCC</li>
-                                    <li><strong>Certificate &amp; Attendance Verification Records</strong> — retained for institutional archival and certificate authenticity verification purposes (including via the Verify Certificate and Request Certificate Access features after graduation or inactivity)</li>
+                                    <li><strong>Certificate &amp; Attendance Verification Records</strong> — retained for institutional archival and certificate authenticity verification purposes (including via the Verify Certificate feature and read-only certificate access for closed accounts)</li>
                                 </ul>
                             </div>
 
@@ -1157,98 +1570,6 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                                 I Agree
                             </button>
                         </div>
-                    </div>
-                </div>
-            )}
-
-            {showPetitionModal && (
-                <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
-                    <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
-                        <div className="flex items-center justify-between border-b border-gray-100 pb-3">
-                            <h3 className="text-sm font-bold text-gray-900">
-                                Alumni Certificate Access Petition
-                            </h3>
-                            <button
-                                type="button"
-                                onClick={() => setShowPetitionModal(false)}
-                                className="text-gray-400 hover:text-gray-700 text-xs font-bold"
-                            >
-                                ✕
-                            </button>
-                        </div>
-                        <p className="text-xs text-gray-600">
-                            Enter your former DWCC account email to locate your record and an active personal email where ISSO can send access updates and certificates.
-                        </p>
-                        <form onSubmit={handlePetitionSubmit} className="space-y-3">
-                            <div>
-                                <label className="block text-xs font-semibold text-gray-700 mb-1">
-                                    Former DWCC Student ID
-                                </label>
-                                <input
-                                    type="text"
-                                    required
-                                    placeholder="e.g., 2020-00185"
-                                    value={petitionId}
-                                    onChange={(e) => setPetitionId(e.target.value)}
-                                    className="landing-field"
-                                />
-                            </div>
-                            <div>
-                                <label className="block text-xs font-semibold text-gray-700 mb-1">
-                                    Former DWCC Email (Account Login)
-                                </label>
-                                <input
-                                    type="email"
-                                    required
-                                    placeholder="former.student@dwcc.edu.ph"
-                                    value={petitionEmail}
-                                    onChange={(e) => setPetitionEmail(e.target.value)}
-                                    className="landing-field"
-                                />
-                            </div>
-                            <div>
-                                <label className="block text-xs font-semibold text-gray-700 mb-1">
-                                    Active Personal Email
-                                </label>
-                                <input
-                                    type="email"
-                                    required
-                                    placeholder="yourname@gmail.com"
-                                    value={petitionPersonalEmail}
-                                    onChange={(e) => setPetitionPersonalEmail(e.target.value)}
-                                    className="landing-field"
-                                />
-                            </div>
-                            <div>
-                                <label className="block text-xs font-semibold text-gray-700 mb-1">
-                                    Reason for Request
-                                </label>
-                                <textarea
-                                    rows="3"
-                                    required
-                                    placeholder="e.g., Needed for employment credential verification"
-                                    value={petitionReason}
-                                    onChange={(e) => setPetitionReason(e.target.value)}
-                                    className="landing-field"
-                                />
-                            </div>
-                            <div className="flex justify-end gap-2 pt-2">
-                                <button
-                                    type="button"
-                                    onClick={() => setShowPetitionModal(false)}
-                                    className="px-4 py-2 rounded-xl border border-gray-200 text-xs font-semibold text-gray-600 hover:bg-gray-50"
-                                >
-                                    Cancel
-                                </button>
-                                <button
-                                    type="submit"
-                                    disabled={submitting}
-                                    className="px-4 py-2 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold disabled:opacity-50"
-                                >
-                                    {submitting ? 'Submitting...' : 'Submit Petition'}
-                                </button>
-                            </div>
-                        </form>
                     </div>
                 </div>
             )}

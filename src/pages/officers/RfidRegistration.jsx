@@ -200,9 +200,9 @@ export default function RfidRegistration() {
   }, [students, searchQuery, statusFilter]);
 
   const headerCenterContent = (
-    <div className="flex items-center gap-4">
+    <div className="flex items-center gap-4 rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] px-3.5 py-1.5">
       <div>
-        <p className="text-[10px] font-medium text-gray-400 leading-none">
+        <p className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none">
           Department Scope
         </p>
         <p className="text-xs font-bold text-gray-900 mt-1">
@@ -220,12 +220,15 @@ export default function RfidRegistration() {
       footerTagline="DWCC · Campus management"
     >
       <div className="space-y-6">
-        {/* PAGE HEADER (Matches StudentMasterlist.jsx) */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        {/* PAGE HEADER */}
+        <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 rounded-2xl border border-[#DCE8E0] bg-gradient-to-r from-[#F7FAF8] via-white to-white p-5 sm:p-6 shadow-2xs">
           <div>
-            <p className="text-[11px] font-bold tracking-wider uppercase text-gray-400">
-              STUDENT MANAGEMENT / RFID REGISTRATION
-            </p>
+            <div className="inline-flex items-center gap-2">
+              <span className="h-2 w-2 rounded-full bg-[#1D4B2C]" />
+              <p className="text-[11px] font-bold tracking-wider uppercase text-[#1D4B2C]">
+                {departmentName}
+              </p>
+            </div>
             <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900 mt-1">
               Student RFID Registration
             </h1>
@@ -238,23 +241,23 @@ export default function RfidRegistration() {
             <button
               type="button"
               onClick={() => navigate('/officers/masterlist')}
-              className="inline-flex items-center gap-2 px-4 py-3 rounded-2xl border border-gray-200 bg-white hover:bg-gray-50 text-gray-700 text-xs font-semibold shadow-2xs transition-colors"
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-gray-200 bg-white hover:bg-[#F7FAF8] hover:border-[#1D4B2C] text-gray-700 hover:text-[#1D4B2C] text-xs font-semibold shadow-2xs transition-colors cursor-pointer"
             >
-              <ArrowLeft className="w-4 h-4 text-gray-500" />
+              <ArrowLeft className="w-3.5 h-3.5 text-gray-500" />
               <span>Back to Masterlist</span>
             </button>
 
-            <div className="inline-flex items-center gap-3 px-4 py-3 rounded-2xl bg-[#E1EFE6]/75 border border-[#C6DFCF]">
-              <div className="w-7 h-7 rounded-full bg-[#1D4B2C]/10 text-[#1D4B2C] flex items-center justify-center">
+            <div className="inline-flex items-center gap-3 px-4 py-2 rounded-xl bg-[#F2F7F4] border border-[#DCE8E0]">
+              <div className="w-7 h-7 rounded-lg bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center">
                 <CheckCircle2 className="w-4 h-4" />
               </div>
               <div>
-                <p className="text-xs font-bold text-[#1D4B2C] leading-tight">
+                <p className="text-xs font-bold text-[#1D4B2C] leading-tight tabular-nums">
                   {loadingDirectory
                     ? 'Loading registry...'
                     : `${registeredCount.toLocaleString()} of ${students.length.toLocaleString()} cards linked`}
                 </p>
-                <p className="text-[11px] text-[#1D4B2C]/80 mt-0.5">
+                <p className="text-[11px] text-[#1D4B2C]/80 mt-0.5 tabular-nums">
                   {registeredCount} registered · {unregisteredCount} unregistered
                 </p>
               </div>
@@ -263,8 +266,8 @@ export default function RfidRegistration() {
         </div>
 
         {/* SECTION 1: TWO-STEP RFID SCAN & DWCC ID BINDING CARD */}
-        <section className="rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs space-y-5">
-          <div className="flex items-start justify-between gap-4">
+        <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-5">
+          <div className="flex items-start justify-between gap-4 pb-4 border-b border-gray-100">
             <div>
               <h2 className="text-base font-bold text-gray-900">
                 Scan &amp; Assign RFID Card
@@ -273,7 +276,7 @@ export default function RfidRegistration() {
                 Keep the cursor in <span className="font-semibold text-gray-700">Step 1</span> when tapping a physical RFID card. Focus automatically advances to <span className="font-semibold text-gray-700">Step 2</span> so you can enter the DWCC ID Number and press <span className="font-semibold text-gray-700">Enter</span>.
               </p>
             </div>
-            <div className="w-8 h-8 rounded-lg bg-[#F2F7F4] text-[#1D4B2C] flex items-center justify-center shrink-0">
+            <div className="w-8 h-8 rounded-lg bg-[#F2F7F4] border border-[#DCE8E0] text-[#1D4B2C] flex items-center justify-center shrink-0">
               <CreditCard className="w-4 h-4" />
             </div>
           </div>
@@ -297,7 +300,7 @@ export default function RfidRegistration() {
               <button
                 type="button"
                 onClick={() => setBanner(null)}
-                className="text-[11px] font-bold underline shrink-0"
+                className="text-[11px] font-bold underline shrink-0 cursor-pointer"
               >
                 Dismiss
               </button>
@@ -305,7 +308,7 @@ export default function RfidRegistration() {
           )}
 
           {pendingOverwrite && (
-            <div className="p-4 rounded-xl border border-amber-200 bg-amber-50/80 text-xs text-amber-900 space-y-3">
+            <div className="p-4 rounded-xl border border-[#F1E1BE] bg-[#FBF4E4] text-xs text-[#8A5D10] space-y-3">
               <p className="font-medium">
                 <strong className="font-bold">
                   {getStudentDisplayName(pendingOverwrite.student)} (
@@ -326,7 +329,7 @@ export default function RfidRegistration() {
                   type="button"
                   disabled={submitting}
                   onClick={() => submitRfidBinding(true)}
-                  className="px-4 py-2 rounded-xl bg-amber-700 hover:bg-amber-800 text-white font-semibold transition-colors disabled:opacity-50"
+                  className="px-4 py-2 rounded-xl bg-amber-700 hover:bg-amber-800 text-white font-semibold transition-colors disabled:opacity-50 cursor-pointer"
                 >
                   Replace Existing RFID
                 </button>
@@ -337,7 +340,7 @@ export default function RfidRegistration() {
                     setPendingOverwrite(null);
                     rfidInputRef.current?.focus();
                   }}
-                  className="px-4 py-2 rounded-xl border border-amber-300 bg-white hover:bg-amber-100/60 text-amber-900 font-semibold transition-colors"
+                  className="px-4 py-2 rounded-xl border border-amber-300 bg-white hover:bg-amber-100/60 text-amber-900 font-semibold transition-colors cursor-pointer"
                 >
                   Cancel
                 </button>
@@ -357,7 +360,7 @@ export default function RfidRegistration() {
                 Step 1 · Scan RFID Card UID
               </label>
               <div className="relative">
-                <CreditCard className="w-4 h-4 text-[#1D4B2C] absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <CreditCard className="w-4 h-4 text-[#1D4B2C] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   id="rfid-scan-input"
                   ref={rfidInputRef}
@@ -367,7 +370,7 @@ export default function RfidRegistration() {
                   onChange={(e) => setRfidUid(e.target.value)}
                   onKeyDown={handleRfidKeyDown}
                   placeholder="Tap RFID card on scanner..."
-                  className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border-2 border-[#1D4B2C]/75 bg-[#FAFDFB] font-mono text-xs font-semibold text-gray-900 focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
+                  className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border-2 border-[#1D4B2C]/75 bg-[#FAFDFB] focus:bg-white font-mono text-xs font-semibold text-gray-900 focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
                 />
               </div>
             </div>
@@ -386,7 +389,7 @@ export default function RfidRegistration() {
                 value={dwccIdNumber}
                 onChange={(e) => setDwccIdNumber(e.target.value)}
                 placeholder="e.g. 12345"
-                className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 bg-white font-mono text-xs font-semibold text-gray-900 focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 bg-[#FAFDFB] focus:bg-white font-mono text-xs font-semibold text-gray-900 focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
               />
             </div>
 
@@ -394,7 +397,7 @@ export default function RfidRegistration() {
               <button
                 type="submit"
                 disabled={submitting || !rfidUid.trim() || !dwccIdNumber.trim()}
-                className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold transition-colors disabled:opacity-40"
+                className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold transition-colors disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
               >
                 <UserCheck className="w-4 h-4" />
                 <span>{submitting ? 'Binding...' : 'Save RFID'}</span>
@@ -409,7 +412,7 @@ export default function RfidRegistration() {
                     setPendingOverwrite(null);
                     rfidInputRef.current?.focus();
                   }}
-                  className="px-3 py-2.5 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-xs font-semibold text-gray-600 transition-colors"
+                  className="px-3 py-2.5 rounded-xl border border-gray-200 bg-white hover:bg-[#F7FAF8] hover:border-[#1D4B2C] text-xs font-semibold text-gray-600 hover:text-[#1D4B2C] transition-colors cursor-pointer"
                 >
                   Clear
                 </button>
@@ -419,8 +422,8 @@ export default function RfidRegistration() {
         </section>
 
         {/* SECTION 2: DEPARTMENT STUDENT RFID DIRECTORY */}
-        <section className="rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs space-y-5">
-          <div className="flex items-start justify-between gap-4">
+        <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-5">
+          <div className="flex items-start justify-between gap-4 pb-4 border-b border-gray-100">
             <div>
               <h2 className="text-base font-bold text-gray-900">
                 Department Student RFID Directory
@@ -434,7 +437,7 @@ export default function RfidRegistration() {
                 type="button"
                 onClick={fetchStudentDirectory}
                 disabled={loadingDirectory}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-xs font-semibold text-gray-700 transition-colors disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-gray-200 bg-white hover:bg-[#F7FAF8] hover:border-[#1D4B2C] text-xs font-semibold text-gray-700 hover:text-[#1D4B2C] transition-colors disabled:opacity-50 cursor-pointer"
               >
                 <RefreshCw
                   className={`w-3.5 h-3.5 text-gray-500 ${
@@ -443,7 +446,7 @@ export default function RfidRegistration() {
                 />
                 <span>Refresh</span>
               </button>
-              <div className="w-8 h-8 rounded-lg bg-[#F2F7F4] text-[#1D4B2C] flex items-center justify-center">
+              <div className="w-8 h-8 rounded-lg bg-[#F2F7F4] border border-[#DCE8E0] text-[#1D4B2C] flex items-center justify-center">
                 <ShieldCheck className="w-4 h-4" />
               </div>
             </div>
@@ -464,10 +467,10 @@ export default function RfidRegistration() {
                   key={tab.id}
                   type="button"
                   onClick={() => setStatusFilter(tab.id)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                  className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer tabular-nums ${
                     statusFilter === tab.id
-                      ? 'bg-[#E1EFE6] text-[#1D4B2C]'
-                      : 'text-gray-500 hover:bg-gray-50 hover:text-gray-800'
+                      ? 'bg-[#1D4B2C] text-white'
+                      : 'bg-[#F2F7F4] text-gray-700 hover:bg-[#E1EFE6]'
                   }`}
                 >
                   {tab.label}
@@ -476,43 +479,43 @@ export default function RfidRegistration() {
             </div>
 
             <div className="relative w-full md:w-80">
-              <Search className="w-4 h-4 text-gray-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <Search className="w-4 h-4 text-gray-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search by DWCC ID, name, Gmail, or RFID..."
-                className="w-full pl-10 pr-3.5 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
+                className="w-full pl-10 pr-3.5 py-2 rounded-xl border border-gray-200 bg-[#FAFDFB] focus:bg-white text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
               />
             </div>
           </div>
 
           {/* Table */}
-          <div className="overflow-x-auto border border-gray-100 rounded-xl">
+          <div className="overflow-x-auto border border-gray-200/90 rounded-xl">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="bg-[#F7FAF8] text-[10px] font-bold uppercase tracking-wider text-gray-400 border-b border-gray-100">
-                  <th className="py-3 px-4">DWCC ID No.</th>
-                  <th className="py-3 px-3">Student Name &amp; DWCC Gmail</th>
-                  <th className="py-3 px-3">Assigned RFID UID</th>
-                  <th className="py-3 px-4 text-right">RFID Status</th>
+                <tr className="bg-[#FAFDFB] text-[10px] font-bold uppercase tracking-wider text-gray-400 border-b border-gray-100">
+                  <th className="py-3.5 px-4">DWCC ID No.</th>
+                  <th className="py-3.5 px-3">Student Name &amp; DWCC Gmail</th>
+                  <th className="py-3.5 px-3">Assigned RFID UID</th>
+                  <th className="py-3.5 px-4 text-right">RFID Status</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100 text-xs">
                 {loadingDirectory ? (
                   <tr>
-                    <td colSpan="4" className="py-8 text-center text-gray-400">
+                    <td colSpan="4" className="py-10 text-center text-gray-400">
                       Loading department student directory...
                     </td>
                   </tr>
                 ) : filteredStudents.length === 0 ? (
                   <tr>
-                    <td colSpan="4" className="py-8 text-center text-gray-400">
+                    <td colSpan="4" className="py-10 text-center text-gray-400">
                       No student records match the current filter.
                     </td>
                   </tr>
                 ) : (
-                  filteredStudents.map((student) => {
+                  filteredStudents.map((student, idx) => {
                     const displayName = getStudentDisplayName(student);
                     const isSelectedRow =
                       dwccIdNumber.trim().toLowerCase() ===
@@ -532,14 +535,14 @@ export default function RfidRegistration() {
                         }}
                         className={`cursor-pointer transition-colors ${
                           isSelectedRow
-                            ? 'bg-[#E1EFE6]/55'
-                            : 'hover:bg-[#F7FAF8]'
+                            ? 'bg-[#E1EFE6]/65'
+                            : `${idx % 2 === 1 ? 'bg-[#FAFDFB]/60' : 'bg-white'} hover:bg-[#F7FAF8]`
                         }`}
                       >
-                        <td className="py-3 px-4 font-mono font-bold text-gray-900 whitespace-nowrap">
+                        <td className="py-3.5 px-4 font-mono font-bold text-gray-900 whitespace-nowrap">
                           {student.dwcc_id_number || '—'}
                         </td>
-                        <td className="py-3 px-3">
+                        <td className="py-3.5 px-3">
                           <p className="font-bold text-gray-900">
                             {displayName || 'Unnamed Student'}
                           </p>
@@ -547,17 +550,17 @@ export default function RfidRegistration() {
                             {student.email || 'No DWCC Gmail'}
                           </p>
                         </td>
-                        <td className="py-3 px-3 font-mono text-gray-700 whitespace-nowrap">
+                        <td className="py-3.5 px-3 font-mono text-gray-700 whitespace-nowrap">
                           {student.rfid_tag_uid || '—'}
                         </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <td className="py-3.5 px-4 text-right whitespace-nowrap">
                           {student.rfid_tag_uid ? (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-semibold">
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#F2F7F4] border border-[#DCE8E0] text-[#1D4B2C] text-[11px] font-semibold">
                               <CheckCircle2 className="w-3 h-3" />
                               <span>Registered</span>
                             </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-50 text-amber-800 border border-amber-200/80 text-[11px] font-semibold">
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#FBF4E4] text-[#8A5D10] border border-[#F1E1BE] text-[11px] font-semibold">
                               <span>Unregistered</span>
                             </span>
                           )}

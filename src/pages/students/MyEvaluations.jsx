@@ -61,6 +61,42 @@ function unwrapProxyPayload(payload) {
   return payload || {};
 }
 
+function parseQuestionOptions(rawOptions) {
+  let list = rawOptions;
+  if (typeof list === 'string') {
+    try {
+      list = JSON.parse(list);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  return list
+    .map((opt) => {
+      if (typeof opt === 'string' || typeof opt === 'number') {
+        const label = String(opt).trim();
+        return label ? { value: label, label } : null;
+      }
+      if (opt && typeof opt === 'object') {
+        const label = String(opt.label ?? opt.value ?? opt.text ?? '').trim();
+        const value = String(opt.value ?? opt.label ?? opt.text ?? '').trim();
+        return label || value ? { value: value || label, label: label || value } : null;
+      }
+      return null;
+    })
+    .filter(Boolean);
+}
+
+function serializeAnswerValue(val) {
+  if (Array.isArray(val)) {
+    return val
+      .map((item) => String(item ?? '').trim())
+      .filter(Boolean)
+      .join(', ');
+  }
+  return String(val ?? '').trim();
+}
+
 export default function MyEvaluations() {
   const { profile } = useAuth();
   const [attendedEvents, setAttendedEvents] = useState([]);
@@ -222,7 +258,7 @@ export default function MyEvaluations() {
         const setupData = await callProxy('getEventPublishSetup', {
           eventId: ev.event_id,
           templateId: ev.template_id || null,
-          approvalStatus: ev.approval_status,
+          eventStatus: ev.event_status || ev.approval_status,
         });
         const setupContainer = unwrapProxyPayload(setupData);
         rawTemplate =
@@ -244,13 +280,27 @@ export default function MyEvaluations() {
     });
   };
 
+  const toggleCheckboxOption = (questionId, optionValue) => {
+    setAnswers((prev) => {
+      const current = Array.isArray(prev[questionId]) ? prev[questionId] : [];
+      const exists = current.includes(optionValue);
+      const next = exists
+        ? current.filter((item) => item !== optionValue)
+        : [...current, optionValue];
+      return {
+        ...prev,
+        [questionId]: next,
+      };
+    });
+  };
+
   const handleSubmitEvaluation = async (e) => {
     e.preventDefault();
     if (!activeEvent || !profile?.user_id) return;
     setErrorMsg('');
 
     const missingRequired = questions.find(
-      (q) => q.is_required && !String(answers[q.question_id] ?? '').trim()
+      (q) => q.is_required && !serializeAnswerValue(answers[q.question_id])
     );
     if (missingRequired) {
       setErrorMsg(
@@ -267,7 +317,7 @@ export default function MyEvaluations() {
 
       const responseRows = questions
         .map((q) => {
-          const cleanAnswer = String(answers[q.question_id] ?? '').trim();
+          const cleanAnswer = serializeAnswerValue(answers[q.question_id]);
           if (!cleanAnswer) return null;
           return {
             event_id: activeEvent.event_id,
@@ -611,60 +661,105 @@ export default function MyEvaluations() {
                   generate your certificate.
                 </p>
               ) : (
-                questions.map((q, idx) => (
-                  <div key={q.question_id} className="space-y-2">
-                    <label className="block text-xs font-semibold text-gray-800">
-                      {idx + 1}. {q.question_text}{' '}
-                      {q.is_required && <span className="text-red-500">*</span>}
-                    </label>
+                questions.map((q, idx) => {
+                  const choiceOptions = parseQuestionOptions(q.options);
+                  const isMultipleChoice =
+                    q.question_type === 'Multiple Choice' &&
+                    choiceOptions.length > 0;
+                  const isCheckbox =
+                    String(q.choice_mode || '').toLowerCase() === 'checkbox';
 
-                    {q.question_type === 'Likert Scale' ? (
-                      <div className="grid grid-cols-5 gap-2">
-                        {[
-                          { val: '5', label: '5 · Strongly Agree' },
-                          { val: '4', label: '4 · Agree' },
-                          { val: '3', label: '3 · Neutral' },
-                          { val: '2', label: '2 · Disagree' },
-                          { val: '1', label: '1 · Strongly Disagree' },
-                        ].map((opt) => {
-                          const selected = answers[q.question_id] === opt.val;
-                          return (
-                            <button
-                              key={opt.val}
-                              type="button"
-                              onClick={() =>
-                                setAnswers((prev) => ({
-                                  ...prev,
-                                  [q.question_id]: opt.val,
-                                }))
-                              }
-                              className={`py-2 px-1.5 rounded-xl border text-[11px] font-semibold text-center transition-colors ${
-                                selected
-                                  ? 'bg-[#1D4B2C] text-white border-[#1D4B2C]'
-                                  : 'bg-[#F7FAF8] text-gray-700 border-gray-200 hover:border-[#1D4B2C]/50'
-                              }`}
-                            >
-                              {opt.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    ) : (
-                      <textarea
-                        rows={3}
-                        placeholder="Write your feedback here..."
-                        value={answers[q.question_id] || ''}
-                        onChange={(e) =>
-                          setAnswers((prev) => ({
-                            ...prev,
-                            [q.question_id]: e.target.value,
-                          }))
-                        }
-                        className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
-                      />
-                    )}
-                  </div>
-                ))
+                  return (
+                    <div key={q.question_id} className="space-y-2">
+                      <label className="block text-xs font-semibold text-gray-800">
+                        {idx + 1}. {q.question_text}{' '}
+                        {q.is_required && (
+                          <span className="text-red-500">*</span>
+                        )}
+                      </label>
+
+                      {isMultipleChoice && isCheckbox ? (
+                        <div className="space-y-2">
+                          {choiceOptions.map((opt) => {
+                            const selectedList = Array.isArray(
+                              answers[q.question_id]
+                            )
+                              ? answers[q.question_id]
+                              : [];
+                            const checked = selectedList.includes(opt.value);
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                onClick={() =>
+                                  toggleCheckboxOption(q.question_id, opt.value)
+                                }
+                                className={`w-full text-left py-2.5 px-3.5 rounded-xl border text-xs font-medium transition-colors flex items-center justify-between ${
+                                  checked
+                                    ? 'bg-[#F2F7F4] text-[#1D4B2C] border-[#1D4B2C] font-semibold'
+                                    : 'bg-[#F7FAF8] text-gray-700 border-gray-200 hover:border-[#1D4B2C]/50'
+                                }`}
+                              >
+                                <span>{opt.label}</span>
+                                <span
+                                  className={`w-4 h-4 rounded border flex items-center justify-center text-[10px] ${
+                                    checked
+                                      ? 'bg-[#1D4B2C] border-[#1D4B2C] text-white'
+                                      : 'border-gray-300 bg-white'
+                                  }`}
+                                >
+                                  {checked ? '✓' : ''}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : isMultipleChoice ? (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {choiceOptions.map((opt) => {
+                            const selected = answers[q.question_id] === opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                onClick={() =>
+                                  setAnswers((prev) => ({
+                                    ...prev,
+                                    [q.question_id]: opt.value,
+                                  }))
+                                }
+                                className={`py-2.5 px-3 rounded-xl border text-xs font-semibold text-left transition-colors ${
+                                  selected
+                                    ? 'bg-[#1D4B2C] text-white border-[#1D4B2C]'
+                                    : 'bg-[#F7FAF8] text-gray-700 border-gray-200 hover:border-[#1D4B2C]/50'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <textarea
+                          rows={3}
+                          placeholder="Write your feedback here..."
+                          value={
+                            typeof answers[q.question_id] === 'string'
+                              ? answers[q.question_id]
+                              : ''
+                          }
+                          onChange={(e) =>
+                            setAnswers((prev) => ({
+                              ...prev,
+                              [q.question_id]: e.target.value,
+                            }))
+                          }
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
+                        />
+                      )}
+                    </div>
+                  );
+                })
               )}
 
               <div className="flex justify-end gap-2 pt-4 border-t border-gray-100">

@@ -8,31 +8,45 @@ import {
   Award,
   ClipboardCheck,
   Users,
-  LayoutDashboard, CalendarCheck, ScanLine, ClipboardList, LayoutGrid, UserCheck, FileCheck2, Database, ShieldAlert,
+  LayoutDashboard,
+  CalendarCheck,
+  ClipboardList,
+  LayoutGrid,
+  UserCheck,
+  Database,
+  ShieldAlert,
+  CalendarDays,
+  FileBarChart2,
+  BarChart3,
+  RotateCcw,
+  Coins,
 } from 'lucide-react';
-
 
 // Public Pages
 import LandingPortal from './pages/landing/LandingPortal';
 import ResetPassword from './pages/landing/resetPassword';
 import Settings from './shared/Settings';
 
-// Student Portal Pages
+// Student & Closed-Account Certificate Archive Pages
 import BrowseEvents from './pages/students/BrowseEvents';
 import MyEvaluations from './pages/students/MyEvaluations';
 import MyCertificates from './pages/students/MyCertificates';
+import MyFines from './pages/students/Fines';
 
 // Officer Portal Pages
 import Overview from './pages/officers/Overview';
 import Masterlist from './pages/officers/StudentMasterlist';
 import Events from './pages/officers/Events';
 import CreateEvent from './pages/officers/CreateEvent';
+import EditEvent from './pages/officers/EditEvent';
 import Facility from './pages/officers/Facilities';
 import PublishEvent from './pages/officers/Publish';
 import Attendance from './pages/officers/Attendance';
 import Evaluations from './pages/officers/Evaluations';
 import RfidRegistration from './pages/officers/RfidRegistration';
 import RegisteredParticipants from './pages/officers/RegisteredParticipants';
+import Reports from './pages/officers/Reports';
+import FinesLedger from './pages/officers/Fines';
 
 // Adviser Portal Pages
 import AdviserOverview from './pages/advisers/Overview';
@@ -40,13 +54,30 @@ import AdviserAccounts from './pages/advisers/Accounts';
 import AdviserEvents from './pages/advisers/Events';
 import AdviserEvaluations from './pages/advisers/Evaluations';
 import AdviserCertificates from './pages/advisers/Certificates';
+import AdviserReports from './pages/advisers/Reports';
+
+// Admin Office Portal Pages
+import AdminOverview from './pages/admin-office/Overview';
+import AdminEvents from './pages/admin-office/EventProposals';
+import AdminFacilityRequests from './pages/admin-office/FacilityRequests';
+import AdminFacilitySchedules from './pages/admin-office/FacilitySchedule';
+import AdminReports from './pages/admin-office/Reports';
 
 // ISSO Portal Pages
 import ISSOOverview from './pages/isso-super-admin/Overview';
 import ISSOAccounts from './pages/isso-super-admin/Accounts';
-import ISSOPetitions from './pages/isso-super-admin/Petitions';
 import ISSORetention from './pages/isso-super-admin/Retention';
 import ISSOAuditLogs from './pages/isso-super-admin/AuditLogs';
+
+const CLOSED_CERTIFICATES_ROUTE = '/closed/certificates';
+
+function isClosedAccount(profile) {
+  return (
+    String(profile?.account_status ?? profile?.status ?? '')
+      .trim()
+      .toLowerCase() === 'closed'
+  );
+}
 
 const ROLE_PORTAL_CONFIG = {
   Student: {
@@ -55,6 +86,7 @@ const ROLE_PORTAL_CONFIG = {
       { label: 'Events', to: '/students/events', icon: Calendar },
       { label: 'Evaluations', to: '/students/evaluations', icon: ClipboardCheck },
       { label: 'Certificates', to: '/students/certificates', icon: Award },
+      { label: 'Fines & Ledger', to: '/students/fines', icon: Coins },
     ],
   },
   'Department Officer': {
@@ -63,20 +95,31 @@ const ROLE_PORTAL_CONFIG = {
       { label: 'Overview', to: '/officers/overview', icon: LayoutDashboard },
       { label: 'Student Masterlist', to: '/officers/masterlist', icon: Users },
       { label: 'Events', to: '/officers/events', icon: CalendarCheck },
-      { label: 'Facility Schedule', to: '/officers/facilities', icon: Calendar, },
-      { label: 'Publish & Event Setup', to: '/officers/publish-event', icon: ScanLine, },
-      { label: 'Attendance', to: '/officers/attendance', icon: ClipboardCheck, },
+      { label: 'Facility Schedule', to: '/officers/facilities', icon: Calendar },
+      { label: 'Attendance', to: '/officers/attendance', icon: ClipboardCheck },
       { label: 'Evaluations', to: '/officers/evaluations', icon: ClipboardList },
+      { label: 'Fines & Ledger', to: '/officers/fines', icon: Coins },
+      { label: 'Reports', to: '/officers/reports', icon: RotateCcw },
     ],
   },
   'Department Adviser': {
     portalLabel: 'DEPARTMENT ADVISER',
     navItems: [
-      { label: 'Overview', to: '/adviser/overview', icon: LayoutGrid, },
-      { label: 'Officer Access Management', to: '/adviser/accounts', icon: UserCheck, },
-      { label: 'Department Events', to: '/adviser/events', icon: Calendar, },
-      { label: 'Department Evaluations', to: '/adviser/evaluations', icon: ClipboardCheck, },
-      { label: 'Distributed Certificates', to: '/adviser/certificates', icon: Award, },
+      { label: 'Overview', to: '/adviser/overview', icon: LayoutGrid },
+      { label: 'Officer Access Management', to: '/adviser/accounts', icon: UserCheck },
+      { label: 'Department Events', to: '/adviser/events', icon: Calendar },
+      { label: 'Department Evaluations', to: '/adviser/evaluations', icon: ClipboardCheck },
+      { label: 'Distributed Certificates', to: '/adviser/certificates', icon: Award },
+      { label: 'Reports', to: '/adviser/reports', icon: BarChart3 },
+    ],
+  },
+  'Admin Office Personnel': {
+    portalLabel: 'ADMIN OFFICE PORTAL',
+    navItems: [
+      { label: 'Overview', to: '/admin-office/overview', icon: LayoutGrid },
+      { label: 'All Events Review', to: '/admin-office/events', icon: ClipboardCheck },
+      { label: 'Approved Facility Schedule', to: '/admin-office/facility-schedule', icon: CalendarDays },
+      { label: 'Reports', to: '/admin-office/reports', icon: FileBarChart2 },
     ],
   },
   'ISSO System Admin': {
@@ -84,12 +127,34 @@ const ROLE_PORTAL_CONFIG = {
     navItems: [
       { label: 'Overview', to: '/isso/overview', icon: LayoutGrid },
       { label: 'Account Management', to: '/isso/accounts', icon: Users },
-      { label: 'Alumni Petitions', to: '/isso/petitions', icon: FileCheck2 }, 
       { label: '5-Yr Data Retention', to: '/isso/retention', icon: Database },
       { label: 'Audit Logs', to: '/isso/audit-logs', icon: ShieldAlert },
     ],
   },
 };
+
+function ClosedAccountCertificatesGuard({ children }) {
+  const { session, profile, role, loading } = useAuth();
+
+  if (loading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F2F7F4] text-[#1D4B2C] text-sm font-medium">
+        Loading OmnEvent DWCC...
+      </div>
+    );
+  }
+
+  if (!session) {
+    return <Navigate to="/login" replace />;
+  }
+
+  if (!isClosedAccount(profile)) {
+    const target = getDefaultRouteForRole(role);
+    return <Navigate to={target || '/login'} replace />;
+  }
+
+  return children;
+}
 
 function RoleSettingsPage() {
   const { role } = useAuth();
@@ -107,7 +172,7 @@ function RoleSettingsPage() {
 }
 
 function HomeRedirect() {
-  const { session, role, loading } = useAuth();
+  const { session, profile, role, loading } = useAuth();
 
   if (loading) {
     return (
@@ -121,10 +186,13 @@ function HomeRedirect() {
     return <Navigate to="/login" replace />;
   }
 
+  if (isClosedAccount(profile)) {
+    return <Navigate to={CLOSED_CERTIFICATES_ROUTE} replace />;
+  }
+
   const target = getDefaultRouteForRole(role);
   return <Navigate to={target || '/login'} replace />;
 }
-
 
 export default function App() {
   useEffect(() => {
@@ -168,6 +236,7 @@ export default function App() {
       window.removeEventListener('keydown', handleKeyDown, { capture: true });
     };
   }, []);
+
   return (
     <AuthProvider>
       <BrowserRouter>
@@ -180,7 +249,17 @@ export default function App() {
           <Route path="/signup" element={<LandingPortal initialTab="signup" />} />
           <Route path="/verify" element={<LandingPortal initialTab="verify" />} />
           <Route path="/verify/:code" element={<LandingPortal initialTab="verify" />} />
-          <Route path='/reset-password' element={<ResetPassword />} />
+          <Route path="/reset-password" element={<ResetPassword />} />
+
+          {/* Closed Account Read-Only Certificate Archive */}
+          <Route
+            path="/closed/certificates"
+            element={
+              <ClosedAccountCertificatesGuard>
+                <MyCertificates />
+              </ClosedAccountCertificatesGuard>
+            }
+          />
 
           <Route
             path="/settings"
@@ -190,6 +269,7 @@ export default function App() {
                   'Student',
                   'Department Officer',
                   'Department Adviser',
+                  'Admin Office Personnel',
                   'ISSO System Admin',
                 ]}
               >
@@ -220,6 +300,14 @@ export default function App() {
             element={
               <PageGuard allowedRoles={['Student']}>
                 <MyCertificates />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/students/fines"
+            element={
+              <PageGuard allowedRoles={['Student']}>
+                <MyFines />
               </PageGuard>
             }
           />
@@ -258,6 +346,14 @@ export default function App() {
             }
           />
           <Route
+            path="/officers/events/edit"
+            element={
+              <PageGuard allowedRoles={['Department Officer']}>
+                <EditEvent />
+              </PageGuard>
+            }
+          />
+          <Route
             path="/officers/facilities"
             element={
               <PageGuard allowedRoles={['Department Officer']}>
@@ -266,7 +362,7 @@ export default function App() {
             }
           />
           <Route
-            path="/officers/publish-event"
+            path="/officers/events/publish"
             element={
               <PageGuard allowedRoles={['Department Officer']}>
                 <PublishEvent />
@@ -291,6 +387,8 @@ export default function App() {
           />
           <Route path="/officers/evaluations" element={<Evaluations />} />
           <Route path="/officers/masterlist/rfid-registration" element={<RfidRegistration />} />
+          <Route path="/officers/reports" element={<Reports />} />
+          <Route path="/officers/fines" element={<FinesLedger />} />
 
           {/* Adviser Portal Routes */}
           <Route
@@ -333,6 +431,56 @@ export default function App() {
               </PageGuard>
             }
           />
+          <Route
+            path="/adviser/reports"
+            element={
+              <PageGuard allowedRoles={['Department Adviser']}>
+                <AdviserReports />
+              </PageGuard>
+            }
+          />
+
+          {/* Admin Office Portal Routes */}
+          <Route
+            path="/admin-office/overview"
+            element={
+              <PageGuard allowedRoles={['Admin Office Personnel']}>
+                <AdminOverview />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/admin-office/events"
+            element={
+              <PageGuard allowedRoles={['Admin Office Personnel']}>
+                <AdminEvents />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/admin-office/facility-requests"
+            element={
+              <PageGuard allowedRoles={['Admin Office Personnel']}>
+                <AdminFacilityRequests />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/admin-office/facility-schedule"
+            element={
+              <PageGuard allowedRoles={['Admin Office Personnel']}>
+                <AdminFacilitySchedules />
+              </PageGuard>
+            }
+          />
+          <Route
+            path="/admin-office/reports"
+            element={
+              <PageGuard allowedRoles={['Admin Office Personnel']}>
+                <AdminReports />
+              </PageGuard>
+            }
+          />
 
           {/* ISSO Portal Routes */}
           <Route
@@ -348,14 +496,6 @@ export default function App() {
             element={
               <PageGuard allowedRoles={['ISSO System Admin']}>
                 <ISSOAccounts />
-              </PageGuard>
-            }
-          />
-          <Route
-            path="/isso/petitions"
-            element={
-              <PageGuard allowedRoles={['ISSO System Admin']}>
-                <ISSOPetitions />
               </PageGuard>
             }
           />
@@ -383,4 +523,3 @@ export default function App() {
     </AuthProvider>
   );
 }
-

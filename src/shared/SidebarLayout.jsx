@@ -4,6 +4,41 @@ import { Bell, LogOut, Filter, X, Settings } from 'lucide-react';
 import { callProxy } from '../lib/backendProxy';
 import { useAuth } from '../context/AuthContext';
 
+function getNormalizedAccountStatus(profile) {
+  return String(profile?.account_status ?? profile?.status ?? '')
+    .trim()
+    .toLowerCase();
+}
+
+function isClosedAccount(profile) {
+  return getNormalizedAccountStatus(profile) === 'closed';
+}
+
+function isInactiveAccount(profile) {
+  return getNormalizedAccountStatus(profile) === 'inactive';
+}
+
+function isInactiveStudentAccount(profile, role) {
+  if (!isInactiveAccount(profile)) return false;
+  const resolvedRole = String(
+    role || profile?.roles?.role_name || profile?.role_name || ''
+  )
+    .trim()
+    .toLowerCase();
+  return !resolvedRole || resolvedRole === 'student';
+}
+
+function isAllowedInactiveStudentNavItem(item) {
+  const path = String(item?.to || '').trim().toLowerCase();
+  const label = String(item?.label || '').trim().toLowerCase();
+  return (
+    path.includes('/fines') ||
+    path.includes('/certificates') ||
+    label.includes('fine') ||
+    label.includes('certificate')
+  );
+}
+
 function formatSyncraTime(isoString) {
   if (!isoString) return 'Just now';
   const dt = new Date(isoString);
@@ -62,6 +97,10 @@ export default function SidebarLayout({
   const location = useLocation();
   const navigate = useNavigate();
 
+  const isClosed = isClosedAccount(profile);
+  const isInactiveStudent = isInactiveStudentAccount(profile, role);
+  const isRestrictedAccount = isClosed || isInactiveStudent;
+
   const [panelOpen, setPanelOpen] = useState(false);
   const [notifications, setNotifications] = useState([]);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -69,16 +108,26 @@ export default function SidebarLayout({
   const [requestsOnly, setRequestsOnly] = useState(false);
   const [loadingNotifs, setLoadingNotifs] = useState(false);
 
-  const resolvedNavItems = navItems.some((item) => item.to === settingsPath)
-    ? navItems
-    : [
-        ...navItems,
-        {
-          label: settingsLabel,
-          to: settingsPath,
-          icon: Settings,
-        },
-      ];
+  const baseNavItems = isClosed
+    ? navItems.filter((item) => item.to !== settingsPath)
+    : isInactiveStudent
+      ? navItems.filter(
+          (item) =>
+            item.to !== settingsPath && isAllowedInactiveStudentNavItem(item)
+        )
+      : navItems;
+
+  const resolvedNavItems =
+    isRestrictedAccount || baseNavItems.some((item) => item.to === settingsPath)
+      ? baseNavItems
+      : [
+          ...baseNavItems,
+          {
+            label: settingsLabel,
+            to: settingsPath,
+            icon: Settings,
+          },
+        ];
 
   const activeItem =
     resolvedNavItems.find((item) => location.pathname.startsWith(item.to)) ||
@@ -86,16 +135,28 @@ export default function SidebarLayout({
 
   const fullName = profile?.fullname || 'DWCC User';
 
-  const subtitle = profile?.dwcc_id_number
-    ? `DWCC ID · ${profile.dwcc_id_number}`
-    : `${role || 'Department Officer'}${
-        profile?.departments?.department_code
-          ? ` · ${profile.departments.department_code}`
+  const subtitle = isClosed
+    ? `${
+        profile?.dwcc_id_number
+          ? `DWCC ID · ${profile.dwcc_id_number} · `
           : ''
-      }`;
+      }Closed Account`
+    : isInactiveStudent
+      ? `${
+          profile?.dwcc_id_number
+            ? `DWCC ID · ${profile.dwcc_id_number} · `
+            : ''
+        }Inactive Account`
+      : profile?.dwcc_id_number
+        ? `DWCC ID · ${profile.dwcc_id_number}`
+        : `${role || 'Department Officer'}${
+            profile?.departments?.department_code
+              ? ` · ${profile.departments.department_code}`
+              : ''
+          }`;
 
   const fetchNotifications = useCallback(async () => {
-    if (!profile?.user_id) return;
+    if (isClosed || !profile?.user_id) return;
     setLoadingNotifs(true);
     try {
       const res = await callProxy('getMyNotifications', {
@@ -106,8 +167,8 @@ export default function SidebarLayout({
       const list = Array.isArray(payload?.notifications)
         ? payload.notifications
         : Array.isArray(payload)
-        ? payload
-        : [];
+          ? payload
+          : [];
 
       setNotifications(list);
       if (typeof payload?.unreadCount === 'number') {
@@ -120,14 +181,15 @@ export default function SidebarLayout({
     } finally {
       setLoadingNotifs(false);
     }
-  }, [profile?.user_id]);
+  }, [isClosed, profile?.user_id]);
 
-  // Fetch on route change + background poll every 60 seconds
+  // Fetch on route change + background poll every 60 seconds (non-closed accounts)
   useEffect(() => {
+    if (isClosed) return;
     fetchNotifications();
     const timer = setInterval(fetchNotifications, 60000);
     return () => clearInterval(timer);
-  }, [fetchNotifications, location.pathname]);
+  }, [isClosed, fetchNotifications, location.pathname]);
 
   useEffect(() => {
     if (!panelOpen) return;
@@ -139,6 +201,7 @@ export default function SidebarLayout({
   }, [panelOpen]);
 
   const handleTogglePanel = () => {
+    if (isClosed) return;
     const next = !panelOpen;
     setPanelOpen(next);
     if (next) {
@@ -147,7 +210,7 @@ export default function SidebarLayout({
   };
 
   const handleNotificationClick = async (item) => {
-    if (!item) return;
+    if (!item || isClosed) return;
 
     if (!item.is_read && item.notification_id) {
       setNotifications((prev) =>
@@ -162,7 +225,6 @@ export default function SidebarLayout({
           notificationId: item.notification_id,
         });
       } catch {
-        // Re-sync with database if backend update failed
         fetchNotifications();
       }
     }
@@ -175,7 +237,7 @@ export default function SidebarLayout({
   };
 
   const handleMarkAllRead = async () => {
-    if (unreadCount === 0) return;
+    if (isClosed || unreadCount === 0) return;
 
     setNotifications((prev) => prev.map((n) => ({ ...n, is_read: true })));
     setUnreadCount(0);
@@ -223,7 +285,7 @@ export default function SidebarLayout({
           {/* Navigation Links */}
           <div className="space-y-1.5">
             <p className="px-3.5 text-[10px] font-bold tracking-widest uppercase text-emerald-200/50">
-              WORKSPACE
+              {isRestrictedAccount ? 'ARCHIVE' : 'WORKSPACE'}
             </p>
             <nav className="space-y-1">
               {resolvedNavItems.map((item) => {
@@ -291,7 +353,7 @@ export default function SidebarLayout({
               </p>
             </div>
 
-            {profile?.user_id && (
+            {!isClosed && profile?.user_id && (
               <button
                 type="button"
                 onClick={handleTogglePanel}
@@ -314,8 +376,8 @@ export default function SidebarLayout({
         <main className="flex-1 px-8 py-8 max-w-7xl w-full">{children}</main>
       </div>
 
-      {/* RIGHT-SCREEN NOTIFICATION PANEL (Syncra Layout + OmnEvent #1D4B2C Palette) */}
-      {panelOpen && (
+      {/* RIGHT-SCREEN NOTIFICATION PANEL */}
+      {!isClosed && panelOpen && (
         <div
           className="fixed inset-0 z-50 flex justify-end items-start pt-16 px-4 sm:px-6 pb-6"
           role="dialog"
@@ -422,8 +484,8 @@ export default function SidebarLayout({
                   {activeTab === 'unread'
                     ? 'No unread notifications.'
                     : requestsOnly
-                    ? 'No request or petition notifications.'
-                    : 'No notifications yet.'}
+                      ? 'No request or petition notifications.'
+                      : 'No notifications yet.'}
                 </div>
               ) : (
                 visibleNotifications.map((item) => {

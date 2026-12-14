@@ -11,6 +11,9 @@ import {
   XCircle,
   ArrowRight,
   Activity,
+  Lock,
+  AlertTriangle,
+  ShieldCheck,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
@@ -26,10 +29,30 @@ export const ISSO_NAV_ITEMS = [
 
 const DEFAULT_RETENTION_ROWS = [
   { key: 'events', label: 'Events & Proposals', totalCount: 0, expiredCount: 0 },
-  { key: 'registrations', label: 'Event Registrations', totalCount: 0, expiredCount: 0 },
-  { key: 'attendance', label: 'Attendance Logs', totalCount: 0, expiredCount: 0 },
-  { key: 'evaluations', label: 'Evaluation Responses', totalCount: 0, expiredCount: 0 },
-  { key: 'certificates', label: 'Issued Certificates', totalCount: 0, expiredCount: 0 },
+  {
+    key: 'registrations',
+    label: 'Event Registrations',
+    totalCount: 0,
+    expiredCount: 0,
+  },
+  {
+    key: 'attendance',
+    label: 'Attendance Logs',
+    totalCount: 0,
+    expiredCount: 0,
+  },
+  {
+    key: 'evaluations',
+    label: 'Evaluation Responses',
+    totalCount: 0,
+    expiredCount: 0,
+  },
+  {
+    key: 'certificates',
+    label: 'Issued Certificates',
+    totalCount: 0,
+    expiredCount: 0,
+  },
 ];
 
 const DEFAULT_ROLE_ROWS = [
@@ -54,14 +77,15 @@ function isIssoSystemAdmin(profile) {
 }
 
 function normalizeRoleSummaryRows(payload) {
-  // Prefer structured accountSummary.byRole if present from getIssoOverviewData
   const byRole = payload?.accountSummary?.byRole;
   if (Array.isArray(byRole) && byRole.length > 0) {
     return byRole.map((item) => {
       const roleLabel =
         item.role_name || item.role || item.roleName || 'Unassigned';
       const active =
-        item.active !== undefined ? Number(item.active || 0) : Number(item.count || 0);
+        item.active !== undefined
+          ? Number(item.active || 0)
+          : Number(item.count || 0);
       const inactive =
         item.inactive !== undefined ? Number(item.inactive || 0) : 0;
       const total =
@@ -80,7 +104,6 @@ function normalizeRoleSummaryRows(payload) {
     });
   }
 
-  // Fallback to payload.roleSummary if provided
   if (Array.isArray(payload?.roleSummary) && payload.roleSummary.length > 0) {
     return payload.roleSummary.map((r) => {
       const active = Number(r.active || 0);
@@ -89,12 +112,12 @@ function normalizeRoleSummaryRows(payload) {
         role: r.role || r.role_name || 'Unassigned',
         active,
         inactive,
-        total: r.total !== undefined ? Number(r.total || 0) : active + inactive,
+        total:
+          r.total !== undefined ? Number(r.total || 0) : active + inactive,
       };
     });
   }
 
-  // Never dump global account totals into a single role when per-role counts are absent
   return DEFAULT_ROLE_ROWS.map((r) => ({ ...r }));
 }
 
@@ -153,7 +176,9 @@ function getActorObject(log) {
 
 function formatCompactActor(actor, userId) {
   const name = String(actor?.fullname || '').trim();
-  const idNum = actor?.dwcc_id_number ? String(actor.dwcc_id_number).trim() : '';
+  const idNum = actor?.dwcc_id_number
+    ? String(actor.dwcc_id_number).trim()
+    : '';
 
   if (name && name.toLowerCase() !== 'system') return name;
   if (idNum) return idNum;
@@ -207,8 +232,8 @@ function formatCompactAuditRow(rawAction = '') {
         reference: rowCount
           ? `${rowCount} records`
           : listId
-          ? `List #${listId}`
-          : 'Masterlist',
+            ? `List #${listId}`
+            : 'Masterlist',
         raw,
       };
     }
@@ -216,7 +241,9 @@ function formatCompactAuditRow(rawAction = '') {
       const [eventId, studentRef] = values;
       return {
         actionText: 'Event registration recorded',
-        reference: studentRef ? studentRef.replace(/_/g, ' ') : eventId || 'Registration',
+        reference: studentRef
+          ? studentRef.replace(/_/g, ' ')
+          : eventId || 'Registration',
         raw,
       };
     }
@@ -237,6 +264,24 @@ function formatCompactAuditRow(rawAction = '') {
           ? 'Approved alumni access'
           : 'Rejected alumni access',
         reference: refCode || (petitionId ? `Petition #${petitionId}` : 'ISSO'),
+        raw,
+      };
+    }
+    case 'ISSO_RETENTION_PURGE': {
+      const [tableName, deletedPart, restrictedPart] = values;
+      return {
+        actionText: `Purged expired ${tableName || 'records'} (>5 yrs)`,
+        reference:
+          [deletedPart, restrictedPart].filter(Boolean).join(' · ') ||
+          '5-Yr Purge',
+        raw,
+      };
+    }
+    case 'ISSO_RETENTION_EXPORT': {
+      const [tabName, fmt, recCount] = values;
+      return {
+        actionText: `Exported ${tabName || 'retention'} archive (${fmt || 'CSV'})`,
+        reference: recCount || 'Export',
         raw,
       };
     }
@@ -323,6 +368,7 @@ export default function Overview({
     totalAccountsCount: 0,
     pendingPetitionsCount: 0,
     expiredRecordsCount: 0,
+    restrictedExpiredCount: 0,
     auditEventsCount: 0,
     pendingPetitions: [],
     retentionSummary: DEFAULT_RETENTION_ROWS,
@@ -336,77 +382,75 @@ export default function Overview({
   const [healthReport, setHealthReport] = useState(null);
   const [reviewingId, setReviewingId] = useState(null);
   const [banner, setBanner] = useState(null);
-  const [lastUpdatedLabel, setLastUpdatedLabel] = useState('');
+  const [lastUpdatedAt, setLastUpdatedAt] = useState(null);
 
   const hasLoadedOnceRef = useRef(false);
   const fetchSeqRef = useRef(0);
 
-  const fetchIssoOverview = useCallback(async (isManualRefresh = false) => {
-    const userId = profile?.user_id;
-    if (!userId) return;
+  const fetchIssoOverview = useCallback(
+    async (isManualRefresh = false) => {
+      const userId = profile?.user_id;
+      if (!userId) return;
 
-    const seq = ++fetchSeqRef.current;
+      const seq = ++fetchSeqRef.current;
 
-    if (!hasLoadedOnceRef.current) {
-      setLoading(true);
-    } else if (isManualRefresh) {
-      setRefreshing(true);
-    }
-
-    try {
-      const payload = await callProxy('getIssoOverviewData');
-
-      if (seq !== fetchSeqRef.current) return;
-
-      if (payload) {
-        const activeTotal = Number(payload.activeAccountsCount ?? 0);
-        const totalAccounts = Number(payload.totalAccountsCount ?? 0);
-        const derivedRoleRows = normalizeRoleSummaryRows(payload);
-
-        setOverviewData((prev) => ({
-          ...prev,
-          activeAccountsCount: activeTotal,
-          totalAccountsCount: totalAccounts,
-          pendingPetitionsCount: Number(payload.pendingPetitionsCount ?? 0),
-          expiredRecordsCount: Number(payload.expiredRecordsCount ?? 0),
-          auditEventsCount: Number(payload.auditEventsCount ?? 0),
-          pendingPetitions: Array.isArray(payload.pendingPetitions)
-            ? payload.pendingPetitions
-            : [],
-          retentionSummary:
-            Array.isArray(payload.retentionSummary) && payload.retentionSummary.length > 0
-              ? payload.retentionSummary
-              : prev.retentionSummary,
-          recentAuditLogs: Array.isArray(payload.recentAuditLogs)
-            ? payload.recentAuditLogs
-            : [],
-          roleSummary: derivedRoleRows,
-        }));
-        setLastUpdatedLabel(
-          new Date().toLocaleTimeString('en-US', {
-            hour: '2-digit',
-            minute: '2-digit',
-            second: '2-digit',
-            hour12: true,
-          })
-        );
-        hasLoadedOnceRef.current = true;
+      if (!hasLoadedOnceRef.current) {
+        setLoading(true);
+      } else if (isManualRefresh) {
+        setRefreshing(true);
       }
-    } catch (err) {
-      if (seq !== fetchSeqRef.current) return;
-      setBanner({
-        type: 'error',
-        text: `Failed to load ISSO overview: ${err?.message || 'Unknown error'}`,
-      });
-    } finally {
-      if (seq === fetchSeqRef.current) {
-        setLoading(false);
-        setRefreshing(false);
-      }
-    }
-  }, [profile?.user_id]);
 
-  // ISSO System Admin function to check overall system health
+      try {
+        const rawRes = await callProxy('getIssoOverviewData');
+        const payload = rawRes?.data || rawRes;
+
+        if (seq !== fetchSeqRef.current) return;
+
+        if (payload) {
+          const activeTotal = Number(payload.activeAccountsCount ?? 0);
+          const totalAccounts = Number(payload.totalAccountsCount ?? 0);
+          const derivedRoleRows = normalizeRoleSummaryRows(payload);
+
+          setOverviewData((prev) => ({
+            ...prev,
+            activeAccountsCount: activeTotal,
+            totalAccountsCount: totalAccounts,
+            pendingPetitionsCount: Number(payload.pendingPetitionsCount ?? 0),
+            expiredRecordsCount: Number(payload.expiredRecordsCount ?? 0),
+            restrictedExpiredCount: Number(payload.restrictedExpiredCount ?? 0),
+            auditEventsCount: Number(payload.auditEventsCount ?? 0),
+            pendingPetitions: Array.isArray(payload.pendingPetitions)
+              ? payload.pendingPetitions
+              : [],
+            retentionSummary:
+              Array.isArray(payload.retentionSummary) &&
+              payload.retentionSummary.length > 0
+                ? payload.retentionSummary
+                : prev.retentionSummary,
+            recentAuditLogs: Array.isArray(payload.recentAuditLogs)
+              ? payload.recentAuditLogs
+              : [],
+            roleSummary: derivedRoleRows,
+          }));
+          setLastUpdatedAt(new Date());
+          hasLoadedOnceRef.current = true;
+        }
+      } catch (err) {
+        if (seq !== fetchSeqRef.current) return;
+        setBanner({
+          type: 'error',
+          text: `Failed to load ISSO overview: ${err?.message || 'Unknown error'}`,
+        });
+      } finally {
+        if (seq === fetchSeqRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    [profile?.user_id]
+  );
+
   const handleCheckSystemHealth = useCallback(async () => {
     if (!canCheckSystemHealth) {
       setBanner({
@@ -421,9 +465,10 @@ export default function Overview({
     const startTime = performance.now();
 
     try {
-      const res = await callProxy('getSystemHealth', {
+      const rawRes = await callProxy('getSystemHealth', {
         checkedByUserId: profile?.user_id,
       });
+      const res = rawRes?.data || rawRes || {};
       const latencyMs = Math.round(performance.now() - startTime);
 
       const checks =
@@ -438,15 +483,21 @@ export default function Overview({
               {
                 name: 'Audit Trail',
                 status: 'Healthy',
-                detail: `${Number(overviewData.auditEventsCount || 0).toLocaleString()} events logged`,
+                detail: `${Number(
+                  overviewData.auditEventsCount || 0
+                ).toLocaleString()} events logged`,
               },
               {
-                name: '5-Yr Retention Watch',
+                name: '5-Yr Retention Policy',
                 status:
                   Number(overviewData.expiredRecordsCount || 0) > 0
                     ? 'Warning'
                     : 'Healthy',
-                detail: `${Number(overviewData.expiredRecordsCount || 0).toLocaleString()} past 5 yrs`,
+                detail: `${Number(
+                  overviewData.expiredRecordsCount || 0
+                ).toLocaleString()} over 5 yrs (${Number(
+                  overviewData.restrictedExpiredCount || 0
+                ).toLocaleString()} restricted)`,
               },
             ];
 
@@ -504,6 +555,7 @@ export default function Overview({
     canCheckSystemHealth,
     overviewData.auditEventsCount,
     overviewData.expiredRecordsCount,
+    overviewData.restrictedExpiredCount,
     profile?.user_id,
   ]);
 
@@ -541,52 +593,14 @@ export default function Overview({
   };
 
   const navItemsWithBadges = ISSO_NAV_ITEMS.map((item) => {
-    if (item.to === '/isso/petitions' && overviewData.pendingPetitionsCount > 0) {
+    if (
+      item.to === '/isso/petitions' &&
+      overviewData.pendingPetitionsCount > 0
+    ) {
       return { ...item, badge: overviewData.pendingPetitionsCount };
     }
     return item;
   });
-
-  const kpiCards = [
-    {
-      label: 'Active Accounts',
-      value: loading ? '—' : overviewData.activeAccountsCount.toLocaleString(),
-      subtext: loading
-        ? 'Checking directory...'
-        : `${overviewData.totalAccountsCount.toLocaleString()} total registered`,
-      status: 'Operational',
-      statusTone: 'text-emerald-700',
-      dotTone: 'bg-emerald-500',
-    },
-    {
-      label: 'Alumni Petitions',
-      value: loading ? '—' : overviewData.pendingPetitionsCount.toLocaleString(),
-      subtext: 'Pending access reviews',
-      status: overviewData.pendingPetitionsCount > 0 ? 'Needs review' : 'Clear',
-      statusTone:
-        overviewData.pendingPetitionsCount > 0 ? 'text-amber-700' : 'text-emerald-700',
-      dotTone:
-        overviewData.pendingPetitionsCount > 0 ? 'bg-amber-500' : 'bg-emerald-500',
-    },
-    {
-      label: 'Past 5-Yr Retention',
-      value: loading ? '—' : overviewData.expiredRecordsCount.toLocaleString(),
-      subtext: 'DPA 2012 retention watch',
-      status: overviewData.expiredRecordsCount > 0 ? 'Action needed' : 'Compliant',
-      statusTone:
-        overviewData.expiredRecordsCount > 0 ? 'text-rose-700' : 'text-emerald-700',
-      dotTone:
-        overviewData.expiredRecordsCount > 0 ? 'bg-rose-500' : 'bg-emerald-500',
-    },
-    {
-      label: 'Security Audit Log',
-      value: loading ? '—' : overviewData.auditEventsCount.toLocaleString(),
-      subtext: `Last scan · ${lastUpdatedLabel || 'Syncing'}`,
-      status: 'Immutable trail',
-      statusTone: 'text-emerald-700',
-      dotTone: 'bg-emerald-500',
-    },
-  ];
 
   const activityChart = buildActivitySeries(
     overviewData.recentAuditLogs,
@@ -598,54 +612,103 @@ export default function Overview({
     0
   );
 
+  const syncedTimestampText = lastUpdatedAt
+    ? lastUpdatedAt.toLocaleString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    : 'Syncing...';
+
   return (
     <SidebarLayout
       portalLabel="ISSO WORKSPACE"
+      sectionLabel="ADMINISTRATION"
       navItems={navItemsWithBadges}
       notificationsRoute={notificationsRoute}
+      headerTitle="Overview"
+      headerSubtitle="Account governance, alumni petitions, audit trails, and 5-year retention controls"
       footerTagline="DWCC · Information Systems & Security Office"
     >
       <div className="space-y-6">
-        {/* Top Heading & Actions */}
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-          <div>
-            <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900">
-              Dashboard
-            </h1>
-            <p className="text-xs sm:text-sm text-gray-500 mt-0.5">
-              System health, account activity, and governance compliance at a glance.
-            </p>
-            {lastUpdatedLabel && (
-              <p className="text-[11px] text-gray-400 mt-1">
-                Last checked today, {lastUpdatedLabel}
+        {/* INSTITUTIONAL BANNER HEADER (Aligned with AdminReports, AdviserReports, Accounts & AuditLogs) */}
+        <div className="rounded-2xl border border-[#C5D9CE] bg-[#F7FAF8] p-5 sm:p-6 shadow-2xs">
+          <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4 border-b border-[#DCE8E0] pb-4">
+            <div>
+              <p className="text-[11px] font-bold tracking-wider uppercase text-[#1D4B2C]">
+                DIVINE WORD COLLEGE OF CALAPAN · ISSO WORKSPACE
               </p>
-            )}
-          </div>
+              <h1 className="text-2xl sm:text-[26px] font-bold tracking-tight text-gray-900 mt-1">
+                ISSO Governance Overview
+              </h1>
+              <p className="text-xs text-gray-600 mt-1">
+                Account status, alumni petitions, immutable audit logs, and 5-year retention purge controls with active-account protections.
+              </p>
+            </div>
 
-          <div className="flex items-center gap-2 self-start sm:self-auto">
-            {canCheckSystemHealth && (
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
               <button
                 type="button"
-                onClick={handleCheckSystemHealth}
-                disabled={checkingHealth}
-                className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs sm:text-sm font-medium text-white hover:bg-emerald-800 disabled:opacity-50 transition"
+                onClick={() => fetchIssoOverview(true)}
+                disabled={loading || refreshing}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-gray-200 bg-white px-3.5 py-2 text-xs font-semibold text-gray-700 hover:bg-[#F2F7F4] hover:border-[#C6DFCF] hover:text-[#1D4B2C] disabled:opacity-50 transition cursor-pointer"
               >
-                <Activity
-                  className={`h-3.5 w-3.5 ${checkingHealth ? 'animate-pulse' : ''}`}
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${
+                    loading || refreshing ? 'animate-spin' : ''
+                  }`}
                 />
-                <span>{checkingHealth ? 'Checking Health...' : 'Check System Health'}</span>
+                <span>{refreshing ? 'Refreshing...' : 'Refresh'}</span>
               </button>
-            )}
 
-            <button
-              type="button"
-              onClick={() => fetchIssoOverview(true)}
-              disabled={loading || refreshing}
-              className="inline-flex items-center justify-center gap-2 rounded-lg border border-gray-200 bg-white px-3.5 py-2 text-xs sm:text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50 transition"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-              <span>{refreshing ? 'Refreshing...' : 'Refresh'}</span>
-            </button>
+              {canCheckSystemHealth && (
+                <button
+                  type="button"
+                  onClick={handleCheckSystemHealth}
+                  disabled={checkingHealth}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#1D4B2C] px-4 py-2 text-xs font-semibold text-white hover:bg-[#163B22] disabled:opacity-50 transition shadow-2xs cursor-pointer"
+                >
+                  <Activity
+                    className={`h-3.5 w-3.5 ${
+                      checkingHealth ? 'animate-pulse' : ''
+                    }`}
+                  />
+                  <span>
+                    {checkingHealth
+                      ? 'Checking Health...'
+                      : 'Check System Health'}
+                  </span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-4 text-xs">
+            <div className="rounded-xl bg-white border border-gray-200/80 px-3.5 py-2.5 flex items-center justify-between gap-2">
+              <div>
+                <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                  Governance &amp; Retention Scope
+                </p>
+                <p className="font-bold text-gray-900 mt-0.5">
+                  Campus Identity, RBAC &amp; 5-Year Retention Policy
+                </p>
+              </div>
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10.5px] font-semibold bg-[#E1EFE6] text-[#1D4B2C] border border-[#C5D9CE]">
+                <ShieldCheck className="w-3 h-3" />
+                Active RBAC
+              </span>
+            </div>
+
+            <div className="rounded-xl bg-white border border-gray-200/80 px-3.5 py-2.5">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                Last Synced
+              </p>
+              <p className="font-semibold text-gray-700 mt-0.5 tabular-nums">
+                {syncedTimestampText}
+              </p>
+            </div>
           </div>
         </div>
 
@@ -653,62 +716,175 @@ export default function Overview({
         {banner && (
           <div
             role="alert"
-            className={`flex items-start justify-between gap-4 rounded-xl border px-4 py-3 text-xs sm:text-sm ${
+            className={`p-3.5 rounded-xl border text-xs font-medium flex items-start justify-between gap-4 ${
               banner.type === 'error'
-                ? 'border-red-200 bg-red-50 text-red-800'
-                : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                ? 'bg-red-50 border-red-200 text-red-700'
+                : 'bg-[#F2F7F4] border-[#C6DFCF] text-[#1D4B2C]'
             }`}
           >
-            <span>{banner.text}</span>
+            <div className="flex items-start gap-2.5">
+              {banner.type === 'error' ? (
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-[#1D4B2C]" />
+              )}
+              <span>{banner.text}</span>
+            </div>
             <button
               type="button"
               onClick={() => setBanner(null)}
-              className="text-xs font-semibold underline opacity-80 hover:opacity-100"
+              className="text-xs font-semibold underline opacity-80 hover:opacity-100 shrink-0 cursor-pointer"
             >
               Dismiss
             </button>
           </div>
         )}
 
-        {/* Top 4-Card Status Strip */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-          {kpiCards.map((item) => (
-            <div
-              key={item.label}
-              className="rounded-xl border border-gray-200/85 bg-white p-4 sm:p-5 flex flex-col justify-between gap-3"
-            >
-              <div>
-                <p className="text-xs font-medium text-gray-500">{item.label}</p>
-                <p className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900 mt-1.5">
-                  {item.value}
-                </p>
-                <p className="text-xs text-gray-400 mt-1">{item.subtext}</p>
-              </div>
-              <div className="flex items-center gap-1.5 text-xs font-medium">
-                <span className={`h-2 w-2 rounded-full ${item.dotTone}`} />
-                <span className={item.statusTone}>{item.status}</span>
-              </div>
+        {/* 4-CARD KPI SUMMARY STRIP */}
+        <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+          <button
+            type="button"
+            onClick={() => navigate('/isso/accounts')}
+            className="text-left rounded-2xl border border-gray-200/90 bg-white p-5 shadow-2xs hover:border-[#C5D9CE] transition-colors flex items-start justify-between gap-3 cursor-pointer"
+          >
+            <div>
+              <p className="text-xs font-medium text-gray-500">
+                Active accounts
+              </p>
+              <p className="text-2xl sm:text-[28px] font-bold text-gray-900 mt-1.5 tabular-nums">
+                {loading
+                  ? '—'
+                  : overviewData.activeAccountsCount.toLocaleString()}
+              </p>
+              <p className="text-[11px] text-[#1D4B2C] font-medium mt-1 tabular-nums">
+                {loading
+                  ? 'Checking directory...'
+                  : `${overviewData.totalAccountsCount.toLocaleString()} total registered`}
+              </p>
             </div>
-          ))}
-        </div>
+            <div className="w-9 h-9 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center shrink-0">
+              <Users className="w-4 h-4" />
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigate('/isso/petitions')}
+            className="text-left rounded-2xl border border-gray-200/90 bg-white p-5 shadow-2xs hover:border-[#C5D9CE] transition-colors flex items-start justify-between gap-3 cursor-pointer"
+          >
+            <div>
+              <p className="text-xs font-medium text-gray-500">
+                Alumni petitions
+              </p>
+              <p
+                className={`text-2xl sm:text-[28px] font-bold mt-1.5 tabular-nums ${
+                  overviewData.pendingPetitionsCount > 0
+                    ? 'text-amber-700'
+                    : 'text-gray-900'
+                }`}
+              >
+                {loading
+                  ? '—'
+                  : overviewData.pendingPetitionsCount.toLocaleString()}
+              </p>
+              <p className="text-[11px] text-gray-400 mt-1">
+                {overviewData.pendingPetitionsCount > 0
+                  ? 'Pending access reviews'
+                  : 'All petitions cleared'}
+              </p>
+            </div>
+            <div
+              className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                overviewData.pendingPetitionsCount > 0
+                  ? 'bg-amber-50 text-amber-700'
+                  : 'bg-[#E1EFE6] text-[#1D4B2C]'
+              }`}
+            >
+              <FileCheck2 className="w-4 h-4" />
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigate('/isso/retention')}
+            className="text-left rounded-2xl border border-gray-200/90 bg-white p-5 shadow-2xs hover:border-[#C5D9CE] transition-colors flex items-start justify-between gap-3 cursor-pointer"
+          >
+            <div>
+              <p className="text-xs font-medium text-gray-500">
+                Over 5-yr retention
+              </p>
+              <p
+                className={`text-2xl sm:text-[28px] font-bold mt-1.5 tabular-nums ${
+                  overviewData.expiredRecordsCount > 0
+                    ? 'text-rose-700'
+                    : 'text-gray-900'
+                }`}
+              >
+                {loading
+                  ? '—'
+                  : overviewData.expiredRecordsCount.toLocaleString()}
+              </p>
+              <p className="text-[11px] text-gray-400 mt-1">
+                {overviewData.restrictedExpiredCount > 0
+                  ? `${overviewData.restrictedExpiredCount.toLocaleString()} held by lifecycle rules`
+                  : 'Purgeable when unrestricted'}
+              </p>
+            </div>
+            <div
+              className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                overviewData.expiredRecordsCount > 0
+                  ? 'bg-rose-50 text-rose-700'
+                  : 'bg-[#E1EFE6] text-[#1D4B2C]'
+              }`}
+            >
+              <Database className="w-4 h-4" />
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigate('/isso/audit-logs')}
+            className="text-left rounded-2xl border border-gray-200/90 bg-white p-5 shadow-2xs hover:border-[#C5D9CE] transition-colors flex items-start justify-between gap-3 cursor-pointer"
+          >
+            <div>
+              <p className="text-xs font-medium text-gray-500">
+                Security audit log
+              </p>
+              <p className="text-2xl sm:text-[28px] font-bold text-[#1D4B2C] mt-1.5 tabular-nums">
+                {loading
+                  ? '—'
+                  : overviewData.auditEventsCount.toLocaleString()}
+              </p>
+              <p className="text-[11px] text-gray-400 mt-1">
+                Immutable trail · PHT stamped
+              </p>
+            </div>
+            <div className="w-9 h-9 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center shrink-0">
+              <ShieldAlert className="w-4 h-4" />
+            </div>
+          </button>
+        </section>
 
         {/* Main 2-Column Asymmetric Dashboard Grid */}
         <div className="grid grid-cols-1 lg:grid-cols-[1.65fr_1fr] gap-6 items-start">
           {/* LEFT COLUMN */}
           <div className="space-y-6 min-w-0">
-            {/* Campus / Governance Activity Trend Card */}
-            <section className="rounded-xl border border-gray-200/85 bg-white p-5 sm:p-6">
-              <div className="flex items-start justify-between gap-3">
+            {/* Governance & Audit Activity Trend Card */}
+            <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs">
+              <div className="flex items-start justify-between gap-3 border-b border-gray-100 pb-4">
                 <div>
-                  <h2 className="text-base font-semibold text-gray-900">
-                    Governance & audit activity
-                  </h2>
-                  <p className="text-xs text-gray-400 mt-0.5">
-                    Recorded system actions and event workflows
+                  <div className="flex items-center gap-2">
+                    <Activity className="w-4 h-4 text-[#1D4B2C]" />
+                    <h2 className="text-base font-bold text-gray-900">
+                      Governance &amp; Audit Activity
+                    </h2>
+                  </div>
+                  <p className="text-xs text-gray-500 mt-1">
+                    Recorded system actions, retention purges, and event workflows
                   </p>
                 </div>
-                <span className="inline-flex items-center gap-1.5 text-xs text-gray-500">
-                  <span className="h-2 w-2 rounded-full bg-emerald-600" />
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-[#C5D9CE] bg-[#E1EFE6] px-2.5 py-0.5 text-[10.5px] font-semibold text-[#1D4B2C]">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#1D4B2C]" />
                   <span>Last 7 days</span>
                 </span>
               </div>
@@ -717,7 +893,7 @@ export default function Overview({
                 <span className="text-2xl sm:text-3xl font-bold text-gray-900 tabular-nums">
                   {loading ? '—' : activityChart.totalShown.toLocaleString()}
                 </span>
-                <span className="text-xs font-medium text-emerald-700">
+                <span className="text-xs font-semibold text-[#1D4B2C]">
                   Live audit stream
                 </span>
               </div>
@@ -734,7 +910,7 @@ export default function Overview({
                     y1="18"
                     x2="536"
                     y2="18"
-                    stroke="#f1f5f9"
+                    stroke="#eef3f0"
                     strokeWidth="1"
                   />
                   <line
@@ -742,7 +918,7 @@ export default function Overview({
                     y1="63"
                     x2="536"
                     y2="63"
-                    stroke="#f1f5f9"
+                    stroke="#eef3f0"
                     strokeWidth="1"
                   />
                   <line
@@ -750,20 +926,20 @@ export default function Overview({
                     y1="108"
                     x2="536"
                     y2="108"
-                    stroke="#e2e8f0"
+                    stroke="#dce8e0"
                     strokeWidth="1"
                   />
 
                   <polyline
                     fill="none"
-                    stroke="#15803d"
+                    stroke="#1D4B2C"
                     strokeWidth="2.2"
                     points={activityChart.polylinePoints}
                   />
 
                   {activityChart.points.map((pt) => (
                     <g key={pt.key}>
-                      <circle cx={pt.x} cy={pt.y} r="3.5" fill="#15803d" />
+                      <circle cx={pt.x} cy={pt.y} r="3.5" fill="#1D4B2C" />
                       <text
                         x={pt.x}
                         y="123"
@@ -779,35 +955,47 @@ export default function Overview({
             </section>
 
             {/* Account Summary Table (By Role) */}
-            <section className="rounded-xl border border-gray-200/85 bg-white p-5 sm:p-6">
-              <div className="flex items-center justify-between gap-3 mb-4">
+            <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-gray-100 pb-4">
                 <div>
-                  <h2 className="text-base font-semibold text-gray-900">
-                    Account summary by role
-                  </h2>
-                  <p className="text-xs text-gray-400 mt-0.5">
-                    Distribution of active and inactive accounts across roles
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <Users className="w-4 h-4 text-[#1D4B2C]" />
+                    <h2 className="text-base font-bold text-gray-900">
+                      Account Summary by Role
+                    </h2>
+                    {!loading && (
+                      <span className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-[#E1EFE6] text-[#1D4B2C] border border-[#C5D9CE] tabular-nums">
+                        {overviewData.totalAccountsCount.toLocaleString()} total
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-gray-500 mt-1">
+                    Active accounts are protected from old-record purge; inactive/archived accounts are eligible once past 5 years
                   </p>
                 </div>
-                <span className="text-xs text-gray-400 tabular-nums">
-                  {loading
-                    ? '—'
-                    : `${overviewData.totalAccountsCount.toLocaleString()} total`}
-                </span>
+
+                <button
+                  type="button"
+                  onClick={() => navigate('/isso/accounts')}
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#1D4B2C] hover:text-[#153921] transition cursor-pointer shrink-0"
+                >
+                  <span>Manage accounts</span>
+                  <span aria-hidden="true">→</span>
+                </button>
               </div>
 
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse text-xs sm:text-sm">
+              <div className="overflow-x-auto border border-gray-200/90 rounded-xl shadow-2xs">
+                <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="border-b border-gray-100 text-[11px] font-medium text-gray-400">
-                      <th className="py-2 pr-3 font-medium text-left">Role</th>
-                      <th className="py-2 px-2 font-medium text-right">Active</th>
-                      <th className="py-2 px-2 font-medium text-right">Inactive</th>
-                      <th className="py-2 pl-2 font-medium text-right">Total</th>
+                    <tr className="bg-[#EEF5F0] border-b border-[#D5E4DA] text-[10px] font-bold uppercase tracking-wider text-[#1D4B2C]">
+                      <th className="py-3.5 px-4 text-left">Role</th>
+                      <th className="py-3.5 px-3.5 text-right">Active</th>
+                      <th className="py-3.5 px-3.5 text-right">Inactive</th>
+                      <th className="py-3.5 px-4 text-right">Total</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-gray-100">
-                    {overviewData.roleSummary.map((row) => {
+                  <tbody className="divide-y divide-gray-100 bg-white">
+                    {overviewData.roleSummary.map((row, idx) => {
                       const activeNum = Number(row.active || 0);
                       const inactiveNum = Number(row.inactive || 0);
                       const roleTotal =
@@ -816,17 +1004,22 @@ export default function Overview({
                           : activeNum + inactiveNum;
 
                       return (
-                        <tr key={row.role} className="text-gray-700">
-                          <td className="py-2.5 pr-3 font-medium text-gray-800">
+                        <tr
+                          key={row.role}
+                          className={`transition-colors hover:bg-[#F2F7F4]/80 ${
+                            idx % 2 === 1 ? 'bg-[#FAFDFB]' : 'bg-white'
+                          }`}
+                        >
+                          <td className="py-3.5 px-4 font-bold text-gray-900">
                             {row.role}
                           </td>
-                          <td className="py-2.5 px-2 tabular-nums text-right text-emerald-700 font-medium">
+                          <td className="py-3.5 px-3.5 tabular-nums text-right text-[#1D4B2C] font-bold">
                             {loading ? '—' : activeNum.toLocaleString()}
                           </td>
-                          <td className="py-2.5 px-2 text-gray-500 tabular-nums text-right">
+                          <td className="py-3.5 px-3.5 text-gray-500 tabular-nums text-right">
                             {loading ? '—' : inactiveNum.toLocaleString()}
                           </td>
-                          <td className="py-2.5 pl-2 font-semibold text-gray-900 tabular-nums text-right">
+                          <td className="py-3.5 px-4 font-bold text-gray-900 tabular-nums text-right">
                             {loading ? '—' : roleTotal.toLocaleString()}
                           </td>
                         </tr>
@@ -837,14 +1030,24 @@ export default function Overview({
               </div>
             </section>
 
-            {/* Recent Activity Table with Headers & Alternating Green Rows */}
-            <section className="h-169 rounded-xl border border-gray-200/85 bg-white p-5 sm:p-6">
-              <div className="flex items-center justify-between gap-3 mb-4">
-                <h2 className="text-base font-semibold text-gray-900">Recent activity</h2>
+            {/* Recent Activity Table */}
+            <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-gray-100 pb-4">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <ShieldAlert className="w-4 h-4 text-[#1D4B2C]" />
+                    <h2 className="text-base font-bold text-gray-900">
+                      Recent Activity
+                    </h2>
+                  </div>
+                  <p className="text-xs text-gray-500 mt-1">
+                    Latest security, account, petition, and retention events
+                  </p>
+                </div>
                 <button
                   type="button"
                   onClick={() => navigate('/isso/audit-logs')}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 hover:text-emerald-800 transition"
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#1D4B2C] hover:text-[#153921] transition cursor-pointer shrink-0"
                 >
                   <span>View audit logs</span>
                   <span aria-hidden="true">→</span>
@@ -852,53 +1055,63 @@ export default function Overview({
               </div>
 
               {loading ? (
-                <div className="py-8 text-center text-xs sm:text-sm text-gray-400">
+                <div className="py-8 text-center text-xs text-gray-400">
                   Loading recent activity...
                 </div>
               ) : overviewData.recentAuditLogs.length === 0 ? (
-                <div className="py-8 text-center text-xs sm:text-sm text-gray-400">
+                <div className="py-8 text-center text-xs text-gray-400">
                   No audit log entries recorded yet.
                 </div>
               ) : (
-                <div className="rounded-lg border border-gray-100 overflow-hidden">
-                  <div className="hidden sm:grid sm:grid-cols-[115px_165px_1fr_140px] items-center gap-3 px-3.5 py-2 bg-gray-50/80 border-b border-gray-100 text-[11px] font-semibold uppercase tracking-wider text-gray-400">
-                    <span>Time</span>
-                    <span>Actor</span>
-                    <span>Activity</span>
-                    <span className="text-right">Reference</span>
-                  </div>
+                <div className="overflow-x-auto border border-gray-200/90 rounded-xl shadow-2xs">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-[#EEF5F0] border-b border-[#D5E4DA] text-[10px] font-bold uppercase tracking-wider text-[#1D4B2C]">
+                        <th className="py-3.5 px-4">Time</th>
+                        <th className="py-3.5 px-3.5">Actor</th>
+                        <th className="py-3.5 px-3.5">Activity</th>
+                        <th className="py-3.5 px-4 text-right">Reference</th>
+                      </tr>
+                    </thead>
 
-                  <div className="divide-y divide-gray-100/70">
-                    {overviewData.recentAuditLogs.map((log, idx) => {
-                      const actor = getActorObject(log);
-                      const actorName = formatCompactActor(actor, log.user_id);
-                      const item = formatCompactAuditRow(log.action_performed);
-                      const isAltRow = idx % 2 === 1;
+                    <tbody className="divide-y divide-gray-100 bg-white">
+                      {overviewData.recentAuditLogs.map((log, idx) => {
+                        const actor = getActorObject(log);
+                        const actorName = formatCompactActor(
+                          actor,
+                          log.user_id
+                        );
+                        const item = formatCompactAuditRow(
+                          log.action_performed
+                        );
 
-                      return (
-                        <div
-                          key={log.log_id}
-                          title={item.raw}
-                          className={`px-3.5 py-2.5 text-xs sm:text-[13px] grid grid-cols-1 sm:grid-cols-[115px_165px_1fr_140px] items-center gap-1 sm:gap-3 transition-colors ${
-                            isAltRow ? 'bg-emerald-50/45' : 'bg-white'
-                          } hover:bg-gray-50`}
-                        >
-                          <span className="text-gray-400 tabular-nums">
-                            {formatCompactTime(log.logged_at)}
-                          </span>
-                          <span className="font-semibold text-gray-800 truncate">
-                            {actorName}
-                          </span>
-                          <span className="text-gray-700 truncate">
-                            {item.actionText}
-                          </span>
-                          <span className="text-gray-400 sm:text-right truncate">
-                            {item.reference || '—'}
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </div>
+                        return (
+                          <tr
+                            key={log.log_id}
+                            title={item.raw}
+                            className={`transition-colors hover:bg-[#F2F7F4]/80 ${
+                              idx % 2 === 1 ? 'bg-[#FAFDFB]' : 'bg-white'
+                            }`}
+                          >
+                            <td className="py-3.5 px-4 text-gray-600 font-mono whitespace-nowrap tabular-nums">
+                              {formatCompactTime(log.logged_at)}
+                            </td>
+                            <td className="py-3.5 px-3.5 font-bold text-gray-900 whitespace-nowrap">
+                              {actorName}
+                            </td>
+                            <td className="py-3.5 px-3.5 text-gray-700">
+                              {item.actionText}
+                            </td>
+                            <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                              <span className="inline-block px-2 py-0.5 rounded bg-[#E1EFE6]/70 text-[#1D4B2C] font-mono text-[10.5px] font-semibold">
+                                {item.reference || '—'}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
               )}
             </section>
@@ -908,25 +1121,27 @@ export default function Overview({
           <div className="space-y-6 min-w-0">
             {/* ISSO System Admin Health Card */}
             {canCheckSystemHealth && (
-              <section className="rounded-xl border border-gray-200/85 bg-white p-5 sm:p-6">
+              <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs">
                 <div className="flex items-center justify-between gap-2 mb-3">
-                  <h2 className="text-base font-semibold text-gray-900">System health</h2>
+                  <h2 className="text-base font-bold text-gray-900">
+                    System Health
+                  </h2>
                   <span
-                    className={`inline-flex items-center gap-1.5 text-xs font-medium ${
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10.5px] font-semibold ${
                       healthReport?.overallStatus === 'Degraded'
-                        ? 'text-rose-700'
+                        ? 'border-rose-200 bg-rose-50 text-rose-700'
                         : healthReport?.overallStatus === 'Attention Needed'
-                        ? 'text-amber-700'
-                        : 'text-emerald-700'
+                          ? 'border-amber-200 bg-amber-50 text-amber-800'
+                          : 'border-[#C5D9CE] bg-[#E1EFE6] text-[#1D4B2C]'
                     }`}
                   >
                     <span
-                      className={`h-2 w-2 rounded-full ${
+                      className={`h-1.5 w-1.5 rounded-full ${
                         healthReport?.overallStatus === 'Degraded'
                           ? 'bg-rose-500'
                           : healthReport?.overallStatus === 'Attention Needed'
-                          ? 'bg-amber-500'
-                          : 'bg-emerald-600'
+                            ? 'bg-amber-500'
+                            : 'bg-[#1D4B2C]'
                       }`}
                     />
                     <span>{healthReport?.overallStatus || 'Ready'}</span>
@@ -936,7 +1151,7 @@ export default function Overview({
                 <p className="text-xs text-gray-500 mb-3.5">
                   {healthReport
                     ? `Checked at ${healthReport.checkedAt} · ${healthReport.latencyMs} ms`
-                    : 'Run a diagnostic check on proxy connectivity, audit logs, and retention.'}
+                    : 'Run a diagnostic check on proxy connectivity, audit logs, and 5-year retention rules.'}
                 </p>
 
                 {healthReport?.checks?.length > 0 && (
@@ -944,19 +1159,23 @@ export default function Overview({
                     {healthReport.checks.map((chk) => (
                       <div
                         key={chk.name}
-                        className="flex items-center justify-between gap-2 rounded-lg border border-gray-100 bg-gray-50/60 px-3 py-2 text-xs"
+                        className="flex items-center justify-between gap-2 rounded-xl border border-[#DCE8E0] bg-[#FAFDFB] px-3 py-2 text-xs"
                       >
                         <div className="min-w-0">
-                          <p className="font-medium text-gray-800 truncate">{chk.name}</p>
-                          <p className="text-[11px] text-gray-400 truncate">{chk.detail}</p>
+                          <p className="font-bold text-gray-800 truncate">
+                            {chk.name}
+                          </p>
+                          <p className="text-[11px] text-gray-400 truncate">
+                            {chk.detail}
+                          </p>
                         </div>
                         <span
-                          className={`shrink-0 font-semibold ${
+                          className={`shrink-0 font-bold ${
                             chk.status === 'Error'
                               ? 'text-rose-700'
                               : chk.status === 'Warning'
-                              ? 'text-amber-700'
-                              : 'text-emerald-700'
+                                ? 'text-amber-800'
+                                : 'text-[#1D4B2C]'
                           }`}
                         >
                           {chk.status}
@@ -970,65 +1189,80 @@ export default function Overview({
                   type="button"
                   onClick={handleCheckSystemHealth}
                   disabled={checkingHealth}
-                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-xs font-medium text-gray-800 hover:bg-gray-100 disabled:opacity-50 transition"
+                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl border border-gray-200 bg-white px-3.5 py-2.5 text-xs font-semibold text-gray-700 hover:bg-[#F2F7F4] hover:border-[#C6DFCF] hover:text-[#1D4B2C] disabled:opacity-50 transition cursor-pointer"
                 >
-                  <Activity className="h-3.5 w-3.5 text-emerald-700" />
+                  <Activity className="h-3.5 w-3.5 text-[#1D4B2C]" />
                   <span>
-                    {checkingHealth ? 'Running Check...' : 'Run System Health Check'}
+                    {checkingHealth
+                      ? 'Running Check...'
+                      : 'Run System Health Check'}
                   </span>
                 </button>
               </section>
             )}
 
             {/* Security & Account Status Card */}
-            <section className="rounded-xl border border-gray-200/85 bg-white p-5 sm:p-6">
+            <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs">
               <div className="flex items-center justify-between gap-2 mb-4">
-                <h2 className="text-base font-semibold text-gray-900">Security</h2>
-                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
-                  <span className="h-2 w-2 rounded-full bg-emerald-600" />
+                <h2 className="text-base font-bold text-gray-900">
+                  Security &amp; Restrictions
+                </h2>
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-[#C5D9CE] bg-[#E1EFE6] px-2.5 py-0.5 text-[10.5px] font-semibold text-[#1D4B2C]">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#1D4B2C]" />
                   <span>Active RBAC</span>
                 </span>
               </div>
 
-              <div className="space-y-3.5 text-xs sm:text-sm">
+              <div className="space-y-3 text-xs">
                 <div className="flex items-center justify-between py-1">
                   <span className="text-gray-500">Active accounts</span>
-                  <span className="text-lg font-bold text-gray-900 tabular-nums">
-                    {loading ? '—' : overviewData.activeAccountsCount.toLocaleString()}
+                  <span className="text-lg font-bold text-[#1D4B2C] tabular-nums">
+                    {loading
+                      ? '—'
+                      : overviewData.activeAccountsCount.toLocaleString()}
                   </span>
                 </div>
 
                 <div className="flex items-center justify-between py-1">
-                  <span className="text-gray-500">Inactive</span>
-                  <span className="text-lg font-bold text-amber-600 tabular-nums">
+                  <span className="text-gray-500">
+                    Inactive / non-active
+                  </span>
+                  <span className="text-lg font-bold text-amber-700 tabular-nums">
                     {loading ? '—' : inactiveTotal.toLocaleString()}
+                  </span>
+                </div>
+
+                <div className="text-[11px] text-[#1D4B2C] bg-[#F7FAF8] rounded-xl border border-[#DCE8E0] px-3.5 py-2.5 mt-2 flex items-start gap-2">
+                  <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span>
+                    Records older than 5 years linked to Active accounts or open event statuses are automatically protected from purge.
                   </span>
                 </div>
               </div>
             </section>
 
             {/* Needs Your Attention Card */}
-            <section className="rounded-xl border border-gray-200/85 bg-white p-5 sm:p-6">
-              <h2 className="text-base font-semibold text-gray-900 mb-4">
-                Needs your attention
+            <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs">
+              <h2 className="text-base font-bold text-gray-900 mb-4">
+                Needs Your Attention
               </h2>
 
-              <div className="space-y-4">
-                <div className="rounded-lg border border-gray-100 bg-gray-50/50 p-3.5">
+              <div className="space-y-3.5">
+                <div className="rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] p-3.5">
                   <div className="flex items-baseline gap-3">
-                    <span className="text-2xl font-bold text-emerald-700 tabular-nums">
+                    <span className="text-2xl font-bold text-[#1D4B2C] tabular-nums">
                       {loading
                         ? '—'
                         : String(overviewData.pendingPetitionsCount)}
                     </span>
                     <div className="min-w-0">
-                      <p className="text-xs sm:text-sm font-semibold text-gray-900">
+                      <p className="text-xs font-bold text-gray-900">
                         Alumni reactivation petitions
                       </p>
                       <button
                         type="button"
                         onClick={() => navigate('/isso/petitions')}
-                        className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 hover:text-emerald-800 mt-0.5"
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-[#1D4B2C] hover:text-[#153921] mt-0.5 cursor-pointer"
                       >
                         <span>Review petitions</span>
                         <span aria-hidden="true">→</span>
@@ -1037,23 +1271,23 @@ export default function Overview({
                   </div>
                 </div>
 
-                <div className="rounded-lg border border-gray-100 bg-gray-50/50 p-3.5">
+                <div className="rounded-xl border border-gray-200/80 bg-[#FAFDFB] p-3.5">
                   <div className="flex items-baseline gap-3">
-                    <span className="text-2xl font-bold text-amber-600 tabular-nums">
+                    <span className="text-2xl font-bold text-amber-700 tabular-nums">
                       {loading
                         ? '—'
                         : String(overviewData.expiredRecordsCount)}
                     </span>
                     <div className="min-w-0">
-                      <p className="text-xs sm:text-sm font-semibold text-gray-900">
-                        Records past 5 years
+                      <p className="text-xs font-bold text-gray-900">
+                        Records over 5 years old
                       </p>
                       <button
                         type="button"
                         onClick={() => navigate('/isso/retention')}
-                        className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 hover:text-emerald-800 mt-0.5"
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-[#1D4B2C] hover:text-[#153921] mt-0.5 cursor-pointer"
                       >
-                        <span>Open retention monitor</span>
+                        <span>Open 5-yr data retention</span>
                         <span aria-hidden="true">→</span>
                       </button>
                     </div>
@@ -1063,13 +1297,15 @@ export default function Overview({
             </section>
 
             {/* Pending Petitions Action Queue */}
-            <section className="rounded-xl border border-gray-200/85 bg-white p-5 sm:p-6 flex flex-col max-h-[340px]">
+            <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 flex flex-col max-h-[340px] shadow-2xs">
               <div className="flex items-center justify-between gap-2 pb-3 border-b border-gray-100 shrink-0">
-                <h2 className="text-base font-semibold text-gray-900">Petition queue</h2>
+                <h2 className="text-base font-bold text-gray-900">
+                  Petition Queue
+                </h2>
                 <button
                   type="button"
                   onClick={() => navigate('/isso/petitions')}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 hover:text-emerald-800"
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#1D4B2C] hover:text-[#153921] cursor-pointer"
                 >
                   <span>All</span>
                   <ArrowRight className="h-3.5 w-3.5" />
@@ -1096,14 +1332,14 @@ export default function Overview({
                     return (
                       <div
                         key={petition.petition_id}
-                        className="rounded-lg border border-gray-100 bg-gray-50/50 p-3 space-y-2"
+                        className="rounded-xl border border-gray-200/80 bg-[#FAFDFB] p-3 space-y-2"
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0">
-                            <p className="text-xs sm:text-sm font-semibold text-gray-900 truncate">
+                            <p className="text-xs font-bold text-gray-900 truncate">
                               {studentName}
                             </p>
-                            <p className="text-[11px] text-gray-400">
+                            <p className="text-[11px] text-gray-400 font-mono">
                               {student?.dwcc_id_number || 'No ID'} ·{' '}
                               {formatTimestamp(petition.submitted_at)}
                             </p>
@@ -1121,9 +1357,12 @@ export default function Overview({
                             type="button"
                             disabled={isBusy}
                             onClick={() =>
-                              handleReviewPetition(petition.petition_id, 'Rejected')
+                              handleReviewPetition(
+                                petition.petition_id,
+                                'Rejected'
+                              )
                             }
-                            className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-white px-2 py-1 text-[11px] font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
+                            className="inline-flex items-center gap-1 rounded-xl border border-rose-200 bg-rose-50/70 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50 cursor-pointer"
                           >
                             <XCircle className="h-3 w-3" />
                             <span>Reject</span>
@@ -1132,9 +1371,12 @@ export default function Overview({
                             type="button"
                             disabled={isBusy}
                             onClick={() =>
-                              handleReviewPetition(petition.petition_id, 'Approved')
+                              handleReviewPetition(
+                                petition.petition_id,
+                                'Approved'
+                              )
                             }
-                            className="inline-flex items-center gap-1 rounded-md bg-emerald-700 px-2 py-1 text-[11px] font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
+                            className="inline-flex items-center gap-1 rounded-xl bg-[#1D4B2C] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#153921] disabled:opacity-50 cursor-pointer"
                           >
                             <CheckCircle2 className="h-3 w-3" />
                             <span>{isBusy ? 'Saving...' : 'Approve'}</span>
@@ -1147,22 +1389,24 @@ export default function Overview({
               </div>
             </section>
 
-            {/* 5-Year DPA Retention Window Card */}
-            <section className="rounded-xl border border-gray-200/85 bg-white p-5 sm:p-6">
-              <h2 className="text-base font-semibold text-gray-900">Retention window</h2>
+            {/* 5-Year Retention Window Card */}
+            <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs">
+              <h2 className="text-base font-bold text-gray-900">
+                5-Year Retention Policy
+              </h2>
               <p className="text-xs text-gray-500 mt-1.5 leading-relaxed">
-                Records older than 5 years under DPA 2012 should be archived and reviewed before permanent removal.
+                Records older than 5 years are purged after archiving, except records tied to active user accounts or ongoing event statuses.
               </p>
 
               <div className="mt-3 space-y-2">
                 {overviewData.retentionSummary.slice(0, 3).map((row) => (
                   <div
                     key={row.key || row.label}
-                    className="flex items-center justify-between text-xs py-1 border-b border-gray-50 last:border-b-0"
+                    className="flex items-center justify-between text-xs py-1.5 border-b border-gray-100 last:border-b-0"
                   >
                     <span className="text-gray-600 truncate">{row.label}</span>
-                    <span className="font-semibold text-gray-800 tabular-nums">
-                      {Number(row.expiredCount || 0).toLocaleString()} past 5y
+                    <span className="font-bold text-[#1D4B2C] tabular-nums">
+                      {Number(row.expiredCount || 0).toLocaleString()} &gt;5 yrs
                     </span>
                   </div>
                 ))}
@@ -1171,9 +1415,9 @@ export default function Overview({
               <button
                 type="button"
                 onClick={() => navigate('/isso/retention')}
-                className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 hover:text-emerald-800 mt-3.5"
+                className="inline-flex items-center gap-1 text-xs font-semibold text-[#1D4B2C] hover:text-[#153921] mt-3.5 cursor-pointer"
               >
-                <span>Open data retention</span>
+                <span>Open 5-yr data retention</span>
                 <span aria-hidden="true">→</span>
               </button>
             </section>
@@ -1182,4 +1426,4 @@ export default function Overview({
       </div>
     </SidebarLayout>
   );
-} 
+}

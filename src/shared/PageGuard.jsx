@@ -1,25 +1,52 @@
-import { Navigate } from 'react-router-dom';
+import { Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 
-export function getDefaultRouteForRole(role) {
+export const CLOSED_ACCOUNT_CERTIFICATES_ROUTE = '/closed/certificates';
+export const INACTIVE_STUDENT_ALLOWED_ROUTES = new Set([
+  '/students/events',
+  '/students/certificates',
+  '/students/fines',
+]);
+
+export function getDefaultRouteForRole(role, accountStatus = '') {
+  const normalizedStatus = String(accountStatus || '')
+    .trim()
+    .toLowerCase();
+
+  if (normalizedStatus === 'closed') {
+    return CLOSED_ACCOUNT_CERTIFICATES_ROUTE;
+  }
+
   if (!role) return null;
   const normalized = String(role).trim().toLowerCase();
 
-  if (normalized.includes('student')) return '/students/events';
+  if (normalized.includes('student')) {
+    return normalizedStatus === 'inactive'
+      ? '/students/events'
+      : '/students/events';
+  }
   if (
     normalized.includes('department officer') ||
     normalized.includes('officer')
   ) {
     return '/officers/overview';
   }
-  if (normalized.includes('department adviser')) return '/adviser/overview';
+  if (
+    normalized.includes('department adviser') ||
+    normalized.includes('adviser') ||
+    normalized.includes('advisor')
+  ) {
+    return '/adviser/overview';
+  }
   if (normalized.includes('isso') || normalized.includes('system')) {
     return '/isso/overview';
   }
   if (
     normalized.includes('admin personnel') ||
     normalized.includes('admin office') ||
-    normalized.includes('admin')
+    normalized.includes('admin') ||
+    normalized.includes('office') ||
+    normalized.includes('personnel')
   ) {
     return '/admin-office/overview';
   }
@@ -42,7 +69,9 @@ function resolveEffectiveRole(role, profile) {
 }
 
 export default function PageGuard({ allowedRoles = [], children }) {
-  const { session, profile, role, profileError, loading, signOut } = useAuth();
+  const { session, user, profile, role, profileError, loading, signOut } =
+    useAuth();
+  const location = useLocation();
 
   if (loading) {
     return (
@@ -52,21 +81,29 @@ export default function PageGuard({ allowedRoles = [], children }) {
     );
   }
 
-  // 1. Unauthenticated -> send to landing portal
-  if (!session) {
+  // 1. Unauthenticated -> send to login
+  if (!session || !user) {
     return <Navigate to="/login" replace />;
   }
 
   const effectiveRole = resolveEffectiveRole(role, profile);
-  const defaultRoute = getDefaultRouteForRole(effectiveRole);
+  const statusNormalized = String(profile?.account_status || '')
+    .trim()
+    .toLowerCase();
+  const isClosed = statusNormalized === 'closed';
+  const isInactive = statusNormalized === 'inactive';
+  const defaultRoute = getDefaultRouteForRole(
+    effectiveRole,
+    profile?.account_status
+  );
 
   // 2. Profile or role failed to resolve -> show clean recovery UI instead of looping
-  if (!profile || !effectiveRole || !defaultRoute || profileError) {
+  if (!profile || (!isClosed && (!effectiveRole || !defaultRoute)) || profileError) {
     const detailMessage = profileError
       ? profileError
       : !effectiveRole
-      ? 'No role assigned'
-      : `Unmapped role: "${effectiveRole}"`;
+        ? 'No role assigned'
+        : `Unmapped role: "${effectiveRole}"`;
 
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-[#f4f9f6] p-6 text-center space-y-3">
@@ -84,14 +121,14 @@ export default function PageGuard({ allowedRoles = [], children }) {
     );
   }
 
-  // 3. Enforce Account Lifecycle Policies (BP-09)
-  const status = profile.account_status;
-  if (status === 'Suspended') {
+  // 3. Enforce Account Lifecycle Policies
+  if (statusNormalized === 'suspended') {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-[#f4f9f6] p-6 text-center space-y-3">
         <h2 className="text-base font-bold text-gray-900">Account Suspended</h2>
         <p className="text-xs text-gray-600 max-w-sm">
-          Your OmnEvent DWCC account is currently suspended. Please contact the ISSO System Administrator for assistance.
+          Your OmnEvent DWCC account is currently suspended. Please contact the
+          ISSO System Administrator for assistance.
         </p>
         <button
           type="button"
@@ -104,21 +141,24 @@ export default function PageGuard({ allowedRoles = [], children }) {
     );
   }
 
-  if (
-    (status === 'Graduated' || status === 'Inactive') &&
-    !allowedRoles.includes('Alumni_Restricted')
-  ) {
-    if (window.location.pathname !== '/alumni-portal') {
-      return <Navigate to="/alumni-portal" replace />;
+  if (isClosed) {
+    if (
+      !allowedRoles.includes('Closed_Account') &&
+      location.pathname !== CLOSED_ACCOUNT_CERTIFICATES_ROUTE
+    ) {
+      return <Navigate to={CLOSED_ACCOUNT_CERTIFICATES_ROUTE} replace />;
     }
+    return children;
   }
 
-  // 4. Role-Based Access Control (BP-07) with normalized matching
+  // 4. Role-Based Access Control with normalized matching
   if (allowedRoles.length > 0) {
-    const userRoleLower = effectiveRole.toLowerCase();
+    const userRoleLower = String(effectiveRole).toLowerCase();
     const isAllowed = allowedRoles.some((allowed) => {
-      const allowedLower = String(allowed || '').trim().toLowerCase();
-      if (!allowedLower) return false;
+      const allowedLower = String(allowed || '')
+        .trim()
+        .toLowerCase();
+      if (!allowedLower || allowedLower === 'closed_account') return false;
       if (
         allowedLower.includes('department officer') &&
         userRoleLower.includes('department officer')
@@ -127,7 +167,7 @@ export default function PageGuard({ allowedRoles = [], children }) {
       }
       if (
         allowedLower.includes('isso system admin') &&
-        (userRoleLower.includes('isso system admin'))
+        userRoleLower.includes('isso system admin')
       ) {
         return true;
       }
@@ -143,10 +183,26 @@ export default function PageGuard({ allowedRoles = [], children }) {
       return allowedLower === userRoleLower;
     });
 
-    if (!isAllowed && defaultRoute !== window.location.pathname) {
+    if (!isAllowed && defaultRoute !== location.pathname) {
       return <Navigate to={defaultRoute} replace />;
     }
   }
 
+  // 5. Inactive students stay on their dashboard with only Certificates & Fines available
+  if (
+    userRoleLowerIncludesStudent(effectiveRole) &&
+    isInactive &&
+    !INACTIVE_STUDENT_ALLOWED_ROUTES.has(location.pathname)
+  ) {
+    return <Navigate to="/students/events" replace />;
+  }
+
   return children;
+}
+
+function userRoleLowerIncludesStudent(role) {
+  return String(role || '')
+    .trim()
+    .toLowerCase()
+    .includes('student');
 }

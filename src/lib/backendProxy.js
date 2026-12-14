@@ -90,6 +90,39 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = DEFAULT_TIMEOUT_M
   }
 }
 
+// Converts a browser File/Blob to base64 and uploads it via the Worker proxy
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '');
+      const commaIdx = dataUrl.indexOf(',');
+      resolve(commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl);
+    };
+    reader.onerror = () => reject(new Error('Failed to read selected file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+export async function uploadEventAsset({ file, assetType, eventId, departmentId }, options = {}) {
+  if (!file) {
+    throw new Error('A file is required for upload.');
+  }
+  const base64Data = await fileToBase64(file);
+  return callProxy(
+    'uploadEventAsset',
+    {
+      assetType,
+      eventId,
+      departmentId,
+      fileName: file.name,
+      contentType: file.type || 'application/octet-stream',
+      base64Data,
+    },
+    options
+  );
+}
+
 // ==========================================
 // CORE PROXY & AUTHENTICATION FUNCTIONS
 // ==========================================
@@ -274,6 +307,18 @@ export async function getOfficerMasterlistHistory(payload = {}, options = {}) {
 
 export async function saveOfficerMasterlist(payload = {}, options = {}) {
   return callProxy('saveOfficerMasterlist', payload, options);
+}
+
+export async function getNextEventId(payload = {}, options = {}) {
+  return callProxy('getNextEventId', payload, options);
+}
+
+export async function getActiveVenues(payload = {}, options = {}) {
+  return callProxy('getActiveVenues', payload, options);
+}
+
+export async function createEventRequest(payload = {}, options = {}) {
+  return callProxy('createEventRequest', payload, options);
 }
 
 export async function getOfficerEventsDirectory(payload = {}, options = {}) {

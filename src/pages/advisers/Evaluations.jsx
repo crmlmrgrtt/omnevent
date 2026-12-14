@@ -3,60 +3,52 @@ import {
   Star,
   Lock,
   ChevronDown,
-  LayoutGrid,
-  UserCheck,
-  Calendar,
-  ClipboardCheck,
-  Award,
+  Download,
+  Search,
+  TrendingUp,
+  TrendingDown,
+  FileSpreadsheet,
+  RefreshCw,
+  CheckCircle2,
+  AlertCircle,
+  MessageSquareText,
+  BarChart3,
+  X,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
-
-export const ADVISER_NAV_ITEMS = [
-  {
-    label: 'Overview',
-    to: '/adviser/overview',
-    icon: LayoutGrid,
-  },
-  {
-    label: 'Officer Access Management',
-    to: '/adviser/accounts',
-    icon: UserCheck,
-  },
-  {
-    label: 'Department Events',
-    to: '/adviser/events',
-    icon: Calendar,
-  },
-  {
-    label: 'Department Evaluations',
-    to: '/adviser/evaluations',
-    icon: ClipboardCheck,
-  },
-  {
-    label: 'Distributed Certificates',
-    to: '/adviser/certificates',
-    icon: Award,
-  },
-];
+import { ADVISER_NAV_ITEMS } from './Overview';
 
 const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
 const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
-const DEFAULT_SEMESTER_OPTIONS = ['1st Semester', '2nd Semester', 'Summer'];
+const DEFAULT_SEMESTER_OPTIONS = ['1st Semester', '2nd Semester'];
 
 const EMPTY_SUMMARY = {
   overallAverage: null,
   totalResponses: 0,
   allRatingsCount: 0,
   eligibleParticipants: 0,
+  registeredParticipants: 0,
+  certificatesIssued: 0,
   responseRate: 0,
+  ratingDistribution: { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 },
   latestSubmittedAt: null,
 };
+
+function isSummerSemester(sem) {
+  return String(sem || '').trim().toLowerCase().includes('summer');
+}
+
+function sanitizeSemester(sem) {
+  const clean = String(sem || '').trim();
+  return isSummerSemester(clean) ? '' : clean;
+}
 
 const normalizeSchoolYear = (sy) =>
   String(sy || '')
     .replace(/\s*[–—-]\s*/g, '-')
+    .replace(/\s+/g, '')
     .trim();
 
 const formatDisplaySchoolYear = (sy) => {
@@ -91,6 +83,20 @@ function readSharedSchoolYears() {
   }
 }
 
+function getEventDateValue(ev) {
+  if (!ev || typeof ev !== 'object') return '';
+  if (ev.event_date) return ev.event_date;
+  if (ev.active_clearance?.event_date) return ev.active_clearance.event_date;
+  if (Array.isArray(ev.facility_clearances) && ev.facility_clearances.length > 0) {
+    const approved = ev.facility_clearances.find(
+      (c) => String(c?.clearance_status || '').toLowerCase() === 'approved'
+    );
+    const first = approved || ev.facility_clearances[0];
+    if (first?.event_date) return first.event_date;
+  }
+  return ev.start_date || ev.created_at || '';
+}
+
 function getSchoolYearFromDate(dateStr) {
   if (!dateStr) return '';
   const match = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
@@ -107,26 +113,26 @@ function getSchoolYearFromDate(dateStr) {
 }
 
 function resolveEventSemester(ev) {
-  const explicit = String(
+  const explicit = sanitizeSemester(
     ev?.semester ?? ev?.term ?? ev?.active_semester ?? ''
-  ).trim();
+  );
   if (explicit) return explicit;
 
-  const dateStr = ev?.event_date || ev?.start_date || ev?.created_at || '';
+  const dateStr = getEventDateValue(ev);
   if (!dateStr) return '';
   const match = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (match) {
     const month = Number(match[2]);
     if (month >= 8 && month <= 12) return '1st Semester';
     if (month >= 1 && month <= 5) return '2nd Semester';
-    return 'Summer';
+    return '';
   }
   const dt = new Date(dateStr);
   if (Number.isNaN(dt.getTime())) return '';
   const month = dt.getMonth() + 1;
   if (month >= 8 && month <= 12) return '1st Semester';
   if (month >= 1 && month <= 5) return '2nd Semester';
-  return 'Summer';
+  return '';
 }
 
 function matchesEventTerm(ev, targetSY, targetSem) {
@@ -136,9 +142,7 @@ function matchesEventTerm(ev, targetSY, targetSem) {
     const explicitSY = normalizeSchoolYear(
       ev.school_year ?? ev.schoolYear ?? ev.academic_year ?? ''
     );
-    const derivedSY = getSchoolYearFromDate(
-      ev.event_date || ev.start_date || ev.created_at || ''
-    );
+    const derivedSY = getSchoolYearFromDate(getEventDateValue(ev));
     const resolvedSY = explicitSY || derivedSY;
     if (resolvedSY && resolvedSY !== targetSY) {
       return false;
@@ -155,10 +159,9 @@ function matchesEventTerm(ev, targetSY, targetSem) {
   return true;
 }
 
-// Strictly Completed only when evaluation is unlocked or status is explicitly 'Completed'
 function isCompletedEvent(ev) {
   if (!ev || typeof ev !== 'object') return false;
-  if (Boolean(ev.evaluation_unlocked)) return true;
+  if (Boolean(ev.evaluation_unlocked) || Boolean(ev.is_completed)) return true;
 
   const statusCandidates = [
     ev.approval_status,
@@ -170,7 +173,9 @@ function isCompletedEvent(ev) {
     .map((v) => String(v || '').trim().toLowerCase())
     .filter(Boolean);
 
-  return statusCandidates.includes('completed');
+  return statusCandidates.some(
+    (s) => s === 'completed' || s.startsWith('completed')
+  );
 }
 
 function formatCompactDate(dateStr) {
@@ -178,9 +183,9 @@ function formatCompactDate(dateStr) {
   const [y, m, d] = String(dateStr).slice(0, 10).split('-').map(Number);
   const dt = y && m && d ? new Date(y, m - 1, d) : new Date(dateStr);
   if (Number.isNaN(dt.getTime())) return String(dateStr);
-  return dt.toLocaleDateString('en-GB', {
-    day: '2-digit',
+  return dt.toLocaleDateString('en-US', {
     month: 'short',
+    day: 'numeric',
     year: 'numeric',
   });
 }
@@ -189,9 +194,9 @@ function formatCommentTimestamp(ts) {
   if (!ts) return 'Submitted post-event';
   const dt = new Date(ts);
   if (Number.isNaN(dt.getTime())) return String(ts);
-  const datePart = dt.toLocaleDateString('en-GB', {
-    day: '2-digit',
+  const datePart = dt.toLocaleDateString('en-US', {
     month: 'short',
+    day: 'numeric',
   });
   const timePart = dt.toLocaleTimeString('en-US', {
     hour: 'numeric',
@@ -200,12 +205,26 @@ function formatCommentTimestamp(ts) {
   return `${datePart} · ${timePart}`;
 }
 
+function formatGFormsTimestamp(ts) {
+  if (!ts) return '';
+  const dt = new Date(ts);
+  if (Number.isNaN(dt.getTime())) return String(ts);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${dt.getFullYear()}/${pad(dt.getMonth() + 1)}/${pad(dt.getDate())} ${pad(
+    dt.getHours()
+  )}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+}
+
 function getSatisfactionLabel(avg) {
   if (avg == null) return 'No ratings recorded yet';
   if (avg >= 4.5) return 'Excellent overall satisfaction';
   if (avg >= 4.0) return 'Very good overall satisfaction';
   if (avg >= 3.0) return 'Satisfactory overall feedback';
   return 'Needs improvement based on feedback';
+}
+
+function escapeCsvCell(val) {
+  return `"${String(val ?? '').replace(/"/g, '""')}"`;
 }
 
 export default function AdviserEvaluations() {
@@ -225,25 +244,64 @@ export default function AdviserEvaluations() {
     DEFAULT_SEMESTER_OPTIONS
   );
   const [termsLoaded, setTermsLoaded] = useState(false);
-  const [notifRefreshKey, setNotifRefreshKey] = useState(0);
 
   const [departmentInfo, setDepartmentInfo] = useState(null);
   const [completedEvents, setCompletedEvents] = useState([]);
   const [selectedEventId, setSelectedEventId] = useState('');
   const [selectedEvent, setSelectedEvent] = useState(null);
   const [ratingFilter, setRatingFilter] = useState('all');
+  const [commentSearch, setCommentSearch] = useState('');
 
   const [summary, setSummary] = useState(EMPTY_SUMMARY);
   const [questionAverages, setQuestionAverages] = useState([]);
   const [comments, setComments] = useState([]);
+  const [formQuestions, setFormQuestions] = useState([]);
+  const [formResponses, setFormResponses] = useState([]);
 
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
+
+  const normalizedSchoolYear = useMemo(
+    () => normalizeSchoolYear(schoolYear),
+    [schoolYear]
+  );
 
   const departmentName =
     departmentInfo?.department_name ||
     profile?.departments?.department_name ||
     'School of Information Technology';
+
+  const clearEvaluationDetails = useCallback((keepEventId = false) => {
+    setSelectedEvent(null);
+    if (!keepEventId) {
+      setSelectedEventId('');
+    }
+    setSummary(EMPTY_SUMMARY);
+    setQuestionAverages([]);
+    setComments([]);
+    setFormQuestions([]);
+    setFormResponses([]);
+  }, []);
+
+  const handleSchoolYearFilterChange = useCallback(
+    (nextVal) => {
+      userSelectedSYRef.current = true;
+      clearEvaluationDetails(false);
+      setSchoolYear(normalizeSchoolYear(nextVal));
+    },
+    [clearEvaluationDetails]
+  );
+
+  const handleSemesterChange = useCallback(
+    (nextSem) => {
+      userSelectedSemRef.current = true;
+      clearEvaluationDetails(false);
+      setSemester(sanitizeSemester(nextSem));
+    },
+    [clearEvaluationDetails]
+  );
 
   useEffect(() => {
     let active = true;
@@ -254,18 +312,33 @@ export default function AdviserEvaluations() {
           departmentId,
         });
         const termData = res?.data || res || {};
+        const fromRows = Array.isArray(termData.academicYears)
+          ? termData.academicYears.map((row) =>
+              normalizeSchoolYear(row?.school_year)
+            )
+          : [];
         const years = Array.isArray(termData.schoolYears)
           ? termData.schoolYears.map(normalizeSchoolYear).filter(Boolean)
           : [];
+        const validYears = Array.from(
+          new Set([...fromRows, ...years].filter(Boolean))
+        ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+
         const sems = Array.isArray(termData.semesters)
-          ? termData.semesters.map((s) => String(s || '').trim()).filter(Boolean)
+          ? termData.semesters.map(sanitizeSemester).filter(Boolean)
           : [];
+        const activeRow = Array.isArray(termData.academicYears)
+          ? termData.academicYears.find((r) => Boolean(r?.is_active))
+          : null;
+        const activeFromApi = normalizeSchoolYear(
+          termData.activeSchoolYear || activeRow?.school_year || ''
+        );
 
         if (!active) return;
         setAvailableSchoolYears((prev) =>
-          Array.from(new Set([...years, ...prev, ...readSharedSchoolYears()])).sort(
-            (a, b) => b.localeCompare(a, undefined, { numeric: true })
-          )
+          Array.from(
+            new Set([...validYears, ...prev, ...readSharedSchoolYears()])
+          ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
         );
         if (sems.length > 0) {
           setAvailableSemesters(
@@ -275,7 +348,7 @@ export default function AdviserEvaluations() {
 
         if (!userSelectedSYRef.current) {
           const nextSY = normalizeSchoolYear(
-            termData.activeSchoolYear || years[0] || ''
+            activeFromApi || validYears[0] || ''
           );
           if (nextSY) {
             setSchoolYear((prev) => prev || nextSY);
@@ -283,7 +356,9 @@ export default function AdviserEvaluations() {
         }
 
         if (!userSelectedSemRef.current) {
-          const nextSem = String(termData.activeSemester || '').trim();
+          const nextSem = sanitizeSemester(
+            termData.activeSemester || activeRow?.active_semester || ''
+          );
           if (nextSem) {
             setSemester((prev) => prev || nextSem);
           }
@@ -306,30 +381,22 @@ export default function AdviserEvaluations() {
     };
   }, [departmentId]);
 
-  const clearEvaluationDetails = useCallback((keepEventId = false) => {
-    setSelectedEvent(null);
-    if (!keepEventId) {
-      setSelectedEventId('');
-    }
-    setSummary(EMPTY_SUMMARY);
-    setQuestionAverages([]);
-    setComments([]);
-  }, []);
-
   const loadEvaluations = useCallback(
     async (
       overrideEventId = null,
       overrideRatingFilter = null,
-      { notifyOnAction = false, actionNote = '' } = {}
+      isManualRefresh = false
     ) => {
       if (!departmentId) {
         setCompletedEvents([]);
         clearEvaluationDetails(false);
         setLoading(false);
+        setRefreshing(false);
         return;
       }
 
-      setLoading(true);
+      if (isManualRefresh) setRefreshing(true);
+      else setLoading(true);
       setErrorMsg('');
 
       try {
@@ -337,13 +404,14 @@ export default function AdviserEvaluations() {
           overrideEventId !== null ? overrideEventId : selectedEventId;
         const activeRatingFilter =
           overrideRatingFilter !== null ? overrideRatingFilter : ratingFilter;
+        const cleanSem = sanitizeSemester(semester);
 
         const data = await callProxy('getAdviserDepartmentEvaluations', {
           department_id: departmentId,
           departmentId,
-          school_year: schoolYear || undefined,
-          schoolYear: schoolYear || undefined,
-          semester: semester || undefined,
+          school_year: normalizedSchoolYear || undefined,
+          schoolYear: normalizedSchoolYear || undefined,
+          semester: cleanSem || undefined,
           event_id: targetEvId || undefined,
           rating_filter: activeRatingFilter,
           only_completed: true,
@@ -355,25 +423,35 @@ export default function AdviserEvaluations() {
 
         const rawList = Array.isArray(payload?.completedEvents)
           ? payload.completedEvents
-          : [];
-        const strictlyCompleted = rawList.filter(isCompletedEvent);
+          : Array.isArray(payload?.events)
+            ? payload.events
+            : [];
+
+        const normalizedList = rawList.map((ev) => ({
+          ...ev,
+          event_date: getEventDateValue(ev),
+        }));
+
+        const strictlyCompleted = normalizedList.filter(isCompletedEvent);
         setCompletedEvents(strictlyCompleted);
 
-        const targetSY = normalizeSchoolYear(schoolYear);
-        const targetSem = String(semester || '').trim();
-        const termMatchingCompleted = strictlyCompleted.filter((ev) =>
-          matchesEventTerm(ev, targetSY, targetSem)
+        const targetSY = normalizedSchoolYear;
+        const filteredByTerm = strictlyCompleted.filter((ev) =>
+          matchesEventTerm(ev, targetSY, cleanSem)
         );
+        const termMatchingCompleted =
+          filteredByTerm.length > 0 ? filteredByTerm : strictlyCompleted;
 
         const candidateEvent =
           (targetEvId &&
             termMatchingCompleted.find(
               (ev) => String(ev.event_id) === String(targetEvId)
             )) ||
-          (payload?.selectedEvent &&
-          isCompletedEvent(payload.selectedEvent) &&
-          matchesEventTerm(payload.selectedEvent, targetSY, targetSem)
-            ? payload.selectedEvent
+          (payload?.selectedEvent && isCompletedEvent(payload.selectedEvent)
+            ? {
+                ...payload.selectedEvent,
+                event_date: getEventDateValue(payload.selectedEvent),
+              }
             : null) ||
           termMatchingCompleted[0] ||
           null;
@@ -381,18 +459,141 @@ export default function AdviserEvaluations() {
         if (!isCompletedEvent(candidateEvent)) {
           clearEvaluationDetails(false);
         } else {
-          const nextSummary = payload?.summary || EMPTY_SUMMARY;
-          const nextComments = Array.isArray(payload?.comments)
+          const rawSummary = payload?.summary || {};
+          const rawDist =
+            rawSummary.ratingDistribution ||
+            rawSummary.rating_distribution ||
+            { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 };
+
+          const totalRatingsCount = Number(
+            rawSummary.allRatingsCount ??
+              rawSummary.total_ratings_count ??
+              Object.values(rawDist).reduce((a, b) => a + Number(b || 0), 0)
+          );
+
+          const eligibleCount = Number(
+            rawSummary.eligibleParticipants ??
+              rawSummary.attendance_count ??
+              candidateEvent.attendance_count ??
+              0
+          );
+
+          const respondentsCount = Number(
+            rawSummary.totalResponses ??
+              rawSummary.respondents_count ??
+              candidateEvent.respondents_count ??
+              0
+          );
+
+          const registeredCount = Number(
+            rawSummary.registeredParticipants ??
+              rawSummary.registered_count ??
+              candidateEvent.registered_count ??
+              eligibleCount
+          );
+
+          const issuedCertsCount = Number(
+            rawSummary.certificatesIssued ??
+              rawSummary.certificates_issued ??
+              candidateEvent.certificates_issued ??
+              respondentsCount
+          );
+
+          const normalizedSummary = {
+            overallAverage:
+              rawSummary.overallAverage ??
+              (rawSummary.average_rating != null && totalRatingsCount > 0
+                ? Number(rawSummary.average_rating)
+                : null),
+            totalResponses: respondentsCount,
+            allRatingsCount: totalRatingsCount,
+            eligibleParticipants: eligibleCount,
+            registeredParticipants: registeredCount,
+            certificatesIssued: issuedCertsCount,
+            responseRate: Number(
+              rawSummary.responseRate ??
+                rawSummary.response_rate_pct ??
+                candidateEvent.response_rate_pct ??
+                (eligibleCount > 0
+                  ? Math.min(
+                      100,
+                      Math.round((respondentsCount / eligibleCount) * 100)
+                    )
+                  : 0)
+            ),
+            ratingDistribution: {
+              5: Number(rawDist[5] || 0),
+              4: Number(rawDist[4] || 0),
+              3: Number(rawDist[3] || 0),
+              2: Number(rawDist[2] || 0),
+              1: Number(rawDist[1] || 0),
+            },
+            latestSubmittedAt: rawSummary.latestSubmittedAt ?? null,
+          };
+
+          const rawComments = Array.isArray(payload?.comments)
             ? payload.comments
             : [];
+          const normalizedComments = rawComments.map((c, idx) => ({
+            id: c.id ?? c.response_id ?? `comment-${idx}`,
+            authorLabel:
+              c.authorLabel || c.respondent_label || 'Anonymous student',
+            questionText: c.questionText || c.question_text || '',
+            rating:
+              c.rating != null
+                ? Number(c.rating)
+                : c.overall_rating != null
+                  ? Number(c.overall_rating)
+                  : null,
+            comment: c.comment ?? c.comment_text ?? '',
+            submitted_at: c.submitted_at ?? null,
+          }));
 
-          let computedAverage = nextSummary.overallAverage;
-          let computedResponses = nextSummary.totalResponses;
+          const rawQuestions = Array.isArray(payload?.questionAverages)
+            ? payload.questionAverages
+            : Array.isArray(payload?.question_breakdown)
+              ? payload.question_breakdown
+              : [];
+          const normalizedQuestions = rawQuestions.map((q, idx) => ({
+            question_id: q.question_id ?? idx + 1,
+            code: q.code || `Q${idx + 1}`,
+            statement: q.statement ?? q.question_text ?? '',
+            responsesCount: Number(
+              q.responsesCount ?? q.responses_count ?? respondentsCount
+            ),
+            average: Number(q.average ?? q.average_rating ?? 0),
+            distribution: q.distribution || null,
+          }));
+
+          const rawFormQuestions = Array.isArray(payload?.form_questions)
+            ? payload.form_questions
+            : Array.isArray(payload?.formQuestions)
+              ? payload.formQuestions
+              : [];
+          const normalizedFormQuestions =
+            rawFormQuestions.length > 0
+              ? rawFormQuestions.map((q, idx) => ({
+                  question_id: q.question_id ?? idx + 1,
+                  code: q.code || `Q${idx + 1}`,
+                  question_text: q.question_text ?? q.statement ?? '',
+                  statement: q.statement ?? q.question_text ?? '',
+                }))
+              : normalizedQuestions;
+
+          const rawFormResponses = Array.isArray(payload?.form_responses)
+            ? payload.form_responses
+            : Array.isArray(payload?.formResponses)
+              ? payload.formResponses
+              : [];
+
+          let computedAverage = normalizedSummary.overallAverage;
+          let computedResponses = normalizedSummary.totalResponses;
 
           if (activeRatingFilter !== 'all') {
             const numericTarget = Number(activeRatingFilter);
-            const matchingComments = nextComments.filter(
-              (c) => c.rating != null && Number(c.rating) === numericTarget
+            const matchingComments = normalizedComments.filter(
+              (c) =>
+                c.rating != null && Math.round(Number(c.rating)) === numericTarget
             );
             if (matchingComments.length > 0) {
               const sum = matchingComments.reduce(
@@ -406,6 +607,11 @@ export default function AdviserEvaluations() {
             }
           }
 
+          const latestTs =
+            normalizedSummary.latestSubmittedAt ||
+            normalizedComments[0]?.submitted_at ||
+            null;
+
           setSelectedEvent({
             ...candidateEvent,
             status_label: 'Completed',
@@ -414,33 +620,18 @@ export default function AdviserEvaluations() {
           setSelectedEventId(String(candidateEvent.event_id));
           setSummary({
             ...EMPTY_SUMMARY,
-            ...nextSummary,
+            ...normalizedSummary,
             overallAverage: computedAverage,
             totalResponses: computedResponses,
+            latestSubmittedAt: latestTs,
           });
-          setQuestionAverages(
-            Array.isArray(payload?.questionAverages)
-              ? payload.questionAverages
-              : []
-          );
-          setComments(nextComments);
+          setQuestionAverages(normalizedQuestions);
+          setComments(normalizedComments);
+          setFormQuestions(normalizedFormQuestions);
+          setFormResponses(rawFormResponses);
         }
 
-        if (
-          Array.isArray(payload?.availableSchoolYears) &&
-          payload.availableSchoolYears.length > 0
-        ) {
-          setAvailableSchoolYears((prev) =>
-            Array.from(
-              new Set([
-                ...prev,
-                ...payload.availableSchoolYears
-                  .map(normalizeSchoolYear)
-                  .filter(Boolean),
-              ])
-            ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
-          );
-        }
+        setLastUpdatedAt(new Date());
 
         if (
           Array.isArray(payload?.availableSemesters) &&
@@ -448,11 +639,13 @@ export default function AdviserEvaluations() {
         ) {
           setAvailableSemesters((prev) =>
             Array.from(
-              new Set([
-                ...DEFAULT_SEMESTER_OPTIONS,
-                ...prev,
-                ...payload.availableSemesters.map((s) => String(s || '').trim()),
-              ].filter(Boolean))
+              new Set(
+                [
+                  ...DEFAULT_SEMESTER_OPTIONS,
+                  ...prev.filter((s) => !isSummerSemester(s)),
+                  ...payload.availableSemesters.map(sanitizeSemester),
+                ].filter(Boolean)
+              )
             )
           );
         }
@@ -465,16 +658,16 @@ export default function AdviserEvaluations() {
         );
       } finally {
         setLoading(false);
+        setRefreshing(false);
       }
     },
     [
       departmentId,
-      schoolYear,
+      normalizedSchoolYear,
       semester,
       selectedEventId,
       ratingFilter,
       clearEvaluationDetails,
-      profile?.user_id,
     ]
   );
 
@@ -483,128 +676,262 @@ export default function AdviserEvaluations() {
     loadEvaluations();
   }, [termsLoaded, loadEvaluations]);
 
-  const handleTermChange = (nextSY, nextSem) => {
-    userSelectedSYRef.current = true;
-    userSelectedSemRef.current = true;
-    clearEvaluationDetails(false);
-    setSchoolYear(normalizeSchoolYear(nextSY));
-    setSemester(String(nextSem || '').trim());
-  };
-
   const combinedSchoolYearOptions = useMemo(() => {
-    const derivedFromEvents = completedEvents
-      .map((ev) =>
-        normalizeSchoolYear(
-          ev.school_year ||
-            ev.schoolYear ||
-            getSchoolYearFromDate(ev.event_date || ev.start_date || ev.created_at)
-        )
-      )
-      .filter(Boolean);
     return Array.from(
       new Set([
         ...availableSchoolYears.map(normalizeSchoolYear).filter(Boolean),
-        ...derivedFromEvents,
         ...readSharedSchoolYears(),
       ])
     ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-  }, [availableSchoolYears, completedEvents]);
+  }, [availableSchoolYears]);
 
   const semesterOptions = useMemo(() => {
     const base =
       availableSemesters.length > 0
-        ? availableSemesters
+        ? availableSemesters.filter((s) => !isSummerSemester(s))
         : DEFAULT_SEMESTER_OPTIONS;
-    return semester && !base.includes(semester) ? [semester, ...base] : base;
+    const cleanSem = sanitizeSemester(semester);
+    return cleanSem && !base.includes(cleanSem) ? [cleanSem, ...base] : base;
   }, [availableSemesters, semester]);
 
   const termScopedCompletedEvents = useMemo(() => {
-    const targetSY = normalizeSchoolYear(schoolYear);
-    const targetSem = String(semester || '').trim();
-    return completedEvents.filter((ev) =>
+    const targetSY = normalizedSchoolYear;
+    const targetSem = sanitizeSemester(semester);
+    const matches = completedEvents.filter((ev) =>
       matchesEventTerm(ev, targetSY, targetSem)
     );
-  }, [completedEvents, schoolYear, semester]);
+    return matches.length > 0 ? matches : completedEvents;
+  }, [completedEvents, normalizedSchoolYear, semester]);
+
+  const criteriaInsights = useMemo(() => {
+    const rated = questionAverages.filter((q) => Number(q.average) > 0);
+    if (rated.length === 0) return { highest: null, lowest: null };
+    const sorted = [...rated].sort((a, b) => b.average - a.average);
+    return {
+      highest: sorted[0],
+      lowest: sorted.length > 1 ? sorted[sorted.length - 1] : null,
+    };
+  }, [questionAverages]);
+
+  const filteredComments = useMemo(() => {
+    const q = commentSearch.trim().toLowerCase();
+    if (!q) return comments;
+    return comments.filter(
+      (c) =>
+        String(c.comment || '').toLowerCase().includes(q) ||
+        String(c.questionText || '').toLowerCase().includes(q)
+    );
+  }, [comments, commentSearch]);
 
   const hasCompletedEvent = Boolean(isCompletedEvent(selectedEvent));
-  const displaySY = formatDisplaySchoolYear(schoolYear);
+  const displaySY = formatDisplaySchoolYear(normalizedSchoolYear);
   const displaySem = semester || 'All Semesters';
+  const activeTermLabel = `${displaySY} · ${displaySem}`;
+
+  const syncedTimestampText = useMemo(() => {
+    if (!lastUpdatedAt) return 'Syncing...';
+    return lastUpdatedAt.toLocaleString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }, [lastUpdatedAt]);
+
+  const handleExportEvaluationReport = () => {
+    if (!hasCompletedEvent || !selectedEvent) return;
+
+    const questionsToExport =
+      formQuestions.length > 0 ? formQuestions : questionAverages;
+
+    const headers = [
+      escapeCsvCell('Timestamp'),
+      escapeCsvCell('Student Name'),
+      escapeCsvCell('DWCC ID'),
+      ...questionsToExport.map((q) =>
+        escapeCsvCell(q.question_text || q.statement || '')
+      ),
+    ];
+
+    const eventScopedSubmissions = formResponses.filter(
+      (sub) =>
+        !sub.event_id || String(sub.event_id) === String(selectedEvent.event_id)
+    );
+
+    const rows = eventScopedSubmissions.map((sub) => [
+      escapeCsvCell(formatGFormsTimestamp(sub.submitted_at)),
+      escapeCsvCell(sub.student_name || 'Unknown Student'),
+      escapeCsvCell(sub.dwcc_id_number || '—'),
+      ...questionsToExport.map((q) =>
+        escapeCsvCell(sub.answers?.[String(q.question_id)] ?? '')
+      ),
+    ]);
+
+    const csvContent =
+      '\uFEFF' + [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const safeSlug = String(selectedEvent.title || selectedEvent.event_id)
+      .replace(/[^a-z0-9-_]+/gi, '_')
+      .replace(/^_+|_+$/g, '');
+    link.href = url;
+    link.download = `${safeSlug || selectedEvent.event_id}-evaluation-responses.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
 
   const headerSelectors = (
     <div className="flex items-center gap-4 lg:gap-5 flex-wrap">
-      <div className="hidden sm:block">
-        <p className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none">
-          Assigned Department
-        </p>
-        <p className="text-xs font-bold text-gray-900 mt-1">{departmentName}</p>
-      </div>
-
-      <div className="hidden sm:block h-6 w-px bg-gray-200" />
-
-      <div>
-        <p className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none">
-          School Year
-        </p>
-        <select
-          value={normalizeSchoolYear(schoolYear)}
-          onChange={(e) => handleTermChange(e.target.value, semester)}
-          className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-1"
-        >
-          <option value="">All School Years</option>
-          {combinedSchoolYearOptions.map((sy) => (
-            <option key={sy} value={sy}>
-              {formatDisplaySchoolYear(sy)}
-            </option>
-          ))}
-        </select>
-      </div>
-
-      <div className="h-6 w-px bg-gray-200" />
-
-      <div>
-        <p className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none">
-          Semester
-        </p>
-        <select
-          value={semester}
-          onChange={(e) => handleTermChange(schoolYear, e.target.value)}
-          className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-1"
-        >
-          <option value="">All Semesters</option>
-          {semesterOptions.map((sem) => (
-            <option key={sem} value={sem}>
-              {sem}
-            </option>
-          ))}
-        </select>
-      </div>
-    </div>
+            <div className="flex items-center gap-5 rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] px-3.5 py-1.5">
+              <div>
+                <label
+                  htmlFor="adviser-school-year"
+                  className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
+                >
+                  ACADEMIC YEAR
+                </label>
+                <select
+                  id="adviser-school-year"
+                  value={normalizedSchoolYear}
+                  onChange={(e) => handleSchoolYearFilterChange(e.target.value)}
+                  className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+                >
+                  <option value="">All School Years</option>
+                  {availableSchoolYears.map((yr) => {
+                    const norm = normalizeSchoolYear(yr);
+                    return (
+                      <option key={norm} value={norm}>
+                        {formatDisplaySchoolYear(norm)}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+    
+              <div className="h-6 w-px bg-[#C6DFCF]" />
+    
+              <div>
+                <label
+                  htmlFor="adviser-semester"
+                  className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
+                >
+                  SEMESTER
+                </label>
+                <select
+                  id="adviser-semester"
+                  value={semester}
+                  onChange={(e) => handleSemesterFilterChange(e.target.value)}
+                  className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+                >
+                  <option value="">All Semesters</option>
+                  {semesterOptions.map((sem) => (
+                    <option key={sem} value={sem}>
+                      {sem}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          </div>
   );
 
   return (
     <SidebarLayout
-      key={notifRefreshKey}
       portalLabel="DEPARTMENT ADVISER"
+      sectionLabel="WORKSPACE"
       navItems={ADVISER_NAV_ITEMS}
+      headerTitle="Department Evaluations"
+      headerSubtitle="Post-event student feedback analytics and Likert breakdown"
       headerCenter={headerSelectors}
       footerTagline={`Department-scoped access · ${departmentName}`}
     >
       <div className="space-y-6">
-        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
-          <div>
-            <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900">
-              Department Evaluations
-            </h1>
-            <p className="text-xs text-gray-500 mt-1">
-              Understand student feedback and discover what to improve for your next event.
-            </p>
+        {/* INSTITUTIONAL BANNER HEADER (Aligned with AdminReports) */}
+        <div className="rounded-2xl border border-[#C5D9CE] bg-[#F7FAF8] p-5 sm:p-6 shadow-2xs">
+          <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4 border-b border-[#DCE8E0] pb-4">
+            <div>
+              <p className="text-[11px] font-bold tracking-wider uppercase text-[#1D4B2C]">
+                DIVINE WORD COLLEGE OF CALAPAN · {departmentName.toUpperCase()}
+              </p>
+              <h1 className="text-2xl sm:text-[26px] font-bold tracking-tight text-gray-900 mt-1">
+                Department Evaluations
+              </h1>
+              <p className="text-xs text-gray-600 mt-1">
+                Review student satisfaction ratings, survey question averages, and feedback for{' '}
+                <span className="font-semibold text-gray-900">
+                  {activeTermLabel}
+                </span>
+                .
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  loadEvaluations(selectedEventId, ratingFilter, true)
+                }
+                disabled={loading || refreshing}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-gray-200 bg-white hover:bg-[#F2F7F4] hover:border-[#C6DFCF] hover:text-[#1D4B2C] text-xs font-semibold text-gray-700 transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${
+                    loading || refreshing ? 'animate-spin' : ''
+                  }`}
+                />
+                <span>Sync Data</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={!hasCompletedEvent || loading}
+                onClick={handleExportEvaluationReport}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold transition-colors shadow-2xs disabled:opacity-45 disabled:pointer-events-none cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export Event Report (CSV)</span>
+              </button>
+            </div>
           </div>
 
-          <div className="inline-flex items-center px-3.5 py-1.5 rounded-full border border-gray-200 bg-white text-xs font-semibold text-gray-700 shadow-2xs shrink-0">
-            {schoolYear ? `School year ${displaySY}` : displaySY}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-4 text-xs">
+            <div className="rounded-xl bg-white border border-gray-200/80 px-3.5 py-2.5 flex items-center justify-between gap-2">
+              <div>
+                <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                  Academic Term
+                </p>
+                <p className="font-bold text-gray-900 mt-0.5">
+                  {activeTermLabel}
+                </p>
+              </div>
+              {!loading && termScopedCompletedEvents.length > 0 ? (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10.5px] font-semibold bg-[#E1EFE6] text-[#1D4B2C] border border-[#C5D9CE] tabular-nums">
+                  <CheckCircle2 className="w-3 h-3" />
+                  {termScopedCompletedEvents.length} completed{' '}
+                  {termScopedCompletedEvents.length === 1 ? 'event' : 'events'}
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10.5px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                  <AlertCircle className="w-3 h-3" />
+                  Awaiting completed events
+                </span>
+              )}
+            </div>
+
+            <div className="rounded-xl bg-white border border-gray-200/80 px-3.5 py-2.5">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                Last Synced
+              </p>
+              <p className="font-semibold text-gray-700 mt-0.5 tabular-nums">
+                {syncedTimestampText}
+              </p>
+            </div>
           </div>
         </div>
 
+        {/* ERROR BANNER */}
         {errorMsg && (
           <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-700">
             {errorMsg}
@@ -612,16 +939,16 @@ export default function AdviserEvaluations() {
         )}
 
         {/* COMPLETED EVENT SELECTOR + RATING FILTER BAR */}
-        <div className="rounded-2xl border border-gray-200/90 bg-white p-5 shadow-2xs grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
+        <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
           <div className="lg:col-span-8 space-y-1.5">
             <div className="flex items-center justify-between gap-2">
               <label
                 htmlFor="completedEventSelect"
-                className="text-xs font-medium text-gray-500"
+                className="text-xs font-semibold text-gray-700"
               >
-                Completed event
+                Completed Event
               </label>
-              <span className="text-[11px] text-gray-400">
+              <span className="text-[11px] text-gray-400 tabular-nums">
                 {termScopedCompletedEvents.length} completed events available
               </span>
             </div>
@@ -637,28 +964,27 @@ export default function AdviserEvaluations() {
                     return;
                   }
                   setSelectedEventId(nextId);
-                  loadEvaluations(nextId, ratingFilter, {
-                    notifyOnAction: true,
-                  });
+                  loadEvaluations(nextId, ratingFilter);
                 }}
                 disabled={termScopedCompletedEvents.length === 0}
-                className="w-full appearance-none rounded-xl border border-gray-200 bg-white pl-3.5 pr-28 py-2.5 text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C] disabled:bg-gray-50 disabled:text-gray-400"
+                className="w-full appearance-none rounded-xl border border-gray-200 bg-white pl-3.5 pr-28 py-2.5 text-xs font-medium text-gray-900 focus:outline-none focus:border-[#1D4B2C] disabled:bg-gray-50 disabled:text-gray-400 cursor-pointer"
               >
                 {termScopedCompletedEvents.length === 0 ? (
                   <option value="">
-                    No completed events available for {displaySY} · {displaySem}
+                    No completed events available for {activeTermLabel}
                   </option>
                 ) : (
                   termScopedCompletedEvents.map((ev) => (
                     <option key={ev.event_id} value={String(ev.event_id)}>
-                      {ev.title} — {ev.event_id} · {formatCompactDate(ev.event_date)}
+                      {ev.title} — {ev.event_id} ·{' '}
+                      {formatCompactDate(ev.event_date)}
                     </option>
                   ))
                 )}
               </select>
 
               {hasCompletedEvent && (
-                <span className="pointer-events-none absolute right-9 top-1/2 -translate-y-1/2 inline-flex items-center px-2.5 py-0.5 rounded-md bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-semibold">
+                <span className="pointer-events-none absolute right-9 top-1/2 -translate-y-1/2 inline-flex items-center px-2.5 py-0.5 rounded-full bg-[#E1EFE6] text-[#1D4B2C] border border-[#C5D9CE] text-[10.5px] font-semibold">
                   Completed
                 </span>
               )}
@@ -669,9 +995,9 @@ export default function AdviserEvaluations() {
           <div className="lg:col-span-4 space-y-1.5">
             <label
               htmlFor="ratingFilterSelect"
-              className="block text-xs font-medium text-gray-500"
+              className="block text-xs font-semibold text-gray-700"
             >
-              Rating filter
+              Rating Filter
             </label>
             <div className="relative">
               <Star className="pointer-events-none w-3.5 h-3.5 text-amber-500 fill-amber-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -682,11 +1008,9 @@ export default function AdviserEvaluations() {
                 onChange={(e) => {
                   const nextRating = e.target.value;
                   setRatingFilter(nextRating);
-                  loadEvaluations(selectedEventId, nextRating, {
-                    notifyOnAction: true,
-                  });
+                  loadEvaluations(selectedEventId, nextRating);
                 }}
-                className="w-full appearance-none rounded-xl border border-gray-200 bg-white pl-9 pr-9 py-2.5 text-xs font-semibold text-gray-900 focus:outline-none focus:border-[#1D4B2C] disabled:bg-gray-50 disabled:text-gray-400"
+                className="w-full appearance-none rounded-xl border border-gray-200 bg-white pl-9 pr-9 py-2.5 text-xs font-semibold text-gray-900 focus:outline-none focus:border-[#1D4B2C] disabled:bg-gray-50 disabled:text-gray-400 cursor-pointer"
               >
                 <option value="all">All ratings</option>
                 <option value="5">5 stars (Strongly agree)</option>
@@ -698,99 +1022,259 @@ export default function AdviserEvaluations() {
               <ChevronDown className="pointer-events-none w-4 h-4 text-gray-400 absolute right-3 top-1/2 -translate-y-1/2" />
             </div>
           </div>
-        </div>
+        </section>
 
-        {/* 3 SUMMARY KPI CARDS */}
+        {/* 3-CARD KPI SUMMARY STRIP (Aligned with AdminReports) */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <div className="rounded-2xl border border-gray-200/90 bg-white p-5 shadow-2xs flex flex-col justify-between">
-            <div className="flex items-center justify-between">
+          {/* Card 1: Overall Average Rating */}
+          <div className="rounded-2xl border border-gray-200/90 bg-white p-5 shadow-2xs flex items-start justify-between gap-3">
+            <div>
               <p className="text-xs font-medium text-gray-500">
-                Overall Average Rating
+                Overall average rating
               </p>
-              <Star className="w-4 h-4 text-amber-400 fill-amber-400" />
+              <div className="flex items-baseline gap-1.5 mt-1.5 tabular-nums">
+                <span className="text-2xl sm:text-[28px] font-bold text-gray-900">
+                  {loading
+                    ? '—'
+                    : hasCompletedEvent && summary.overallAverage != null
+                      ? Number(summary.overallAverage).toFixed(1)
+                      : '0.0'}
+                </span>
+                <span className="text-xs text-gray-400 font-medium">/ 5.0</span>
+              </div>
+              <p className="text-[11px] font-medium text-[#1D4B2C] mt-1">
+                {loading
+                  ? 'Loading satisfaction score...'
+                  : hasCompletedEvent
+                    ? getSatisfactionLabel(summary.overallAverage)
+                    : 'Available once event completes'}
+              </p>
             </div>
-            <div className="flex items-baseline gap-1.5 mt-2">
-              <span className="text-2xl font-bold text-gray-900">
+            <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
+              <Star className="w-4 h-4 fill-amber-400 text-amber-500" />
+            </div>
+          </div>
+
+          {/* Card 2: Total Responses */}
+          <div className="rounded-2xl border border-gray-200/90 bg-white p-5 shadow-2xs flex items-start justify-between gap-3">
+            <div>
+              <p className="text-xs font-medium text-gray-500">
+                Total responses
+              </p>
+              <p className="text-2xl sm:text-[28px] font-bold text-gray-900 mt-1.5 tabular-nums">
+                {loading ? '—' : hasCompletedEvent ? summary.totalResponses : 0}
+              </p>
+              <p className="text-[11px] text-gray-400 mt-1 tabular-nums">
+                {ratingFilter === 'all'
+                  ? `${summary.allRatingsCount} Likert item ratings`
+                  : `Filtered by ${ratingFilter}★ responses`}
+              </p>
+            </div>
+            <div className="w-9 h-9 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center shrink-0">
+              <MessageSquareText className="w-4 h-4" />
+            </div>
+          </div>
+
+          {/* Card 3: Response Rate */}
+          <div className="rounded-2xl border border-gray-200/90 bg-white p-5 shadow-2xs flex items-start justify-between gap-3">
+            <div className="flex-1 min-w-0">
+              <p className="text-xs font-medium text-gray-500">Response rate</p>
+              <p className="text-2xl sm:text-[28px] font-bold text-gray-900 mt-1.5 tabular-nums">
                 {loading
                   ? '—'
-                  : hasCompletedEvent && summary.overallAverage != null
-                  ? Number(summary.overallAverage).toFixed(1)
-                  : '0.0'}
-              </span>
-              <span className="text-xs text-gray-400">/ 5.0</span>
-            </div>
-            <p className="text-[11px] font-semibold text-[#1D4B2C] mt-1.5">
-              {loading
-                ? 'Loading satisfaction score...'
-                : hasCompletedEvent
-                ? getSatisfactionLabel(summary.overallAverage)
-                : 'Available once an event is completed'}
-            </p>
-          </div>
-
-          <div className="rounded-2xl border border-gray-200/90 bg-white p-5 shadow-2xs flex flex-col justify-between">
-            <div className="flex items-center justify-between">
-              <p className="text-xs font-medium text-gray-500">Total Responses</p>
-              <span className="text-[11px] text-gray-400">
-                {ratingFilter === 'all' ? 'All ratings' : `${ratingFilter}★ filter`}
-              </span>
-            </div>
-            <p className="text-2xl font-bold text-gray-900 mt-2">
-              {loading ? '—' : hasCompletedEvent ? summary.totalResponses : 0}
-            </p>
-            <p className="text-[11px] text-gray-400 mt-1.5">
-              Submitted post-event evaluations
-            </p>
-          </div>
-
-          <div className="rounded-2xl border border-gray-200/90 bg-white p-5 shadow-2xs flex flex-col justify-between">
-            <p className="text-xs font-medium text-gray-500">Response Rate</p>
-            <p className="text-2xl font-bold text-gray-900 mt-2">
-              {loading
-                ? '—'
-                : hasCompletedEvent
-                ? `${summary.responseRate}%`
-                : '0%'}
-            </p>
-            <div className="mt-1.5 space-y-1">
-              <p className="text-[11px] text-gray-400">
-                {hasCompletedEvent
-                  ? `${summary.totalResponses} of ${summary.eligibleParticipants} registered participants`
-                  : '0 of 0 registered participants'}
+                  : hasCompletedEvent
+                    ? `${summary.responseRate}%`
+                    : '0%'}
               </p>
-              <div className="h-1.5 w-full rounded-full bg-gray-100 overflow-hidden">
-                <div
-                  className="h-full rounded-full bg-[#1D4B2C] transition-all"
-                  style={{
-                    width: `${
-                      hasCompletedEvent
-                        ? Math.min(100, Number(summary.responseRate || 0))
-                        : 0
-                    }%`,
-                  }}
-                />
+              <div className="mt-1 space-y-1.5">
+                <p className="text-[11px] text-[#1D4B2C] font-medium tabular-nums truncate">
+                  {hasCompletedEvent
+                    ? `${summary.totalResponses} of ${summary.eligibleParticipants} checked-in attendees`
+                    : '0 of 0 checked-in attendees'}
+                </p>
+                <div className="h-1.5 w-full rounded-full bg-gray-100 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-[#1D4B2C] transition-all"
+                    style={{
+                      width: `${
+                        hasCompletedEvent
+                          ? Math.min(100, Number(summary.responseRate || 0))
+                          : 0
+                      }%`,
+                    }}
+                  />
+                </div>
               </div>
+            </div>
+            <div className="w-9 h-9 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center shrink-0">
+              <BarChart3 className="w-4 h-4" />
             </div>
           </div>
         </div>
+
+        {/* PER-EVENT ANALYTICAL REPORTS: RATING DISTRIBUTION + PARTICIPATION FUNNEL */}
+        {hasCompletedEvent && !loading && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            <section className="lg:col-span-6 rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-4">
+              <div className="flex items-start justify-between gap-2 border-b border-gray-100 pb-4">
+                <div>
+                  <h2 className="text-base font-bold text-gray-900">
+                    Rating Mean Breakdown
+                  </h2>
+                  <p className="text-xs text-gray-500 mt-1">
+                    Weighted mean contribution per rating tier toward{' '}
+                    <span className="font-semibold text-gray-800 tabular-nums">
+                      {summary.overallAverage != null
+                        ? Number(summary.overallAverage).toFixed(1)
+                        : '0.0'}{' '}
+                      / 5.0
+                    </span>
+                  </p>
+                </div>
+                <div className="w-8 h-8 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center shrink-0">
+                  <FileSpreadsheet className="w-4 h-4" />
+                </div>
+              </div>
+
+              <div className="space-y-3 pt-1">
+                {[5, 4, 3, 2, 1].map((star) => {
+                  const count = summary.ratingDistribution?.[star] || 0;
+                  const weightedPoints =
+                    summary.allRatingsCount > 0
+                      ? (star * count) / summary.allRatingsCount
+                      : 0;
+                  const barPct = Math.max(
+                    0,
+                    Math.min(100, (weightedPoints / 5) * 100)
+                  );
+
+                  return (
+                    <div key={star} className="flex items-center gap-3 text-xs">
+                      <span className="w-12 font-semibold text-gray-700 inline-flex items-center gap-1 tabular-nums">
+                        {star}{' '}
+                        <Star className="w-3 h-3 fill-amber-400 text-amber-400" />
+                      </span>
+                      <div className="flex-1 h-2 rounded-full bg-[#EEF5F0] overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-[#1D4B2C] transition-all"
+                          style={{ width: `${barPct}%` }}
+                        />
+                      </div>
+                      <span className="w-28 text-right text-gray-600 tabular-nums font-medium">
+                        {weightedPoints.toFixed(1)} μ{' '}
+                        <span className="text-gray-400">({count})</span>
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+
+            <section className="lg:col-span-6 rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs flex flex-col justify-between space-y-4">
+              <div className="border-b border-gray-100 pb-4">
+                <h2 className="text-base font-bold text-gray-900">
+                  Participation &amp; Criteria Highlights
+                </h2>
+                <p className="text-xs text-gray-500 mt-1">
+                  Attendee conversion funnel and top/lowest rated event criteria
+                </p>
+              </div>
+
+              <div className="grid grid-cols-3 gap-3 text-center">
+                <div className="rounded-xl border border-gray-200/80 bg-[#FAFDFB] p-3.5">
+                  <p className="text-[11px] font-medium text-gray-500">
+                    Checked-In
+                  </p>
+                  <p className="text-lg font-bold text-gray-900 mt-1 tabular-nums">
+                    {summary.eligibleParticipants}
+                  </p>
+                  <p className="text-[10px] text-gray-400 mt-0.5">
+                    Verified attendance
+                  </p>
+                </div>
+
+                <div className="rounded-xl border border-[#C5D9CE] bg-[#F7FAF8] p-3.5">
+                  <p className="text-[11px] font-medium text-gray-500">
+                    Evaluated
+                  </p>
+                  <p className="text-lg font-bold text-[#1D4B2C] mt-1 tabular-nums">
+                    {summary.totalResponses}
+                  </p>
+                  <p className="text-[10px] text-[#1D4B2C]/80 mt-0.5 tabular-nums">
+                    {summary.responseRate}% completion
+                  </p>
+                </div>
+
+                <div className="rounded-xl border border-gray-200/80 bg-[#FAFDFB] p-3.5">
+                  <p className="text-[11px] font-medium text-gray-500">
+                    Pending Eval
+                  </p>
+                  <p className="text-lg font-bold text-amber-700 mt-1 tabular-nums">
+                    {Math.max(
+                      0,
+                      summary.eligibleParticipants - summary.totalResponses
+                    )}
+                  </p>
+                  <p className="text-[10px] text-gray-400 mt-0.5">
+                    Awaiting submission
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-2.5 pt-3 border-t border-gray-100 text-xs">
+                {criteriaInsights.highest ? (
+                  <div className="flex items-start justify-between gap-3">
+                    <span className="inline-flex items-center gap-1.5 text-[#1D4B2C] font-semibold shrink-0">
+                      <TrendingUp className="w-3.5 h-3.5" />
+                      Top strength:
+                    </span>
+                    <span className="text-gray-700 text-right line-clamp-1 tabular-nums">
+                      {criteriaInsights.highest.statement} (
+                      <strong>
+                        {Number(criteriaInsights.highest.average).toFixed(1)}/5.0
+                      </strong>
+                      )
+                    </span>
+                  </div>
+                ) : null}
+
+                {criteriaInsights.lowest ? (
+                  <div className="flex items-start justify-between gap-3">
+                    <span className="inline-flex items-center gap-1.5 text-amber-700 font-semibold shrink-0">
+                      <TrendingDown className="w-3.5 h-3.5" />
+                      Area to improve:
+                    </span>
+                    <span className="text-gray-700 text-right line-clamp-1 tabular-nums">
+                      {criteriaInsights.lowest.statement} (
+                      <strong>
+                        {Number(criteriaInsights.lowest.average).toFixed(1)}/5.0
+                      </strong>
+                      )
+                    </span>
+                  </div>
+                ) : null}
+              </div>
+            </section>
+          </div>
+        )}
 
         {/* MAIN SPLIT SECTION: SURVEY QUESTION AVERAGES + OPEN-ENDED COMMENTS */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          <section className="lg:col-span-7 rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs space-y-5">
-            <div>
+          <section className="lg:col-span-7 rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-5">
+            <div className="border-b border-gray-100 pb-4">
               <h2 className="text-base font-bold text-gray-900">
-                Survey question averages
+                Survey Question Averages
               </h2>
-              <p className="text-xs text-gray-500 mt-0.5">
-                Mean score per question ·{' '}
+              <p className="text-xs text-gray-500 mt-1 tabular-nums">
+                Mean score per Likert statement ·{' '}
                 {hasCompletedEvent ? summary.totalResponses : 0} responses
               </p>
             </div>
 
-            <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-gray-400 pb-2 border-b border-gray-100">
-              <span>SURVEY STATEMENT</span>
+            <div className="rounded-xl bg-[#EEF5F0] border border-[#D5E4DA] px-4 py-2.5 flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-[#1D4B2C]">
+              <span>Survey Statement</span>
               <div className="flex items-center gap-6">
-                <span className="hidden sm:inline">AVERAGE SCORE (0–5)</span>
+                <span className="hidden sm:inline">Average Score (0–5)</span>
                 <span>/ 5.0</span>
               </div>
             </div>
@@ -818,10 +1302,10 @@ export default function AdviserEvaluations() {
                   return (
                     <div
                       key={q.question_id}
-                      className="py-3.5 grid grid-cols-1 sm:grid-cols-12 gap-3 items-center text-xs"
+                      className="py-3.5 px-1 grid grid-cols-1 sm:grid-cols-12 gap-3 items-center text-xs hover:bg-[#FAFDFB] transition-colors"
                     >
                       <div className="sm:col-span-6 flex items-start gap-2.5 pr-2">
-                        <span className="font-mono text-[11px] text-gray-400 shrink-0 mt-0.5">
+                        <span className="inline-block px-1.5 py-0.5 rounded bg-[#E1EFE6]/70 text-[#1D4B2C] font-mono text-[10.5px] font-semibold shrink-0 mt-0.5">
                           {q.code}
                         </span>
                         <p className="font-medium text-gray-800 leading-snug">
@@ -830,7 +1314,7 @@ export default function AdviserEvaluations() {
                       </div>
 
                       <div className="sm:col-span-4 flex items-center">
-                        <div className="h-2.5 w-full rounded-full bg-[#F2F7F4] overflow-hidden">
+                        <div className="h-2.5 w-full rounded-full bg-[#EEF5F0] overflow-hidden">
                           <div
                             className="h-full rounded-full bg-[#1D4B2C] transition-all"
                             style={{ width: `${pct}%` }}
@@ -847,20 +1331,20 @@ export default function AdviserEvaluations() {
               </div>
             )}
 
-            <p className="text-[11px] text-gray-400 pt-2 border-t border-gray-100">
+            <p className="text-[11px] text-gray-400 pt-3 border-t border-gray-100">
               Likert scale: 1 = Strongly disagree · 5 = Strongly agree
             </p>
           </section>
 
-          <section className="lg:col-span-5 rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs space-y-4">
-            <div className="flex items-start justify-between gap-2">
+          <section className="lg:col-span-5 rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-4">
+            <div className="flex items-start justify-between gap-2 border-b border-gray-100 pb-4">
               <div>
                 <h2 className="text-base font-bold text-gray-900">
-                  Open-ended student comments
+                  Open-Ended Student Comments
                 </h2>
-                <p className="text-xs text-gray-500 mt-0.5">
-                  {hasCompletedEvent ? comments.length : 0} written{' '}
-                  {(hasCompletedEvent ? comments.length : 0) === 1
+                <p className="text-xs text-gray-500 mt-1 tabular-nums">
+                  {hasCompletedEvent ? filteredComments.length : 0} written{' '}
+                  {(hasCompletedEvent ? filteredComments.length : 0) === 1
                     ? 'comment'
                     : 'comments'}{' '}
                   · Anonymous
@@ -871,6 +1355,29 @@ export default function AdviserEvaluations() {
               </span>
             </div>
 
+            {hasCompletedEvent && comments.length > 0 && (
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={commentSearch}
+                  onChange={(e) => setCommentSearch(e.target.value)}
+                  placeholder="Filter comments by keyword..."
+                  className="w-full pl-9 pr-8 py-2 rounded-xl border border-gray-200 bg-white text-xs text-gray-900 placeholder:text-gray-400 focus:outline-none focus:border-[#1D4B2C]"
+                />
+                {commentSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setCommentSearch('')}
+                    aria-label="Clear comment filter"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-700 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            )}
+
             {loading ? (
               <p className="py-8 text-center text-xs text-gray-400">
                 Loading student comments...
@@ -880,23 +1387,23 @@ export default function AdviserEvaluations() {
                 Student comments are only shown once an event reaches{' '}
                 <strong>Completed</strong> status.
               </div>
-            ) : comments.length === 0 ? (
+            ) : filteredComments.length === 0 ? (
               <div className="rounded-xl border border-dashed border-gray-200 bg-[#FAFDFB] p-6 text-center text-xs text-gray-400">
                 No written comments match this selection.
               </div>
             ) : (
               <div className="space-y-3 max-h-[420px] overflow-y-auto pr-1">
-                {comments.map((item) => (
+                {filteredComments.map((item) => (
                   <article
                     key={item.id}
-                    className="rounded-xl border border-gray-200/80 bg-[#FAFDFB] p-4 space-y-2"
+                    className="rounded-xl border border-gray-200/80 bg-[#FAFDFB] hover:border-[#C5D9CE] transition-colors p-4 space-y-2"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-bold text-gray-900">
                         {item.authorLabel || 'Anonymous student'}
                       </span>
                       {item.rating != null && (
-                        <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-bold">
+                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-[#E1EFE6] text-[#1D4B2C] border border-[#C5D9CE] text-[10.5px] font-bold tabular-nums">
                           {item.rating} / 5
                         </span>
                       )}
@@ -906,7 +1413,7 @@ export default function AdviserEvaluations() {
                       {item.comment}
                     </p>
 
-                    <p className="text-[11px] text-gray-400">
+                    <p className="text-[11px] text-gray-400 tabular-nums">
                       {formatCommentTimestamp(item.submitted_at)}
                     </p>
                   </article>
@@ -914,7 +1421,7 @@ export default function AdviserEvaluations() {
               </div>
             )}
 
-            {hasCompletedEvent && comments.length > 3 && (
+            {hasCompletedEvent && filteredComments.length > 3 && (
               <p className="text-[11px] text-gray-400 pt-1">
                 Scroll to read all student feedback
               </p>
@@ -922,16 +1429,17 @@ export default function AdviserEvaluations() {
           </section>
         </div>
 
-        <div className="rounded-xl border border-[#DCE8E0] bg-[#F2F7F4] px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+        {/* PRIVACY & OVERSIGHT CALLOUT STRIP */}
+        <div className="rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2.5 text-[#1D4B2C]">
             <Lock className="w-4 h-4 shrink-0" />
-            <span className="font-semibold">Student privacy protected</span>
-            <span className="text-[#365B43]">
-              Feedback is anonymous. Results are available for read-only departmental oversight.
+            <span>
+              <strong className="font-bold">Student privacy protected:</strong>{' '}
+              Feedback is anonymous and available for read-only departmental oversight.
             </span>
           </div>
           {hasCompletedEvent && summary.latestSubmittedAt && (
-            <span className="text-[11px] text-[#365B43]/80 shrink-0">
+            <span className="text-[11px] text-gray-500 shrink-0 tabular-nums">
               Latest response: {formatCommentTimestamp(summary.latestSubmittedAt)}
             </span>
           )}

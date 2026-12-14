@@ -13,6 +13,10 @@ import {
   Users,
   FileSpreadsheet,
   ShieldCheck,
+  BarChart3,
+  RefreshCw,
+  CheckCircle2,
+  AlertCircle,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
@@ -24,11 +28,25 @@ export const ADVISER_NAV_ITEMS = [
   { label: 'Department Events', to: '/adviser/events', icon: Calendar },
   { label: 'Department Evaluations', to: '/adviser/evaluations', icon: ClipboardCheck },
   { label: 'Distributed Certificates', to: '/adviser/certificates', icon: Award },
+  { label: 'Reports', to: '/adviser/reports', icon: BarChart3 },
 ];
 
 const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
 const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
-const DEFAULT_SEMESTER_OPTIONS = ['1st Semester', '2nd Semester', 'Summer'];
+const DEFAULT_SEMESTER_OPTIONS = ['1st Semester', '2nd Semester'];
+
+function sanitizeSemester(sem) {
+  const clean = String(sem || '').trim();
+  if (!clean) return '';
+  const lower = clean.toLowerCase();
+  if (lower === '1st' || lower === '1st sem' || lower === '1st semester') {
+    return '1st Semester';
+  }
+  if (lower === '2nd' || lower === '2nd sem' || lower === '2nd semester') {
+    return '2nd Semester';
+  }
+  return clean;
+}
 
 const EXCLUDED_EVENT_STATUSES = new Set([
   'rejected',
@@ -51,14 +69,81 @@ function isExcludedEventStatus(ev) {
   );
 }
 
+function isOnlineEventModality(ev) {
+  const modality = String(
+    ev?.modality ?? ev?.event_modality ?? ev?.venue_name ?? ''
+  )
+    .trim()
+    .toLowerCase();
+  return (
+    modality === 'online' ||
+    modality.includes('online') ||
+    modality.includes('virtual')
+  );
+}
+
+function resolveEventDateValue(ev) {
+  if (!ev || typeof ev !== 'object') return '';
+
+  const clearance = Array.isArray(ev.facility_clearances)
+    ? ev.facility_clearances.find(
+        (c) => String(c?.clearance_status || '').toLowerCase() === 'approved'
+      ) ||
+      ev.facility_clearances.find(
+        (c) => String(c?.clearance_status || '').toLowerCase() !== 'superseded'
+      ) ||
+      ev.facility_clearances[0]
+    : ev.facility_clearance || null;
+
+  if (isOnlineEventModality(ev)) {
+    return (
+      ev.proposed_event_date ||
+      ev.event_date ||
+      clearance?.event_date ||
+      clearance?.requested_date ||
+      ev.start_date ||
+      ev.created_at ||
+      ''
+    );
+  }
+
+  return (
+    clearance?.event_date ||
+    clearance?.requested_date ||
+    ev.proposed_event_date ||
+    ev.event_date ||
+    ev.start_date ||
+    ev.created_at ||
+    ''
+  );
+}
+
 export function normalizeSchoolYear(sy) {
-  return String(sy || '').replace(/\s*[–—-]\s*/g, '-').trim();
+  return String(sy || '')
+    .replace(/\s*[–—-]\s*/g, '-')
+    .trim();
 }
 
 export function formatDisplaySchoolYear(sy) {
   const clean = normalizeSchoolYear(sy);
   const match = clean.match(/^(\d{4})-(\d{4})$/);
   return match ? `${match[1]} – ${match[2]}` : clean || 'All School Years';
+}
+
+function parseDateSafe(value) {
+  if (!value) return null;
+  const str = String(value).trim();
+  const dateOnlyMatch = str.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (dateOnlyMatch) {
+    const d = new Date(
+      Number(dateOnlyMatch[1]),
+      Number(dateOnlyMatch[2]) - 1,
+      Number(dateOnlyMatch[3])
+    );
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  const d = new Date(str);
+  return Number.isNaN(d.getTime()) ? null : d;
 }
 
 function getSchoolYearFromDate(dateInput) {
@@ -77,8 +162,7 @@ function matchesTermFilter(item, targetSY, targetSemester) {
       item.school_year ?? item.schoolYear ?? item.academic_year ?? ''
     );
     const dateRef =
-      item.event_date ||
-      item.start_date ||
+      resolveEventDateValue(item) ||
       item.logged_at ||
       item.created_at ||
       '';
@@ -89,9 +173,9 @@ function matchesTermFilter(item, targetSY, targetSemester) {
   }
 
   if (targetSemester) {
-    const explicitSem = String(
+    const explicitSem = sanitizeSemester(
       item.semester ?? item.term ?? item.active_semester ?? ''
-    ).trim();
+    );
     if (
       explicitSem &&
       explicitSem.toLowerCase() !== targetSemester.toLowerCase()
@@ -137,7 +221,7 @@ export function resolveAcademicTerm(
   if (!activeAcademicTerm) {
     return {
       schoolYear: normalizeSchoolYear(fallbackYear),
-      semester: String(fallbackSemester || '').trim(),
+      semester: sanitizeSemester(fallbackSemester),
     };
   }
 
@@ -145,7 +229,7 @@ export function resolveAcademicTerm(
     const parts = activeAcademicTerm.split('·').map((s) => s.trim());
     return {
       schoolYear: normalizeSchoolYear(parts[0] || fallbackYear),
-      semester: String(parts[1] || fallbackSemester || '').trim(),
+      semester: sanitizeSemester(parts[1] || fallbackSemester),
     };
   }
 
@@ -162,24 +246,8 @@ export function resolveAcademicTerm(
 
   return {
     schoolYear: normalizeSchoolYear(rawYear),
-    semester: String(rawSemester || '').trim(),
+    semester: sanitizeSemester(rawSemester),
   };
-}
-
-function parseDateSafe(value) {
-  if (!value) return null;
-  const str = String(value).trim();
-  const dateOnlyMatch = str.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (dateOnlyMatch) {
-    const d = new Date(
-      Number(dateOnlyMatch[1]),
-      Number(dateOnlyMatch[2]) - 1,
-      Number(dateOnlyMatch[3])
-    );
-    return Number.isNaN(d.getTime()) ? null : d;
-  }
-  const d = new Date(str);
-  return Number.isNaN(d.getTime()) ? null : d;
 }
 
 function formatDateBadge(dateInput) {
@@ -208,19 +276,10 @@ function formatDateTimeDisplay(isoString) {
 }
 
 function formatTodayHeaderDate() {
-  return new Date().toLocaleDateString('en-GB', {
-    day: '2-digit',
-    month: 'long',
+  return new Date().toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
     year: 'numeric',
-  });
-}
-
-function formatTimeShort(dateInput = new Date()) {
-  const d = parseDateSafe(dateInput) || new Date();
-  return d.toLocaleTimeString('en-US', {
-    hour: 'numeric',
-    minute: '2-digit',
-    hour12: true,
   });
 }
 
@@ -289,7 +348,6 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
   const userSelectedSYRef = useRef(false);
   const userSelectedSemRef = useRef(false);
 
-  // Academic term options and active selection
   const [availableSchoolYears, setAvailableSchoolYears] = useState(() =>
     readSharedSchoolYears()
   );
@@ -316,7 +374,7 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
 
   const handleSemesterFilterChange = useCallback((nextVal) => {
     userSelectedSemRef.current = true;
-    const cleanSem = String(nextVal || '').trim();
+    const cleanSem = sanitizeSemester(nextVal);
     setSemester(cleanSem);
   }, []);
 
@@ -333,15 +391,15 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
           ? termData.schoolYears.map(normalizeSchoolYear).filter(Boolean)
           : [];
         const sems = Array.isArray(termData.semesters)
-          ? termData.semesters.map((s) => String(s || '').trim()).filter(Boolean)
+          ? termData.semesters.map(sanitizeSemester).filter(Boolean)
           : [];
 
         if (!active) return;
 
         setAvailableSchoolYears((prev) =>
-          Array.from(new Set([...years, ...prev, ...readSharedSchoolYears()])).sort(
-            (a, b) => b.localeCompare(a, undefined, { numeric: true })
-          )
+          Array.from(
+            new Set([...years, ...prev, ...readSharedSchoolYears()])
+          ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
         );
         if (sems.length > 0) {
           setAvailableSemesters(
@@ -359,7 +417,7 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
         }
 
         if (!userSelectedSemRef.current) {
-          const nextSem = String(termData.activeSemester || '').trim();
+          const nextSem = sanitizeSemester(termData.activeSemester);
           if (nextSem) {
             setSemester((prev) => prev || nextSem);
           }
@@ -396,12 +454,17 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
   const semesterOptions = useMemo(() => {
     const base =
       availableSemesters.length > 0
-        ? availableSemesters
+        ? availableSemesters.map(sanitizeSemester).filter(Boolean)
         : DEFAULT_SEMESTER_OPTIONS;
-    return semester && !base.includes(semester) ? [semester, ...base] : base;
+    const cleanSem = sanitizeSemester(semester);
+    const merged =
+      cleanSem && !base.includes(cleanSem) ? [cleanSem, ...base] : base;
+    return Array.from(new Set([...merged, ...DEFAULT_SEMESTER_OPTIONS]));
   }, [availableSemesters, semester]);
 
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState(null);
   const [banner, setBanner] = useState(null);
   const [overviewData, setOverviewData] = useState(null);
 
@@ -413,79 +476,86 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
     [schoolYear]
   );
 
-  const fetchAdviserOverview = useCallback(async () => {
-    if (!userId) return;
+  const fetchAdviserOverview = useCallback(
+    async (isManualRefresh = false) => {
+      if (!userId) return;
 
-    const seq = ++fetchSeqRef.current;
-    if (!hasLoadedOnceRef.current) {
-      setLoading(true);
-    }
-
-    try {
-      const data = await callProxy('getAdviserOverviewData', {
-        department_id: departmentId || undefined,
-        departmentId: departmentId || undefined,
-        school_year: normalizedSchoolYear || undefined,
-        schoolYear: normalizedSchoolYear || undefined,
-        semester: semester || undefined,
-      });
-      if (seq !== fetchSeqRef.current) return;
-
-      const payload = data?.data ?? data ?? {};
-      setOverviewData(payload);
-
-      if (
-        Array.isArray(payload?.availableSchoolYears) &&
-        payload.availableSchoolYears.length > 0
-      ) {
-        setAvailableSchoolYears((prev) =>
-          Array.from(
-            new Set([
-              ...prev,
-              ...payload.availableSchoolYears
-                .map(normalizeSchoolYear)
-                .filter(Boolean),
-            ])
-          ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
-        );
+      const seq = ++fetchSeqRef.current;
+      if (isManualRefresh) {
+        setRefreshing(true);
+      } else if (!hasLoadedOnceRef.current) {
+        setLoading(true);
       }
 
-      if (
-        Array.isArray(payload?.availableSemesters) &&
-        payload.availableSemesters.length > 0
-      ) {
-        setAvailableSemesters((prev) =>
-          Array.from(
-            new Set([
-              ...DEFAULT_SEMESTER_OPTIONS,
-              ...prev,
-              ...payload.availableSemesters
-                .map((s) => String(s || '').trim())
-                .filter(Boolean),
-            ])
-          )
-        );
-      }
+      try {
+        const data = await callProxy('getAdviserOverviewData', {
+          department_id: departmentId || undefined,
+          departmentId: departmentId || undefined,
+          school_year: normalizedSchoolYear || undefined,
+          schoolYear: normalizedSchoolYear || undefined,
+          semester: semester || undefined,
+        });
+        if (seq !== fetchSeqRef.current) return;
 
-      hasLoadedOnceRef.current = true;
-    } catch (err) {
-      if (seq !== fetchSeqRef.current) return;
-      setBanner({
-        type: 'error',
-        text: `Failed to load department overview: ${
-          err?.message || 'Unknown error'
-        }`,
-      });
-    } finally {
-      if (seq === fetchSeqRef.current) {
-        setLoading(false);
+        const payload = data?.data ?? data ?? {};
+        setOverviewData(payload);
+        setLastUpdatedAt(new Date());
+
+        if (
+          Array.isArray(payload?.availableSchoolYears) &&
+          payload.availableSchoolYears.length > 0
+        ) {
+          setAvailableSchoolYears((prev) =>
+            Array.from(
+              new Set([
+                ...prev,
+                ...payload.availableSchoolYears
+                  .map(normalizeSchoolYear)
+                  .filter(Boolean),
+              ])
+            ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+          );
+        }
+
+        if (
+          Array.isArray(payload?.availableSemesters) &&
+          payload.availableSemesters.length > 0
+        ) {
+          setAvailableSemesters((prev) =>
+            Array.from(
+              new Set([
+                ...DEFAULT_SEMESTER_OPTIONS,
+                ...prev.map(sanitizeSemester).filter(Boolean),
+                ...payload.availableSemesters
+                  .map(sanitizeSemester)
+                  .filter(Boolean),
+              ])
+            )
+          );
+        }
+
+        hasLoadedOnceRef.current = true;
+      } catch (err) {
+        if (seq !== fetchSeqRef.current) return;
+        setBanner({
+          type: 'error',
+          text: `Failed to load department overview: ${
+            err?.message || 'Unknown error'
+          }`,
+        });
+      } finally {
+        if (seq === fetchSeqRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
-    }
-  }, [userId, departmentId, normalizedSchoolYear, semester]);
+    },
+    [userId, departmentId, normalizedSchoolYear, semester]
+  );
 
   useEffect(() => {
     if (!termsLoaded) return;
-    fetchAdviserOverview();
+    fetchAdviserOverview(false);
   }, [termsLoaded, fetchAdviserOverview]);
 
   const departmentName =
@@ -520,8 +590,8 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
     const list = Array.isArray(overviewData?.upcoming_events)
       ? overviewData.upcoming_events
       : Array.isArray(overviewData?.events)
-      ? overviewData.events
-      : [];
+        ? overviewData.events
+        : [];
 
     return list
       .filter(
@@ -531,22 +601,20 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
       )
       .slice(0, 3)
       .map((ev, index) => {
+        const isOnline = isOnlineEventModality(ev);
         const clearance = Array.isArray(ev.facility_clearances)
           ? ev.facility_clearances.find(
-              (c) => c.clearance_status === 'Approved'
+              (c) => String(c?.clearance_status || '').toLowerCase() === 'approved'
             ) || ev.facility_clearances[0]
           : ev.facility_clearance || null;
 
-        const eventDate =
-          clearance?.requested_date ||
-          ev.event_date ||
-          ev.start_date ||
-          ev.created_at;
-        const venueName =
-          clearance?.venues?.venue_name ||
-          ev.venue_name ||
-          ev.modality ||
-          'Campus Facility';
+        const eventDate = resolveEventDateValue(ev);
+        const venueName = isOnline
+          ? ev.venue_name || 'Online'
+          : clearance?.venues?.venue_name ||
+            ev.venue_name ||
+            ev.modality ||
+            'Campus Facility';
         const timeLabel = clearance?.start_time || ev.start_time || 'Scheduled';
 
         return {
@@ -593,8 +661,8 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
     const list = Array.isArray(overviewData?.recent_audit_logs)
       ? overviewData.recent_audit_logs
       : Array.isArray(overviewData?.audit_logs)
-      ? overviewData.audit_logs
-      : [];
+        ? overviewData.audit_logs
+        : [];
     return list
       .filter((item) => matchesTermFilter(item, normalizedSchoolYear, semester))
       .slice(0, 4)
@@ -608,66 +676,71 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
 
   const displaySchoolYearLabel = formatDisplaySchoolYear(normalizedSchoolYear);
   const displaySemesterLabel = semester || 'All Semesters';
+  const activeTermLabel = `${displaySchoolYearLabel} · ${displaySemesterLabel}`;
+
+  const syncedTimestampText = useMemo(() => {
+    if (!lastUpdatedAt) return 'Syncing...';
+    return lastUpdatedAt.toLocaleString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }, [lastUpdatedAt]);
 
   const headerSelectors = useMemo(
     () => (
-      <div className="flex flex-wrap items-center gap-4 text-xs">
-        <div className="flex flex-col">
-          <span className="text-[10px] font-semibold uppercase tracking-wider text-gray-400">
-            Assigned Department
-          </span>
-          <span className="font-semibold text-gray-900 mt-0.5">
-            {departmentName}
-          </span>
-        </div>
+      <div className="flex items-center gap-4 lg:gap-5 flex-wrap">
+        <div className="flex items-center gap-5 rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] px-3.5 py-1.5">
+          <div>
+            <label
+              htmlFor="adviser-school-year"
+              className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
+            >
+              ACADEMIC YEAR
+            </label>
+            <select
+              id="adviser-school-year"
+              value={normalizedSchoolYear}
+              onChange={(e) => handleSchoolYearFilterChange(e.target.value)}
+              className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+            >
+              <option value="">All School Years</option>
+              {availableSchoolYears.map((yr) => {
+                const norm = normalizeSchoolYear(yr);
+                return (
+                  <option key={norm} value={norm}>
+                    {formatDisplaySchoolYear(norm)}
+                  </option>
+                );
+              })}
+            </select>
+          </div>
 
-        <div className="h-7 w-px bg-gray-200/80 hidden xl:block" />
+          <div className="h-6 w-px bg-[#C6DFCF]" />
 
-        <div className="flex flex-col">
-          <label
-            htmlFor="adviser-school-year"
-            className="text-[10px] font-semibold uppercase tracking-wider text-gray-400"
-          >
-            School Year
-          </label>
-          <select
-            id="adviser-school-year"
-            value={normalizedSchoolYear}
-            onChange={(e) => handleSchoolYearFilterChange(e.target.value)}
-            className="mt-0.5 rounded-md border border-gray-200 bg-white px-2 py-1 text-xs font-medium text-gray-800 focus:border-[#1D4B2C] focus:outline-none"
-          >
-            <option value="">All School Years</option>
-            {availableSchoolYears.map((yr) => {
-              const norm = normalizeSchoolYear(yr);
-              return (
-                <option key={norm} value={norm}>
-                  {formatDisplaySchoolYear(norm)}
+          <div>
+            <label
+              htmlFor="adviser-semester"
+              className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
+            >
+              SEMESTER
+            </label>
+            <select
+              id="adviser-semester"
+              value={semester}
+              onChange={(e) => handleSemesterFilterChange(e.target.value)}
+              className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+            >
+              <option value="">All Semesters</option>
+              {semesterOptions.map((sem) => (
+                <option key={sem} value={sem}>
+                  {sem}
                 </option>
-              );
-            })}
-          </select>
-        </div>
-
-        <div className="flex flex-col">
-          <label
-            htmlFor="adviser-semester"
-            className="text-[10px] font-semibold uppercase tracking-wider text-gray-400"
-          >
-            Semester
-          </label>
-          <select
-            id="adviser-semester"
-            value={semester}
-            onChange={(e) => handleSemesterFilterChange(e.target.value)}
-            className="mt-0.5 rounded-md border border-gray-200 bg-white px-2 py-1 text-xs font-medium text-gray-800 focus:border-[#1D4B2C] focus:outline-none"
-          >
-            <option value="">All Semesters</option>
-            {semesterOptions.map((sem) => (
-              <option key={sem} value={sem}>
-                {sem}
-              </option>
-            ))}
-          </select>
+              ))}
+            </select>
+          </div>
         </div>
       </div>
     ),
@@ -689,157 +762,231 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
       sectionLabel="WORKSPACE"
       navItems={ADVISER_NAV_ITEMS}
       headerTitle="Department Overview"
-      headerSubtitle={`${departmentName} · ${displaySchoolYearLabel} · ${displaySemesterLabel}`}
+      headerSubtitle="Executive summary of officer access, department events, and evaluation outcomes"
       headerCenter={headerSelectors}
       footerTagline="Oversight, made simple. Monitor your department. Records remain preserved and read-only."
     >
-      <div className="space-y-5">
-        {/* Page Heading + Current Date Pill */}
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-          <div>
-            <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900">
-              Department overview
-            </h1>
-            <p className="text-xs sm:text-sm text-gray-500 mt-0.5">
-              A clear view of your officers, activities, and department records.
-            </p>
+      <div className="space-y-6">
+        {/* INSTITUTIONAL BANNER HEADER */}
+        <div className="rounded-2xl border border-[#C5D9CE] bg-[#F7FAF8] p-5 sm:p-6 shadow-2xs">
+          <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4 border-b border-[#DCE8E0] pb-4">
+            <div>
+              <p className="text-[11px] font-bold tracking-wider uppercase text-[#1D4B2C]">
+                DIVINE WORD COLLEGE OF CALAPAN · {departmentName.toUpperCase()}
+              </p>
+              <h1 className="text-2xl sm:text-[26px] font-bold tracking-tight text-gray-900 mt-1">
+                Department Overview
+              </h1>
+              <p className="text-xs text-gray-600 mt-1">
+                Monitor department officer rosters, scheduled activities, evaluation response rates, and certificate distribution for{' '}
+                <span className="font-semibold text-gray-900">
+                  {activeTermLabel}
+                </span>
+                .
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => fetchAdviserOverview(true)}
+                disabled={loading || refreshing}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-gray-200 bg-white hover:bg-[#F2F7F4] hover:border-[#C6DFCF] hover:text-[#1D4B2C] text-xs font-semibold text-gray-700 transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${
+                    loading || refreshing ? 'animate-spin' : ''
+                  }`}
+                />
+                <span>Sync Data</span>
+              </button>
+
+              <span className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#C5D9CE] bg-white text-xs font-semibold text-[#1D4B2C]">
+                <Calendar className="w-3.5 h-3.5" />
+                <span>{formatTodayHeaderDate()}</span>
+              </span>
+            </div>
           </div>
 
-          <div className="inline-flex items-center gap-2 self-start sm:self-auto rounded-lg border border-gray-200/85 bg-white px-3.5 py-2 text-xs font-medium text-gray-700 shadow-2xs">
-            <Calendar className="h-3.5 w-3.5 text-[#1D4B2C]" />
-            <span>{formatTodayHeaderDate()}</span>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-4 text-xs">
+            <div className="rounded-xl bg-white border border-gray-200/80 px-3.5 py-2.5 flex items-center justify-between gap-2">
+              <div>
+                <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                  Academic Term
+                </p>
+                <p className="font-bold text-gray-900 mt-0.5">
+                  {activeTermLabel}
+                </p>
+              </div>
+              {!loading && kpis.activeOfficers > 0 ? (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10.5px] font-semibold bg-[#E1EFE6] text-[#1D4B2C] border border-[#C5D9CE] tabular-nums">
+                  <CheckCircle2 className="w-3 h-3" />
+                  {kpis.activeOfficers} active{' '}
+                  {kpis.activeOfficers === 1 ? 'officer' : 'officers'}
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10.5px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                  <AlertCircle className="w-3 h-3" />
+                  No active officer assigned
+                </span>
+              )}
+            </div>
+
+            <div className="rounded-xl bg-white border border-gray-200/80 px-3.5 py-2.5">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                Last Synced
+              </p>
+              <p className="font-semibold text-gray-700 mt-0.5 tabular-nums">
+                {syncedTimestampText}
+              </p>
+            </div>
           </div>
         </div>
 
-        {/* Error Banner */}
+        {/* ERROR BANNER */}
         {banner && (
           <div
             role="alert"
-            className={`flex items-start justify-between gap-4 rounded-xl border px-4 py-3 text-xs sm:text-sm ${
+            className={`flex items-start justify-between gap-4 rounded-xl border px-4 py-3 text-xs font-medium ${
               banner.type === 'error'
-                ? 'border-red-200 bg-red-50 text-red-800'
-                : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                ? 'border-red-200 bg-red-50 text-red-700'
+                : 'border-[#C5D9CE] bg-[#E1EFE6] text-[#1D4B2C]'
             }`}
           >
             <span>{banner.text}</span>
             <button
               type="button"
               onClick={() => setBanner(null)}
-              className="text-xs font-semibold underline opacity-80 hover:opacity-100"
+              className="text-xs font-semibold underline opacity-80 hover:opacity-100 cursor-pointer"
             >
               Dismiss
             </button>
           </div>
         )}
 
-        {/* 4 KPI Summary Cards */}
+        {/* 4-CARD KPI SUMMARY STRIP */}
         <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-          <div className="rounded-xl border border-gray-200/85 bg-white p-5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-gray-500">
+          <button
+            type="button"
+            onClick={() => navigate('/adviser/accounts')}
+            className="text-left rounded-2xl border border-gray-200/90 bg-white p-5 shadow-2xs hover:border-[#1D4B2C]/50 transition-colors flex items-start justify-between gap-3 cursor-pointer"
+          >
+            <div>
+              <p className="text-xs font-medium text-gray-500">
                 Active officers
-              </span>
-              <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-[#EAF2ED] text-[#1D4B2C]">
-                <Users className="h-3.5 w-3.5" />
-              </span>
+              </p>
+              <p className="text-2xl sm:text-[28px] font-bold text-gray-900 mt-1.5 tabular-nums">
+                {loading ? '—' : kpis.activeOfficers}
+              </p>
+              <p className="text-[11px] text-[#1D4B2C] font-medium mt-1">
+                Across {kpis.studentOrgsCount}{' '}
+                {kpis.studentOrgsCount === 1
+                  ? 'student organization'
+                  : 'student organizations'}
+              </p>
             </div>
-            <p className="mt-3 text-2xl sm:text-[26px] font-bold tracking-tight text-gray-900 tabular-nums">
-              {loading ? '—' : kpis.activeOfficers}
-            </p>
-            <p className="mt-1 text-[11px] text-gray-400">
-              Across {kpis.studentOrgsCount}{' '}
-              {kpis.studentOrgsCount === 1
-                ? 'student organization'
-                : 'student organizations'}
-            </p>
-          </div>
+            <div className="w-9 h-9 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center shrink-0">
+              <Users className="w-4 h-4" />
+            </div>
+          </button>
 
-          <div className="rounded-xl border border-gray-200/85 bg-white p-5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-gray-500">
+          <button
+            type="button"
+            onClick={() => navigate('/adviser/events')}
+            className="text-left rounded-2xl border border-gray-200/90 bg-white p-5 shadow-2xs hover:border-[#1D4B2C]/50 transition-colors flex items-start justify-between gap-3 cursor-pointer"
+          >
+            <div>
+              <p className="text-xs font-medium text-gray-500">
                 Department events
-              </span>
-              <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-[#EAF2ED] text-[#1D4B2C]">
-                <CalendarDays className="h-3.5 w-3.5" />
-              </span>
+              </p>
+              <p className="text-2xl sm:text-[28px] font-bold text-gray-900 mt-1.5 tabular-nums">
+                {loading ? '—' : kpis.departmentEvents}
+              </p>
+              <p className="text-[11px] text-[#1D4B2C] font-medium mt-1 tabular-nums">
+                {kpis.completedEvents} completed · {kpis.upcomingEvents} upcoming
+              </p>
             </div>
-            <p className="mt-3 text-2xl sm:text-[26px] font-bold tracking-tight text-gray-900 tabular-nums">
-              {loading ? '—' : kpis.departmentEvents}
-            </p>
-            <p className="mt-1 text-[11px] text-gray-400 tabular-nums">
-              {kpis.completedEvents} completed · {kpis.upcomingEvents} upcoming
-            </p>
-          </div>
+            <div className="w-9 h-9 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center shrink-0">
+              <CalendarDays className="w-4 h-4" />
+            </div>
+          </button>
 
-          <div className="rounded-xl border border-gray-200/85 bg-white p-5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-gray-500">
+          <button
+            type="button"
+            onClick={() => navigate('/adviser/evaluations')}
+            className="text-left rounded-2xl border border-gray-200/90 bg-white p-5 shadow-2xs hover:border-[#1D4B2C]/50 transition-colors flex items-start justify-between gap-3 cursor-pointer"
+          >
+            <div>
+              <p className="text-xs font-medium text-gray-500">
                 Evaluation response
-              </span>
-              <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-[#EAF2ED] text-[#1D4B2C]">
-                <FileSpreadsheet className="h-3.5 w-3.5" />
-              </span>
+              </p>
+              <p className="text-2xl sm:text-[28px] font-bold text-gray-900 mt-1.5 tabular-nums">
+                {loading ? '—' : `${evaluationSnapshot.responseRate}%`}
+              </p>
+              <p className="text-[11px] text-gray-400 mt-1 tabular-nums">
+                {evaluationSnapshot.responses} of{' '}
+                {evaluationSnapshot.participants} participants
+              </p>
             </div>
-            <p className="mt-3 text-2xl sm:text-[26px] font-bold tracking-tight text-gray-900 tabular-nums">
-              {loading ? '—' : `${evaluationSnapshot.responseRate}%`}
-            </p>
-            <p className="mt-1 text-[11px] text-gray-400 tabular-nums">
-              {evaluationSnapshot.responses} of {evaluationSnapshot.participants}{' '}
-              participants
-            </p>
-          </div>
+            <div className="w-9 h-9 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center shrink-0">
+              <FileSpreadsheet className="w-4 h-4" />
+            </div>
+          </button>
 
-          <div className="rounded-xl border border-gray-200/85 bg-white p-5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-gray-500">
+          <button
+            type="button"
+            onClick={() => navigate('/adviser/certificates')}
+            className="text-left rounded-2xl border border-gray-200/90 bg-white p-5 shadow-2xs hover:border-[#1D4B2C]/50 transition-colors flex items-start justify-between gap-3 cursor-pointer"
+          >
+            <div>
+              <p className="text-xs font-medium text-gray-500">
                 Certificates distributed
-              </span>
-              <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-[#EAF2ED] text-[#1D4B2C]">
-                <Award className="h-3.5 w-3.5" />
-              </span>
+              </p>
+              <p className="text-2xl sm:text-[28px] font-bold text-gray-900 mt-1.5 tabular-nums">
+                {loading ? '—' : kpis.certificatesDistributed}
+              </p>
+              <p className="text-[11px] text-[#1D4B2C] font-medium mt-1 tabular-nums">
+                Across {kpis.certificatesCompletedEvents} completed events
+              </p>
             </div>
-            <p className="mt-3 text-2xl sm:text-[26px] font-bold tracking-tight text-gray-900 tabular-nums">
-              {loading ? '—' : kpis.certificatesDistributed}
-            </p>
-            <p className="mt-1 text-[11px] text-gray-400 tabular-nums">
-              Across {kpis.certificatesCompletedEvents} completed events
-            </p>
-          </div>
+            <div className="w-9 h-9 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center shrink-0">
+              <Award className="w-4 h-4" />
+            </div>
+          </button>
         </section>
 
-        {/* Middle Two-Column Grid: Department Events + Evaluation Snapshot */}
-        <section className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          {/* Department Events Card */}
-          <div className="lg:col-span-7 rounded-xl border border-gray-200/85 bg-white p-5 flex flex-col justify-between">
+        {/* MIDDLE TWO-COLUMN GRID: DEPARTMENT EVENTS + EVALUATION SNAPSHOT */}
+        <section className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <div className="lg:col-span-7 rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs flex flex-col justify-between">
             <div>
-              <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start justify-between gap-3 border-b border-gray-100 pb-4">
                 <div>
                   <h2 className="text-base font-bold text-gray-900">
-                    Department events
+                    Department Events
                   </h2>
-                  <p className="text-xs text-gray-400 mt-0.5">
-                    Upcoming activities for your department
+                  <p className="text-xs text-gray-500 mt-1">
+                    Upcoming and active activities for {departmentCode}
                   </p>
                 </div>
 
                 <button
                   type="button"
                   onClick={() => navigate('/adviser/events')}
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#1D4B2C] hover:underline"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-gray-200 bg-white hover:bg-[#F2F7F4] hover:border-[#C6DFCF] text-xs font-semibold text-[#1D4B2C] transition-colors shrink-0 cursor-pointer"
                 >
                   <span>View all</span>
                   <ArrowRight className="h-3.5 w-3.5" />
                 </button>
               </div>
 
-              <div className="mt-4 divide-y divide-gray-100">
+              <div className="mt-3 divide-y divide-gray-100">
                 {loading ? (
                   <div className="py-8 text-center text-xs text-gray-400">
                     Loading department events...
                   </div>
                 ) : upcomingEvents.length === 0 ? (
                   <div className="py-8 text-center text-xs text-gray-400">
-                    No department events scheduled for this term.
+                    No department events scheduled for {activeTermLabel}.
                   </div>
                 ) : (
                   upcomingEvents.map((ev) => (
@@ -847,10 +994,10 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
                       key={ev.id}
                       type="button"
                       onClick={() => navigate('/adviser/events')}
-                      className="w-full py-3 flex items-center justify-between gap-3 text-left hover:bg-[#F7FAF8] rounded-lg px-1.5 transition"
+                      className="w-full py-3.5 flex items-center justify-between gap-3 text-left hover:bg-[#F2F7F4]/80 rounded-xl px-2 transition-colors cursor-pointer"
                     >
                       <div className="flex items-center gap-3.5 min-w-0">
-                        <div className="h-11 w-11 shrink-0 rounded-xl bg-[#EAF2ED] flex flex-col items-center justify-center text-[#1D4B2C]">
+                        <div className="h-11 w-11 shrink-0 rounded-xl bg-[#E1EFE6] border border-[#C5D9CE] flex flex-col items-center justify-center text-[#1D4B2C]">
                           <span className="text-xs font-bold leading-none tabular-nums">
                             {ev.dateBadge.day}
                           </span>
@@ -860,17 +1007,17 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
                         </div>
 
                         <div className="min-w-0">
-                          <p className="text-xs sm:text-[13px] font-semibold text-gray-900 truncate">
+                          <p className="text-xs sm:text-[13px] font-bold text-gray-900 truncate">
                             {ev.title}
                           </p>
-                          <p className="text-[11px] text-gray-400 truncate mt-0.5">
+                          <p className="text-[11px] text-gray-500 truncate mt-0.5">
                             {ev.organizer} · {ev.timeLabel} · {ev.venueName}
                           </p>
                         </div>
                       </div>
 
                       <div className="flex items-center gap-2 shrink-0">
-                        <span className="inline-flex items-center rounded-md bg-[#EAF2ED] px-2.5 py-1 text-[11px] font-medium text-[#1D4B2C]">
+                        <span className="inline-flex items-center rounded-full bg-[#E1EFE6] border border-[#C5D9CE] px-2.5 py-0.5 text-[10.5px] font-semibold text-[#1D4B2C]">
                           {ev.status}
                         </span>
                         <ChevronRight className="h-3.5 w-3.5 text-gray-400" />
@@ -882,45 +1029,48 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
             </div>
           </div>
 
-          {/* Evaluation Snapshot Card */}
-          <div className="lg:col-span-5 rounded-xl border border-gray-200/85 bg-white p-5 flex flex-col justify-between">
+          <div className="lg:col-span-5 rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs flex flex-col justify-between">
             <div>
-              <h2 className="text-base font-bold text-gray-900">
-                Evaluation snapshot
-              </h2>
-              <p className="text-xs text-gray-400 mt-0.5">
-                Completed events · {displaySemesterLabel}
-              </p>
+              <div className="border-b border-gray-100 pb-4">
+                <h2 className="text-base font-bold text-gray-900">
+                  Evaluation Snapshot
+                </h2>
+                <p className="text-xs text-gray-500 mt-1">
+                  Completed events · {displaySemesterLabel}
+                </p>
+              </div>
 
               <div className="mt-5 flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <div className="flex items-baseline gap-1">
-                    <span className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900 tabular-nums">
+                  <div className="flex items-baseline gap-1.5 tabular-nums">
+                    <span className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900">
                       {loading ? '—' : evaluationSnapshot.averageRating}
                     </span>
-                    <span className="text-xs text-gray-400">/ 5.0</span>
+                    <span className="text-xs text-gray-400 font-medium">
+                      / 5.0
+                    </span>
                   </div>
-                  <p className="text-[11px] text-gray-400 mt-0.5">
+                  <p className="text-[11px] text-gray-500 mt-0.5">
                     Average overall event rating
                   </p>
                 </div>
 
-                <span className="inline-flex items-center rounded-md bg-[#EAF2ED] px-2.5 py-1 text-[11px] font-semibold text-[#1D4B2C]">
+                <span className="inline-flex items-center rounded-full bg-[#E1EFE6] border border-[#C5D9CE] px-3 py-1 text-[10.5px] font-semibold text-[#1D4B2C]">
                   {evaluationSnapshot.ratingLabel}
                 </span>
               </div>
 
-              <div className="mt-5">
+              <div className="mt-5 rounded-xl border border-gray-200/80 bg-[#FAFDFB] p-4">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-semibold text-gray-800">
                     Response rate
                   </span>
-                  <span className="font-semibold text-[#1D4B2C] tabular-nums">
+                  <span className="font-bold text-[#1D4B2C] tabular-nums">
                     {loading ? '—' : `${evaluationSnapshot.responseRate}%`}
                   </span>
                 </div>
 
-                <div className="mt-2 h-2 w-full rounded-full bg-[#EAF2ED] overflow-hidden">
+                <div className="mt-2.5 h-2 w-full rounded-full bg-[#EEF5F0] overflow-hidden">
                   <div
                     className="h-full rounded-full bg-[#1D4B2C] transition-all duration-300"
                     style={{
@@ -929,18 +1079,18 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
                   />
                 </div>
 
-                <div className="mt-1.5 flex items-center justify-between text-[11px] text-gray-400 tabular-nums">
+                <div className="mt-2 flex items-center justify-between text-[11px] text-gray-500 tabular-nums">
                   <span>{evaluationSnapshot.responses} responses</span>
                   <span>{evaluationSnapshot.participants} participants</span>
                 </div>
               </div>
             </div>
 
-            <div className="mt-5 pt-3.5 border-t border-gray-100">
+            <div className="mt-5 pt-4 border-t border-gray-100">
               <button
                 type="button"
                 onClick={() => navigate('/adviser/evaluations')}
-                className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#1D4B2C] hover:underline"
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#1D4B2C] hover:underline cursor-pointer"
               >
                 <span>View department evaluations</span>
                 <ArrowRight className="h-3.5 w-3.5" />
@@ -949,37 +1099,45 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
           </div>
         </section>
 
-        {/* Recent Audit Activity Table Card */}
-        <section className="rounded-xl border border-gray-200/85 bg-white overflow-hidden">
-          <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
+        {/* RECENT AUDIT ACTIVITY TABLE CARD */}
+        <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-100 pb-4">
             <div>
-              <h2 className="text-base font-bold text-gray-900">
-                Recent audit activity
-              </h2>
-              <p className="text-xs text-gray-400 mt-0.5">
-                A read-only history of changes within your department.
+              <div className="flex items-center gap-2">
+                <h2 className="text-base font-bold text-gray-900">
+                  Recent Audit Activity
+                </h2>
+                {!loading && (
+                  <span className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-[#E1EFE6] text-[#1D4B2C] border border-[#C5D9CE] tabular-nums">
+                    {auditRows.length} recent entries
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-gray-500 mt-1">
+                A read-only history of changes and officer actions within{' '}
+                {departmentName}.
               </p>
             </div>
 
-            <span className="inline-flex items-center gap-1.5 rounded-md border border-gray-200/90 bg-[#F7FAF8] px-2.5 py-1 text-[11px] font-medium text-gray-600">
-              <Lock className="h-3 w-3 text-gray-400" />
+            <span className="inline-flex items-center gap-1.5 rounded-xl border border-[#C5D9CE] bg-[#F7FAF8] px-3 py-1.5 text-xs font-semibold text-[#1D4B2C]">
+              <Lock className="h-3.5 w-3.5" />
               <span>Protected records</span>
             </span>
           </div>
 
-          <div className="overflow-x-auto border-t border-gray-100">
-            <table className="w-full text-left border-collapse">
+          <div className="overflow-x-auto border border-gray-200/90 rounded-xl shadow-2xs">
+            <table className="w-full text-left border-collapse text-xs">
               <thead>
-                <tr className="bg-[#F7FAF8] border-b border-gray-200/70 text-[10px] font-semibold uppercase tracking-wider text-gray-400">
-                  <th className="py-2.5 px-5">Activity</th>
-                  <th className="py-2.5 px-5">Performed by</th>
-                  <th className="py-2.5 px-5">Date &amp; Time</th>
-                  <th className="py-2.5 px-5">Status</th>
-                  <th className="py-2.5 px-5 text-right">Record</th>
+                <tr className="bg-[#EEF5F0] border-b border-[#D5E4DA] text-[10px] font-bold uppercase tracking-wider text-[#1D4B2C]">
+                  <th className="py-3.5 px-4">Activity</th>
+                  <th className="py-3.5 px-3.5">Performed By</th>
+                  <th className="py-3.5 px-3.5">Date &amp; Time</th>
+                  <th className="py-3.5 px-3.5">Status</th>
+                  <th className="py-3.5 px-4 text-right">Record</th>
                 </tr>
               </thead>
 
-              <tbody className="divide-y divide-gray-100 text-xs">
+              <tbody className="divide-y divide-gray-100 bg-white">
                 {loading ? (
                   <tr>
                     <td colSpan={5} className="py-8 text-center text-gray-400">
@@ -989,44 +1147,49 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
                 ) : auditRows.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="py-8 text-center text-gray-400">
-                      No recent audit activity recorded for {departmentCode}.
+                      No recent audit activity recorded for {departmentCode} in{' '}
+                      {activeTermLabel}.
                     </td>
                   </tr>
                 ) : (
-                  auditRows.map((row) => (
+                  auditRows.map((row, idx) => (
                     <tr
                       key={row.id}
-                      className="hover:bg-[#F7FAF8]/70 transition-colors"
+                      className={`transition-colors hover:bg-[#F2F7F4]/80 ${
+                        idx % 2 === 1 ? 'bg-[#FAFDFB]' : 'bg-white'
+                      }`}
                     >
-                      <td className="py-3 px-5">
-                        <div className="font-semibold text-gray-900">
+                      <td className="py-3.5 px-4">
+                        <div className="font-bold text-gray-900">
                           {row.title}
                         </div>
                         {row.subtitle && (
-                          <div className="text-[11px] text-gray-400 mt-0.5">
+                          <div className="text-[11px] text-gray-500 mt-0.5">
                             {row.subtitle}
                           </div>
                         )}
                       </td>
-                      <td className="py-3 px-5 whitespace-nowrap">
-                        <div className="font-semibold text-gray-800">
+                      <td className="py-3.5 px-3.5 whitespace-nowrap">
+                        <div className="font-semibold text-gray-900">
                           {row.performedBy}
                         </div>
                         <div className="text-[11px] text-gray-400 mt-0.5">
                           {row.actorRole}
                         </div>
                       </td>
-                      <td className="py-3 px-5 text-gray-500 whitespace-nowrap tabular-nums">
+                      <td className="py-3.5 px-3.5 text-gray-600 whitespace-nowrap tabular-nums">
                         {formatDateTimeDisplay(row.loggedAt)}
                       </td>
-                      <td className="py-3 px-5 whitespace-nowrap">
-                        <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200/80 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
+                      <td className="py-3.5 px-3.5 whitespace-nowrap">
+                        <span className="inline-flex items-center gap-1 rounded-full border border-[#C5D9CE] bg-[#E1EFE6] px-2.5 py-0.5 text-[10.5px] font-semibold text-[#1D4B2C]">
                           <ShieldCheck className="h-3 w-3" />
                           <span>{row.status}</span>
                         </span>
                       </td>
-                      <td className="py-3 px-5 text-right font-mono text-[11px] text-gray-400 whitespace-nowrap">
-                        {row.recordCode}
+                      <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                        <span className="inline-block px-2 py-0.5 rounded bg-[#E1EFE6]/70 text-[#1D4B2C] font-mono text-[10.5px] font-semibold">
+                          {row.recordCode}
+                        </span>
                       </td>
                     </tr>
                   ))
@@ -1034,16 +1197,22 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
               </tbody>
             </table>
           </div>
-        </section>
 
-        {/* Bottom Scoped Access Footer Note */}
-        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-gray-400 pt-0.5">
-          <span>
-            Department-scoped access · All records are read-only
-            {scopedRecordCount > 0 ? ` (${scopedRecordCount} records)` : ''}
-          </span>
-          <span>Last synced today at {formatTimeShort()}</span>
-        </div>
+          {/* Scoped Access Callout Strip */}
+          <div className="px-4 py-3 rounded-xl bg-[#F7FAF8] border border-[#DCE8E0] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-[#1D4B2C]">
+            <div className="flex items-center gap-2.5">
+              <Lock className="w-4 h-4 shrink-0" />
+              <span>
+                <strong className="font-bold">Department-scoped oversight:</strong>{' '}
+                All records remain preserved and read-only
+                {scopedRecordCount > 0 ? ` (${scopedRecordCount} records)` : ''}.
+              </span>
+            </div>
+            <span className="text-[11px] text-gray-500 tabular-nums shrink-0">
+              Synced: {syncedTimestampText}
+            </span>
+          </div>
+        </section>
       </div>
     </SidebarLayout>
   );

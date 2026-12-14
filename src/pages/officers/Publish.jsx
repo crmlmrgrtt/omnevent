@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
+  ArrowLeft,
   CheckCircle2,
   Lock,
   Upload,
@@ -18,6 +19,9 @@ import {
   Image as ImageIcon,
   FileCheck2,
   MapPin,
+  AlertCircle,
+  LayoutTemplate,
+  FilePlus2,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
@@ -26,42 +30,158 @@ import { OFFICER_NAV_ITEMS } from './Overview';
 
 const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
 const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
-const DEFAULT_SEMESTERS = ['1st Semester', '2nd Semester', 'Summer'];
+const DEFAULT_SEMESTERS = ['1st Semester', '2nd Semester'];
 const DEFAULT_CERTIFICATE_MESSAGE =
   'Congratulations {{student_name}}! Thank you for participating in {{event_title}} on {{event_date}}. Your certificate is ready with verification code {{certificate_code}}.';
 
-const UNLOCKED_APPROVAL_STATUSES = new Set([
+const DEFAULT_EVAL_QUESTIONS = [
+  {
+    localId: 'q-1',
+    text: 'Are you satisfied with the event?',
+    type: 'Likert scale',
+    choiceMode: 'radio',
+    required: true,
+    options: ['Option 1', 'Option 2'],
+  },
+  {
+    localId: 'q-2',
+    text: 'What can we improve for our next event?',
+    type: 'Open ended',
+    choiceMode: 'radio',
+    required: false,
+    options: ['Option 1', 'Option 2'],
+  },
+];
+
+// Eligible event statuses for this page:
+// - 'Approved': to be published (pending publishing)
+// - 'Published': ongoing / live event on the student portal
+const PUBLISHABLE_OR_ONGOING_EVENT_STATUSES = new Set([
   'Approved',
   'Published',
-  'Completed',
 ]);
 
-const NON_PUBLISHED_DB_STATUSES = new Set([
-  'Approved',
-  'Pending',
-  'Project Proposal Approved',
-  'Rejected',
-  'Declined',
-  'Cancelled',
-  'Draft',
-]);
+function normalizeStatusLower(val = '') {
+  return String(val || '').trim().toLowerCase();
+}
+
+function resolveEventLifecycleStatus(eventObj) {
+  const rawEventStatus = String(eventObj?.event_status || '').trim();
+  const rawApprovalStatus = String(eventObj?.approval_status || '').trim();
+  const eventStatusLower = normalizeStatusLower(rawEventStatus);
+  const approvalLower = normalizeStatusLower(rawApprovalStatus);
+
+  if (eventStatusLower === 'published' || approvalLower === 'published') {
+    return 'Published';
+  }
+  if (eventStatusLower === 'completed' || approvalLower === 'completed') {
+    return 'Completed';
+  }
+  if (
+    eventStatusLower === 'cancelled' ||
+    eventStatusLower === 'canceled' ||
+    approvalLower === 'cancelled' ||
+    approvalLower === 'canceled'
+  ) {
+    return 'Cancelled';
+  }
+  if (approvalLower === 'approved' || eventStatusLower === 'approved') {
+    return 'Approved';
+  }
+
+  return rawApprovalStatus || rawEventStatus || '';
+}
+
+function isSummerTerm(value = '') {
+  return String(value || '').trim().toLowerCase() === 'summer';
+}
+
+function normalizeSemester(sem = '') {
+  const clean = String(sem || '').trim();
+  return isSummerTerm(clean) ? '' : clean;
+}
+
+function isOnlineEventModality(eventObj) {
+  if (!eventObj) return false;
+  const modalityLower = normalizeStatusLower(
+    eventObj.modality ?? eventObj.event_modality ?? ''
+  );
+  return (
+    modalityLower === 'online' ||
+    modalityLower === 'virtual' ||
+    modalityLower.includes('online') ||
+    modalityLower.includes('virtual')
+  );
+}
+
+function getClearancesArray(eventObj) {
+  if (Array.isArray(eventObj?.facility_clearances)) {
+    return eventObj.facility_clearances;
+  }
+  if (
+    eventObj?.facility_clearances &&
+    typeof eventObj.facility_clearances === 'object'
+  ) {
+    return [eventObj.facility_clearances];
+  }
+  return [];
+}
 
 function pickActiveClearance(eventObj) {
-  const clearances = Array.isArray(eventObj?.facility_clearances)
-    ? eventObj.facility_clearances
-    : [];
+  const clearances = getClearancesArray(eventObj).filter(
+    (c) => normalizeStatusLower(c.clearance_status) !== 'superseded'
+  );
   return (
-    clearances.find((c) => c.clearance_status === 'Approved') ||
-    clearances.find((c) => c.clearance_status !== 'Superseded') ||
+    clearances.find(
+      (c) => normalizeStatusLower(c.clearance_status) === 'approved'
+    ) ||
+    clearances.find(
+      (c) =>
+        normalizeStatusLower(c.clearance_status) === 'no approval required'
+    ) ||
     clearances[0] ||
     null
   );
+}
+
+function isEventApprovedWithApprovedFacility(eventObj) {
+  if (!eventObj) return false;
+
+  const status = resolveEventLifecycleStatus(eventObj);
+  if (!PUBLISHABLE_OR_ONGOING_EVENT_STATUSES.has(status)) {
+    return false;
+  }
+
+  if (isOnlineEventModality(eventObj)) {
+    return true;
+  }
+
+  const clearances = getClearancesArray(eventObj).filter(
+    (c) => normalizeStatusLower(c.clearance_status) !== 'superseded'
+  );
+
+  if (clearances.length > 0) {
+    const sorted = [...clearances].sort((a, b) => {
+      const tA = a?.created_at ? new Date(a.created_at).getTime() : 0;
+      const tB = b?.created_at ? new Date(b.created_at).getTime() : 0;
+      return (
+        tB - tA || Number(b?.clearance_id || 0) - Number(a?.clearance_id || 0)
+      );
+    });
+    const latestStatus = normalizeStatusLower(sorted[0]?.clearance_status);
+    return (
+      latestStatus === 'approved' || latestStatus === 'no approval required'
+    );
+  }
+
+  return false;
 }
 
 function resolveEventReferenceDate(eventObj) {
   const clearance = pickActiveClearance(eventObj);
   return (
     clearance?.event_date ||
+    eventObj?.proposed_event_date ||
     eventObj?.event_date ||
     eventObj?.registration_deadline ||
     eventObj?.created_at ||
@@ -122,7 +242,7 @@ function getSchoolYearFromDate(dateStr) {
 }
 
 function resolveSemesterFromRecord(rowSem, dateStr) {
-  const explicit = String(rowSem || '').trim();
+  const explicit = normalizeSemester(rowSem);
   if (explicit) return explicit;
 
   if (!dateStr) return '';
@@ -130,44 +250,15 @@ function resolveSemesterFromRecord(rowSem, dateStr) {
   if (match) {
     const month = Number(match[2]);
     if (month >= 8 && month <= 12) return '1st Semester';
-    if (month >= 1 && month <= 5) return '2nd Semester';
-    return 'Summer';
+    if (month >= 1 && month <= 7) return '2nd Semester';
+    return '';
   }
   const dt = new Date(dateStr);
   if (Number.isNaN(dt.getTime())) return '';
   const month = dt.getMonth() + 1;
   if (month >= 8 && month <= 12) return '1st Semester';
-  if (month >= 1 && month <= 5) return '2nd Semester';
-  return 'Summer';
-}
-
-function matchesAcademicTerm(
-  { schoolYear: rowSY, semester: rowSem, dateStr },
-  selectedSY,
-  selectedSem
-) {
-  const targetSY = normalizeSchoolYear(selectedSY);
-  const targetSem = String(selectedSem || '').trim();
-
-  if (!targetSY && !targetSem) return true;
-
-  const cleanRowSY =
-    normalizeSchoolYear(rowSY) || getSchoolYearFromDate(dateStr);
-  const cleanRowSem = resolveSemesterFromRecord(rowSem, dateStr);
-
-  if (targetSY && cleanRowSY && cleanRowSY !== targetSY) {
-    return false;
-  }
-
-  if (
-    targetSem &&
-    cleanRowSem &&
-    cleanRowSem.toLowerCase() !== targetSem.toLowerCase()
-  ) {
-    return false;
-  }
-
-  return true;
+  if (month >= 1 && month <= 7) return '2nd Semester';
+  return '';
 }
 
 function formatDateDisplay(dateStr) {
@@ -184,14 +275,31 @@ function formatDateDisplay(dateStr) {
   });
 }
 
-function toDatetimeLocalValue(isoStr) {
-  if (!isoStr) return '';
-  const dt = new Date(isoStr);
-  if (Number.isNaN(dt.getTime())) return '';
+function extractCutoffDatePart(val = '', fallbackDate = '') {
+  if (val) {
+    const str = String(val).trim();
+    const match = str.match(/^(\d{4}-\d{2}-\d{2})/);
+    if (match) return match[1];
+    const dt = new Date(str);
+    if (!Number.isNaN(dt.getTime())) {
+      const pad = (n) => String(n).padStart(2, '0');
+      return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(
+        dt.getDate()
+      )}`;
+    }
+  }
+  return fallbackDate ? String(fallbackDate).slice(0, 10) : '';
+}
+
+function extractCutoffTimePart(val = '') {
+  if (!val) return '23:59';
+  const str = String(val).trim();
+  const match = str.match(/[T\s](\d{2}:\d{2})/);
+  if (match) return match[1];
+  const dt = new Date(str);
+  if (Number.isNaN(dt.getTime())) return '23:59';
   const pad = (n) => String(n).padStart(2, '0');
-  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(
-    dt.getDate()
-  )}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+  return `${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
 }
 
 function fileToBase64(file) {
@@ -246,6 +354,34 @@ function normalizeQuestionOptions(rawOptions) {
   return ['Option 1', 'Option 2'];
 }
 
+function mapRawQuestionsToUi(rawQuestions = [], prefix = 'q') {
+  if (!Array.isArray(rawQuestions) || rawQuestions.length === 0) {
+    return DEFAULT_EVAL_QUESTIONS.map((q, i) => ({
+      ...q,
+      localId: `${prefix}-${i + 1}`,
+      options: [...q.options],
+    }));
+  }
+
+  return rawQuestions.map((q, idx) => ({
+    localId:
+      q.question_id != null
+        ? `${prefix}-${q.question_id}`
+        : `${prefix}-${idx + 1}`,
+    text: String(q.question_text ?? q.text ?? '').trim(),
+    type: dbTypeToUi(q.question_type ?? q.type),
+    choiceMode:
+      String(q.choice_mode ?? q.choiceMode ?? 'radio').toLowerCase() ===
+      'checkbox'
+        ? 'checkbox'
+        : 'radio',
+    required: Boolean(q.is_required ?? q.required ?? true),
+    options: normalizeQuestionOptions(
+      q.options ?? q.choices ?? q.question_options ?? q.options_json
+    ),
+  }));
+}
+
 function renderCertificateMessagePreview(templateText, { eventTitle, eventDate }) {
   const raw = String(templateText || '').trim();
   if (!raw) return DEFAULT_CERTIFICATE_MESSAGE;
@@ -260,17 +396,59 @@ function renderCertificateMessagePreview(templateText, { eventTitle, eventDate }
     .replace(/\{\{\s*certificate_code\s*\}\}/gi, 'CERT-EVT-2026-001');
 }
 
+function readRedirectedEventContext() {
+  if (typeof window === 'undefined') {
+    return { eventId: '', initialEvent: null };
+  }
+
+  const params = new URLSearchParams(window.location.search);
+  const queryEventId =
+    params.get('eventId') || params.get('event_id') || params.get('id') || '';
+
+  const historyState = window.history.state;
+  const nestedState =
+    historyState?.usr || historyState?.state || historyState || {};
+  const stateEvent =
+    nestedState?.event ||
+    nestedState?.eventData ||
+    nestedState?.selectedEvent ||
+    null;
+
+  const stateEventId =
+    stateEvent?.event_id ??
+    stateEvent?.id ??
+    nestedState?.eventId ??
+    nestedState?.event_id ??
+    '';
+
+  return {
+    eventId: String(queryEventId || stateEventId || '').trim(),
+    initialEvent:
+      stateEvent && typeof stateEvent === 'object' ? stateEvent : null,
+  };
+}
+
 export default function Publish() {
   const { profile } = useAuth();
   const descTextareaRef = useRef(null);
   const certMessageRef = useRef(null);
   const posterInputRef = useRef(null);
   const certFileInputRef = useRef(null);
+  const evalScrollContainerRef = useRef(null);
   const userSelectedSYRef = useRef(false);
   const userSelectedSemRef = useRef(false);
 
-  // Academic term options and active top selection
-  const [schoolYear, setSchoolYear] = useState('');
+  const redirectedRef = useRef(readRedirectedEventContext());
+  const targetEventId = redirectedRef.current.eventId;
+
+  const officerAssignedSY = useMemo(
+    () => normalizeSchoolYear(profile?.school_year || ''),
+    [profile?.school_year]
+  );
+
+  const [schoolYear, setSchoolYear] = useState(() =>
+    normalizeSchoolYear(profile?.school_year || '')
+  );
   const [semester, setSemester] = useState('');
   const [schoolYearOptions, setSchoolYearOptions] = useState(() =>
     readSharedSchoolYears()
@@ -278,10 +456,10 @@ export default function Publish() {
   const [semesterOptions, setSemesterOptions] = useState(DEFAULT_SEMESTERS);
   const [termsLoaded, setTermsLoaded] = useState(false);
 
-  // Live Department Events, Venues & Active Event Selection
-  const [deptEvents, setDeptEvents] = useState([]);
+  const [deptEvents, setDeptEvents] = useState(() =>
+    redirectedRef.current.initialEvent ? [redirectedRef.current.initialEvent] : []
+  );
   const [venues, setVenues] = useState([]);
-  const [selectedEventId, setSelectedEventId] = useState('');
   const [loadingEvents, setLoadingEvents] = useState(true);
 
   // Card 01: Event Details, Venue & Materials
@@ -296,27 +474,21 @@ export default function Publish() {
 
   // Card 02: Registration Setup
   const [participantCap, setParticipantCap] = useState('');
-  const [registrationCutoff, setRegistrationCutoff] = useState('');
+  const [cutoffDate, setCutoffDate] = useState('');
+  const [cutoffTime, setCutoffTime] = useState('23:59');
   const [audienceScope, setAudienceScope] = useState('Department Exclusive');
+  const [requirementType, setRequirementType] = useState('Optional');
+  const [requiredYearLevel, setRequiredYearLevel] = useState(null);
 
-  // Card 03: Evaluation Builder
+  // Card 03: Evaluation Builder + Existing vs New Template Choice
+  const [evalMode, setEvalMode] = useState('new'); // 'existing' | 'new'
+  const [evaluationTemplates, setEvaluationTemplates] = useState([]);
+  const [selectedTemplateId, setSelectedTemplateId] = useState('');
+  const [newTemplateName, setNewTemplateName] = useState('');
   const [evalTab, setEvalTab] = useState('questions');
-  const [questions, setQuestions] = useState([
-    {
-      localId: 'q-1',
-      text: 'How satisfied are you with the event?',
-      type: 'Likert scale',
-      required: true,
-      options: ['Option 1', 'Option 2'],
-    },
-    {
-      localId: 'q-2',
-      text: 'What can we improve for our next event?',
-      type: 'Open ended',
-      required: false,
-      options: ['Option 1', 'Option 2'],
-    },
-  ]);
+  const [questions, setQuestions] = useState(() =>
+    DEFAULT_EVAL_QUESTIONS.map((q) => ({ ...q, options: [...q.options] }))
+  );
 
   // Card 04: Certificate Template & Customizable Recipient Message
   const [templatePath, setTemplatePath] = useState('');
@@ -339,16 +511,29 @@ export default function Publish() {
   ]);
   const [activeFieldIdx, setActiveFieldIdx] = useState(0);
 
-  // Save / Publish Status State
-  const [savingDraft, setSavingDraft] = useState(false);
   const [publishingEvent, setPublishingEvent] = useState(false);
   const [isPublishedLive, setIsPublishedLive] = useState(false);
-  const [draftSavedNotice, setDraftSavedNotice] = useState(false);
   const [banner, setBanner] = useState(null);
 
   const departmentName =
     profile?.departments?.department_name || 'Department Workspace';
   const departmentCode = profile?.departments?.department_code || 'DEPT';
+
+  // Keep schoolYear synced to the officer's assigned school_year once AuthContext loads `profile`
+  useEffect(() => {
+    if (officerAssignedSY && !userSelectedSYRef.current) {
+      setSchoolYear(officerAssignedSY);
+    }
+  }, [officerAssignedSY]);
+
+  const handleBackToEvents = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    if (window.history.length > 1) {
+      window.history.back();
+    } else {
+      window.location.assign('/events');
+    }
+  }, []);
 
   const handleSchoolYearChange = useCallback((val) => {
     userSelectedSYRef.current = true;
@@ -358,25 +543,19 @@ export default function Publish() {
 
   const handleSemesterChange = useCallback((val) => {
     userSelectedSemRef.current = true;
-    setSemester(String(val || '').trim());
+    setSemester(normalizeSemester(val));
     setBanner(null);
   }, []);
 
-  const filteredDeptEvents = useMemo(
-    () =>
-      deptEvents.filter((ev) =>
-        matchesAcademicTerm(
-          {
-            schoolYear: ev.school_year,
-            semester: ev.semester,
-            dateStr: resolveEventReferenceDate(ev),
-          },
-          schoolYear,
-          semester
-        )
-      ),
-    [deptEvents, schoolYear, semester]
-  );
+  const activeEvent = useMemo(() => {
+    if (targetEventId) {
+      const matched = deptEvents.find(
+        (ev) => String(ev.event_id ?? ev.id ?? '').trim() === targetEventId
+      );
+      if (matched) return matched;
+    }
+    return redirectedRef.current.initialEvent || null;
+  }, [deptEvents, targetEventId]);
 
   const combinedSchoolYearOptions = useMemo(() => {
     const derivedFromEvents = deptEvents
@@ -387,13 +566,16 @@ export default function Publish() {
       )
       .filter(Boolean);
     return Array.from(
-      new Set([
-        ...schoolYearOptions.map(normalizeSchoolYear).filter(Boolean),
-        ...derivedFromEvents,
-        ...readSharedSchoolYears(),
-      ])
+      new Set(
+        [
+          officerAssignedSY,
+          ...schoolYearOptions.map(normalizeSchoolYear),
+          ...derivedFromEvents,
+          ...readSharedSchoolYears(),
+        ].filter(Boolean)
+      )
     ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-  }, [schoolYearOptions, deptEvents]);
+  }, [officerAssignedSY, schoolYearOptions, deptEvents]);
 
   const combinedSemesterOptions = useMemo(() => {
     const derivedFromEvents = deptEvents
@@ -402,19 +584,38 @@ export default function Publish() {
       )
       .filter(Boolean);
     return Array.from(
-      new Set([...DEFAULT_SEMESTERS, ...semesterOptions, ...derivedFromEvents])
+      new Set(
+        [
+          ...DEFAULT_SEMESTERS,
+          ...semesterOptions.map(normalizeSemester).filter(Boolean),
+          ...derivedFromEvents,
+        ].filter(Boolean)
+      )
     );
   }, [semesterOptions, deptEvents]);
 
-  const activeEvent = useMemo(
-    () =>
-      filteredDeptEvents.find((e) => e.event_id === selectedEventId) || null,
-    [filteredDeptEvents, selectedEventId]
+  const isOnlineEvent = useMemo(
+    () => isOnlineEventModality(activeEvent),
+    [activeEvent]
   );
 
-  const isApprovedByAdviser = UNLOCKED_APPROVAL_STATUSES.has(
-    String(activeEvent?.approval_status || '').trim()
+  const isEligibleToPublish = useMemo(
+    () => isEventApprovedWithApprovedFacility(activeEvent),
+    [activeEvent]
   );
+
+  const activeRequirementSummary = useMemo(() => {
+    const type = String(requirementType || '').trim() || 'Optional';
+    const parsedYear = Number(requiredYearLevel);
+    if (
+      type === 'Year Level Required' &&
+      Number.isInteger(parsedYear) &&
+      parsedYear >= 1
+    ) {
+      return `Year Level Required : ${parsedYear}`;
+    }
+    return type;
+  }, [requirementType, requiredYearLevel]);
 
   const activeCertificateBgUrl = useMemo(() => {
     if (certPreviewBlobUrl) return certPreviewBlobUrl;
@@ -448,32 +649,45 @@ export default function Publish() {
           ? termData.schoolYears.map(normalizeSchoolYear).filter(Boolean)
           : [];
         const sems = Array.isArray(termData.semesters)
-          ? termData.semesters.map((s) => String(s || '').trim()).filter(Boolean)
+          ? termData.semesters.map(normalizeSemester).filter(Boolean)
           : [];
 
         if (!active) return;
         setSchoolYearOptions((prev) =>
           Array.from(
-            new Set([...years, ...prev, ...readSharedSchoolYears()])
+            new Set(
+              [
+                officerAssignedSY,
+                ...years,
+                ...prev,
+                ...readSharedSchoolYears(),
+              ].filter(Boolean)
+            )
           ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
         );
-        if (sems.length > 0) {
-          setSemesterOptions(
-            Array.from(new Set([...DEFAULT_SEMESTERS, ...sems]))
-          );
-        }
+        setSemesterOptions((prev) =>
+          Array.from(
+            new Set(
+              [
+                ...DEFAULT_SEMESTERS,
+                ...prev.map(normalizeSemester),
+                ...sems,
+              ].filter(Boolean)
+            )
+          )
+        );
 
         if (!userSelectedSYRef.current) {
           const nextSY = normalizeSchoolYear(
-            termData.activeSchoolYear || years[0] || ''
+            officerAssignedSY || termData.activeSchoolYear || years[0] || ''
           );
           if (nextSY) {
-            setSchoolYear((prev) => prev || nextSY);
+            setSchoolYear(nextSY);
           }
         }
 
         if (!userSelectedSemRef.current) {
-          const nextSem = String(termData.activeSemester || '').trim();
+          const nextSem = normalizeSemester(termData.activeSemester || '');
           if (nextSem) {
             setSemester((prev) => prev || nextSem);
           }
@@ -482,9 +696,16 @@ export default function Publish() {
         if (!active) return;
         setSchoolYearOptions((prev) =>
           Array.from(
-            new Set([...prev, ...readSharedSchoolYears()])
+            new Set(
+              [officerAssignedSY, ...prev, ...readSharedSchoolYears()].filter(
+                Boolean
+              )
+            )
           ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
         );
+        if (!userSelectedSYRef.current && officerAssignedSY) {
+          setSchoolYear(officerAssignedSY);
+        }
       } finally {
         if (active) setTermsLoaded(true);
       }
@@ -494,21 +715,21 @@ export default function Publish() {
     return () => {
       active = false;
     };
-  }, [profile?.department_id]);
+  }, [profile?.department_id, officerAssignedSY]);
 
-  // Fetch Department Events + Venues via Worker Proxy
   const fetchDepartmentEvents = useCallback(async () => {
     if (!profile?.department_id) return;
     setLoadingEvents(true);
 
     try {
-      const targetSY = normalizeSchoolYear(schoolYear);
-      const targetSem = String(semester || '').trim();
+      const targetSY = normalizeSchoolYear(schoolYear || officerAssignedSY);
+      const targetSem = normalizeSemester(semester);
 
       const [payload, scheduleRes] = await Promise.all([
         callProxy('getPublishableDepartmentEvents', {
           departmentId: profile.department_id,
           department_id: profile.department_id,
+          ...(targetEventId ? { eventId: targetEventId } : {}),
           schoolYear: targetSY || undefined,
           school_year: targetSY || undefined,
           semester: targetSem || undefined,
@@ -523,9 +744,29 @@ export default function Publish() {
       ]);
 
       const list = Array.isArray(payload?.events) ? payload.events : [];
-      setDeptEvents(list);
-
       const schedulePayload = scheduleRes?.data ?? scheduleRes ?? {};
+      const allClearances = Array.isArray(schedulePayload?.clearances)
+        ? schedulePayload.clearances
+        : [];
+
+      const enrichedList = list.map((ev) => {
+        if (
+          Array.isArray(ev.facility_clearances) &&
+          ev.facility_clearances.length > 0
+        ) {
+          return ev;
+        }
+        const matchedClearances = allClearances.filter(
+          (fc) => String(fc.event_id) === String(ev.event_id)
+        );
+        return {
+          ...ev,
+          facility_clearances: matchedClearances,
+        };
+      });
+
+      setDeptEvents(enrichedList);
+
       const venueList = Array.isArray(schedulePayload?.venues)
         ? schedulePayload.venues
         : Array.isArray(payload?.venues)
@@ -535,37 +776,70 @@ export default function Publish() {
     } catch (err) {
       setBanner({
         type: 'error',
-        text: `Failed to load events: ${err?.message || 'Unknown error'}`,
+        text: `Failed to load event: ${err?.message || 'Unknown error'}`,
       });
     } finally {
       setLoadingEvents(false);
     }
-  }, [profile?.department_id, schoolYear, semester]);
+  }, [
+    profile?.department_id,
+    schoolYear,
+    officerAssignedSY,
+    semester,
+    targetEventId,
+  ]);
 
   useEffect(() => {
     if (!termsLoaded) return;
     fetchDepartmentEvents();
   }, [termsLoaded, fetchDepartmentEvents]);
 
-  useEffect(() => {
-    if (filteredDeptEvents.length > 0) {
-      setSelectedEventId((prev) => {
-        if (prev && filteredDeptEvents.some((item) => item.event_id === prev)) {
-          return prev;
-        }
-        const approvedFirst = filteredDeptEvents.find((item) =>
-          UNLOCKED_APPROVAL_STATUSES.has(
-            String(item.approval_status || '').trim()
+  const handleSelectExistingTemplate = useCallback(
+    (templateIdVal, templatesList = evaluationTemplates) => {
+      setSelectedTemplateId(templateIdVal);
+      if (!templateIdVal) return;
+
+      const matched = templatesList.find(
+        (t) => String(t.template_id ?? t.id) === String(templateIdVal)
+      );
+      if (!matched) return;
+
+      const rawQs =
+        matched.questions ??
+        matched.evaluation_questions ??
+        matched.items ??
+        [];
+
+      if (Array.isArray(rawQs) && rawQs.length > 0) {
+        setQuestions(
+          mapRawQuestionsToUi(
+            rawQs,
+            `tpl-${matched.template_id ?? matched.id}`
           )
         );
-        return (approvedFirst || filteredDeptEvents[0]).event_id;
-      });
-    } else {
-      setSelectedEventId('');
-    }
-  }, [filteredDeptEvents]);
+      }
+    },
+    [evaluationTemplates]
+  );
 
-  // Populate Setup Form + Linked Venue Whenever Active Event Changes
+  const handleSwitchEvalMode = (nextMode) => {
+    setEvalMode(nextMode);
+    if (nextMode === 'existing') {
+      const targetId =
+        selectedTemplateId ||
+        (evaluationTemplates[0]
+          ? String(
+              evaluationTemplates[0].template_id ?? evaluationTemplates[0].id
+            )
+          : '');
+      if (targetId) {
+        handleSelectExistingTemplate(targetId, evaluationTemplates);
+      }
+    } else if (nextMode === 'new') {
+      setSelectedTemplateId('');
+    }
+  };
+
   useEffect(() => {
     if (!activeEvent) {
       setFinalDescription('');
@@ -574,20 +848,44 @@ export default function Publish() {
       setVenueStartTime('');
       setVenueEndTime('');
       setExistingBannerUrl('');
+      setCutoffDate('');
+      setCutoffTime('23:59');
+      setRequirementType('Optional');
+      setRequiredYearLevel(null);
       setIsPublishedLive(false);
-      setDraftSavedNotice(false);
+      setEvalMode('new');
+      setSelectedTemplateId('');
+      setNewTemplateName('');
       return;
     }
 
-    const cleanDesc = String(activeEvent.description || '')
-      .replace(/\n*\[Modality:\s*(Online|Campus Facility)\]/gi, '')
-      .trim();
-
     const activeClearance = pickActiveClearance(activeEvent);
-    const dbStatus = String(activeEvent.approval_status || '').trim();
+    const dbStatus = resolveEventLifecycleStatus(activeEvent);
     const dbPublished = dbStatus === 'Published';
 
-    setFinalDescription(cleanDesc);
+    const resolvedVenueDate = activeClearance?.event_date
+      ? String(activeClearance.event_date).slice(0, 10)
+      : activeEvent.proposed_event_date
+      ? String(activeEvent.proposed_event_date).slice(0, 10)
+      : activeEvent.event_date
+      ? String(activeEvent.event_date).slice(0, 10)
+      : '';
+
+    const nextReqType =
+      String(activeEvent.requirement_type || '').trim() || 'Optional';
+    const parsedYear = Number(activeEvent.required_year_level);
+    const nextReqYear =
+      nextReqType === 'Year Level Required' &&
+      Number.isInteger(parsedYear) &&
+      parsedYear >= 1
+        ? parsedYear
+        : null;
+
+    setFinalDescription(
+      String(
+        activeEvent.description ?? activeEvent.event_description ?? ''
+      ).trim()
+    );
     setSelectedVenueId(
       activeClearance?.venue_id != null
         ? String(activeClearance.venue_id)
@@ -595,18 +893,16 @@ export default function Publish() {
         ? String(activeEvent.venue_id)
         : ''
     );
-    setVenueEventDate(
-      activeClearance?.event_date
-        ? String(activeClearance.event_date).slice(0, 10)
-        : activeEvent.event_date
-        ? String(activeEvent.event_date).slice(0, 10)
+    setVenueEventDate(resolvedVenueDate);
+    setVenueStartTime(
+      activeClearance?.start_time
+        ? String(activeClearance.start_time).slice(0, 5)
         : ''
     );
-    setVenueStartTime(
-      activeClearance?.start_time ? String(activeClearance.start_time).slice(0, 5) : ''
-    );
     setVenueEndTime(
-      activeClearance?.end_time ? String(activeClearance.end_time).slice(0, 5) : ''
+      activeClearance?.end_time
+        ? String(activeClearance.end_time).slice(0, 5)
+        : ''
     );
 
     setExistingBannerUrl(activeEvent.banner_url || '');
@@ -629,45 +925,106 @@ export default function Publish() {
         ? String(activeEvent.max_registration_limit)
         : ''
     );
-    setRegistrationCutoff(
-      toDatetimeLocalValue(activeEvent.registration_deadline)
+    setCutoffDate(
+      extractCutoffDatePart(
+        activeEvent.registration_deadline,
+        resolvedVenueDate
+      )
     );
+    setCutoffTime(extractCutoffTimePart(activeEvent.registration_deadline));
     setAudienceScope(activeEvent.audience_scope || 'Department Exclusive');
+    setRequirementType(nextReqType);
+    setRequiredYearLevel(nextReqYear);
     setIsPublishedLive(dbPublished);
-    setDraftSavedNotice(false);
 
     let cancelled = false;
 
     const loadRelatedSetup = async () => {
       try {
-        const setup = await callProxy('getEventPublishSetup', {
-          eventId: activeEvent.event_id,
-          templateId: activeEvent.template_id || null,
-          approvalStatus: activeEvent.approval_status,
-        });
+        const [setup, tplRes] = await Promise.all([
+          callProxy('getEventPublishSetup', {
+            eventId: activeEvent.event_id,
+            departmentId: profile?.department_id ?? null,
+            templateId: activeEvent.template_id || null,
+            approvalStatus: dbStatus || activeEvent.approval_status,
+            eventStatus: dbStatus || activeEvent.event_status,
+          }),
+          callProxy('getEvaluationTemplates', {
+            departmentId: profile?.department_id ?? null,
+            department_id: profile?.department_id ?? null,
+          }).catch(() => null),
+        ]);
 
         if (cancelled) return;
+
+        const tplPayload = tplRes?.data ?? tplRes ?? {};
+        const fetchedTemplates = Array.isArray(tplPayload?.templates)
+          ? tplPayload.templates
+          : Array.isArray(setup?.templates)
+          ? setup.templates
+          : [];
+
+        setEvaluationTemplates(fetchedTemplates);
+
+        const setupEvent = setup?.event || {};
+        if (setupEvent.requirement_type) {
+          const sType = String(setupEvent.requirement_type).trim() || 'Optional';
+          const sYearNum = Number(setupEvent.required_year_level);
+          setRequirementType(sType);
+          setRequiredYearLevel(
+            sType === 'Year Level Required' &&
+              Number.isInteger(sYearNum) &&
+              sYearNum >= 1
+              ? sYearNum
+              : null
+          );
+        }
 
         if (setup?.facilityClearance || setup?.clearance) {
           const fc = setup.facilityClearance || setup.clearance;
           if (fc.venue_id != null) setSelectedVenueId(String(fc.venue_id));
-          if (fc.event_date) setVenueEventDate(String(fc.event_date).slice(0, 10));
-          if (fc.start_time) setVenueStartTime(String(fc.start_time).slice(0, 5));
+          if (fc.event_date) {
+            const fcDate = String(fc.event_date).slice(0, 10);
+            setVenueEventDate(fcDate);
+            setCutoffDate((prev) => prev || fcDate);
+          }
+          if (fc.start_time) {
+            setVenueStartTime(String(fc.start_time).slice(0, 5));
+          }
           if (fc.end_time) setVenueEndTime(String(fc.end_time).slice(0, 5));
         }
 
+        const boundTemplateId =
+          setup?.templateId ??
+          setup?.template_id ??
+          setupEvent?.template_id ??
+          activeEvent?.template_id ??
+          '';
+
+        if (
+          boundTemplateId &&
+          fetchedTemplates.some(
+            (t) => String(t.template_id ?? t.id) === String(boundTemplateId)
+          )
+        ) {
+          setEvalMode('existing');
+          setSelectedTemplateId(String(boundTemplateId));
+        } else {
+          setEvalMode('new');
+          setSelectedTemplateId('');
+        }
+
         if (Array.isArray(setup?.questions) && setup.questions.length > 0) {
-          setQuestions(
-            setup.questions.map((q) => ({
-              localId: `db-${q.question_id}`,
-              text: q.question_text,
-              type: dbTypeToUi(q.question_type),
-              required: Boolean(q.is_required),
-              options: normalizeQuestionOptions(
-                q.options ?? q.choices ?? q.question_options
-              ),
-            }))
+          setQuestions(mapRawQuestionsToUi(setup.questions, 'db'));
+        } else if (boundTemplateId) {
+          const matchedTpl = fetchedTemplates.find(
+            (t) => String(t.template_id ?? t.id) === String(boundTemplateId)
           );
+          const tplQs =
+            matchedTpl?.questions ?? matchedTpl?.evaluation_questions ?? [];
+          if (Array.isArray(tplQs) && tplQs.length > 0) {
+            setQuestions(mapRawQuestionsToUi(tplQs, 'tpl'));
+          }
         }
 
         const savedCertMessage =
@@ -702,15 +1059,11 @@ export default function Publish() {
           setLoadedTemplateUrl('');
         }
 
-        if (dbPublished) {
-          setIsPublishedLive(true);
-        } else if (NON_PUBLISHED_DB_STATUSES.has(dbStatus)) {
-          setIsPublishedLive(false);
-        } else if (typeof setup?.isPublished === 'boolean') {
-          setIsPublishedLive(setup.isPublished);
-        } else {
-          setIsPublishedLive(false);
-        }
+        setIsPublishedLive(
+          dbPublished ||
+            Boolean(setup?.isPublished) ||
+            normalizeStatusLower(setupEvent?.event_status) === 'published'
+        );
       } catch {
         setIsPublishedLive(dbPublished);
       }
@@ -721,7 +1074,7 @@ export default function Publish() {
     return () => {
       cancelled = true;
     };
-  }, [activeEvent]);
+  }, [activeEvent, profile?.department_id]);
 
   const applyTextFormat = (formatType) => {
     const el = descTextareaRef.current;
@@ -733,9 +1086,12 @@ export default function Publish() {
     let insertion = selected;
     if (formatType === 'bold') insertion = `**${selected || 'bold text'}**`;
     if (formatType === 'italic') insertion = `*${selected || 'italic text'}*`;
-    if (formatType === 'underline') insertion = `<u>${selected || 'underlined text'}</u>`;
+    if (formatType === 'underline') {
+      insertion = `<u>${selected || 'underlined text'}</u>`;
+    }
     if (formatType === 'list') insertion = `\n• ${selected || 'List item'}`;
-    if (formatType === 'link') insertion = `[${selected || 'Link label'}](https://)`;
+    if (formatType === 'link')
+      insertion = `[${selected || 'Link label'}](https://)`;
 
     const nextValue =
       finalDescription.slice(0, start) + insertion + finalDescription.slice(end);
@@ -745,7 +1101,9 @@ export default function Publish() {
   const handleInsertCertificateToken = (token) => {
     const el = certMessageRef.current;
     if (!el) {
-      setCertificateMessage((prev) => `${prev}${prev.endsWith(' ') ? '' : ' '}${token}`);
+      setCertificateMessage(
+        (prev) => `${prev}${prev.endsWith(' ') ? '' : ' '}${token}`
+      );
       return;
     }
     const start = el.selectionStart ?? certificateMessage.length;
@@ -841,16 +1199,28 @@ export default function Publish() {
   };
 
   const handleAddQuestion = () => {
+    setEvalTab('questions');
     setQuestions((prev) => [
       ...prev,
       {
         localId: `q-${Date.now()}`,
         text: '',
         type: 'Likert scale',
+        choiceMode: 'radio',
         required: true,
         options: ['Option 1', 'Option 2'],
       },
     ]);
+
+    requestAnimationFrame(() => {
+      const container = evalScrollContainerRef.current;
+      if (container) {
+        container.scrollTo({
+          top: container.scrollHeight,
+          behavior: 'smooth',
+        });
+      }
+    });
   };
 
   const handleUpdateQuestion = (index, patch) => {
@@ -968,19 +1338,27 @@ export default function Publish() {
     if (dynamicFields.length <= 1) return;
     setDynamicFields((prev) => {
       const filtered = prev.filter((_, idx) => idx !== idxToRemove);
-      setActiveFieldIdx(Math.max(0, Math.min(activeFieldIdx, filtered.length - 1)));
+      setActiveFieldIdx(
+        Math.max(0, Math.min(activeFieldIdx, filtered.length - 1))
+      );
       return filtered;
     });
   };
 
-  const persistEventSetup = async (publishNow = false) => {
+  const handlePublishEvent = async () => {
     if (!activeEvent || !profile?.user_id) return;
 
-    if (publishNow) {
-      setPublishingEvent(true);
-    } else {
-      setSavingDraft(true);
+    if (!isEventApprovedWithApprovedFacility(activeEvent)) {
+      setBanner({
+        type: 'error',
+        text: isOnlineEventModality(activeEvent)
+          ? 'The online event proposal must be approved before publishing.'
+          : 'Both the event proposal and facility request must be approved before publishing.',
+      });
+      return;
     }
+
+    setPublishingEvent(true);
     setBanner(null);
 
     try {
@@ -1019,6 +1397,7 @@ export default function Publish() {
           return {
             questionText: q.text.trim(),
             questionType: uiTypeToDb(q.type),
+            choiceMode: q.choiceMode === 'checkbox' ? 'checkbox' : 'radio',
             isRequired: Boolean(q.required),
             ...(q.type === 'Multiple choice'
               ? {
@@ -1031,6 +1410,11 @@ export default function Publish() {
           };
         });
 
+      const resolvedTemplateId =
+        evalMode === 'existing' && selectedTemplateId
+          ? Number(selectedTemplateId) || selectedTemplateId
+          : null;
+
       const capNum = parseInt(participantCap, 10);
       const parsedVenueId = selectedVenueId ? Number(selectedVenueId) : null;
       const chosenVenueObj = venues.find(
@@ -1039,20 +1423,45 @@ export default function Publish() {
       const cleanCertificateMessage =
         certificateMessage.trim() || DEFAULT_CERTIFICATE_MESSAGE;
 
-      const nextApprovalStatus =
-        publishNow && activeEvent.approval_status !== 'Completed'
-          ? 'Published'
-          : activeEvent.approval_status;
+      const cleanReqType = String(requirementType || '').trim() || 'Optional';
+      const parsedReqYear = Number(requiredYearLevel);
+      const cleanReqYear =
+        cleanReqType === 'Year Level Required' &&
+        Number.isInteger(parsedReqYear) &&
+        parsedReqYear >= 1
+          ? parsedReqYear
+          : null;
+
+      const combinedCutoffLocal =
+        cutoffDate && cutoffTime
+          ? `${cutoffDate}T${cutoffTime}`
+          : cutoffDate
+          ? `${cutoffDate}T23:59`
+          : '';
+
+      const resolvedPublishSY = normalizeSchoolYear(
+        schoolYear || officerAssignedSY
+      );
 
       await callProxy('saveEventPublishSetup', {
         eventId: activeEvent.event_id,
         eventTitle: activeEvent.title,
-        existingTemplateId: activeEvent.template_id || null,
-        publishNow,
-        approvalStatus: nextApprovalStatus,
-        approval_status: nextApprovalStatus,
-        schoolYear: normalizeSchoolYear(schoolYear),
-        semester,
+        modality: activeEvent.modality || null,
+        evaluationMode: evalMode,
+        templateId: resolvedTemplateId,
+        template_id: resolvedTemplateId,
+        existingTemplateId: resolvedTemplateId,
+        createNewTemplate: evalMode === 'new',
+        newTemplateName:
+          evalMode === 'new'
+            ? newTemplateName.trim() || `${activeEvent.title} Evaluation`
+            : null,
+        publishNow: true,
+        eventStatus: 'Published',
+        event_status: 'Published',
+        approvalStatus: activeEvent.approval_status || 'Approved',
+        schoolYear: resolvedPublishSY,
+        semester: normalizeSemester(semester),
         description: finalDescription.trim(),
         bannerUrl: finalBannerUrl,
         venueId: parsedVenueId,
@@ -1065,9 +1474,13 @@ export default function Publish() {
         endTime: venueEndTime || null,
         end_time: venueEndTime || null,
         audienceScope,
+        requirementType: cleanReqType,
+        requirement_type: cleanReqType,
+        requiredYearLevel: cleanReqYear,
+        required_year_level: cleanReqYear,
         maxRegistrationLimit: Number.isNaN(capNum) ? null : capNum,
-        registrationDeadline: registrationCutoff
-          ? new Date(registrationCutoff).toISOString()
+        registrationDeadline: combinedCutoffLocal
+          ? new Date(combinedCutoffLocal).toISOString()
           : null,
         questions: validQuestions,
         certificateMessage: cleanCertificateMessage,
@@ -1093,29 +1506,20 @@ export default function Publish() {
       setTemplatePath(finalCertTemplatePath);
       setLoadedTemplateUrl(finalCertTemplatePath);
       setCertificateMessage(cleanCertificateMessage);
-      setDraftSavedNotice(true);
+      setIsPublishedLive(true);
 
-      if (publishNow) {
-        setIsPublishedLive(true);
-        setBanner({
-          type: 'success',
-          text: `${activeEvent.title} (${activeEvent.event_id}) is now live on the student portal!`,
-        });
-      } else {
-        setBanner({
-          type: 'success',
-          text: 'Draft changes, venue, banner, and certificate layout saved successfully.',
-        });
-      }
+      setBanner({
+        type: 'success',
+        text: `${activeEvent.title} (${activeEvent.event_id}) is now live on the student portal!`,
+      });
 
       await fetchDepartmentEvents();
     } catch (err) {
       setBanner({
         type: 'error',
-        text: `Failed to save event setup: ${err?.message || 'Unknown error'}`,
+        text: `Failed to publish event: ${err?.message || 'Unknown error'}`,
       });
     } finally {
-      setSavingDraft(false);
       setPublishingEvent(false);
     }
   };
@@ -1125,6 +1529,9 @@ export default function Publish() {
     if (!activeEvent) return 'TBD';
     const clearance = pickActiveClearance(activeEvent);
     if (clearance?.event_date) return formatDateDisplay(clearance.event_date);
+    if (activeEvent.proposed_event_date) {
+      return formatDateDisplay(activeEvent.proposed_event_date);
+    }
     if (activeEvent.registration_deadline) {
       return formatDateDisplay(activeEvent.registration_deadline);
     }
@@ -1132,26 +1539,41 @@ export default function Publish() {
   }, [activeEvent, venueEventDate]);
 
   const resolvedVenueLabel = useMemo(() => {
+    if (isOnlineEvent && !selectedVenueId) {
+      return 'Online / No Facility Required';
+    }
     const matched = venues.find(
       (v) => Number(v.venue_id) === Number(selectedVenueId)
     );
     if (matched?.venue_name) return matched.venue_name;
     const clearance = pickActiveClearance(activeEvent);
-    return clearance?.venues?.venue_name || 'No venue assigned';
-  }, [venues, selectedVenueId, activeEvent]);
+    return (
+      clearance?.venues?.venue_name ||
+      (isOnlineEvent ? 'Online / No Facility Required' : 'No venue assigned')
+    );
+  }, [venues, selectedVenueId, activeEvent, isOnlineEvent]);
 
   const headerSelectors = (
-    <div className="flex items-center gap-6">
+    <div className="flex items-center gap-5 rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] px-3.5 py-1.5">
       <div>
-        <p className="text-[10px] font-medium text-gray-400 leading-none">
-          School Year
-        </p>
+        <label
+          htmlFor="publish-sy-select"
+          className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
+        >
+          Academic Year
+        </label>
         <select
+          id="publish-sy-select"
           value={normalizeSchoolYear(schoolYear)}
           onChange={(e) => handleSchoolYearChange(e.target.value)}
-          className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+          disabled={Boolean(officerAssignedSY)}
+          className={`text-xs font-bold text-gray-900 bg-transparent focus:outline-none mt-1 pr-2 ${
+            officerAssignedSY
+              ? 'cursor-not-allowed opacity-90'
+              : 'cursor-pointer'
+          }`}
         >
-          <option value="">All School Years</option>
+          {!officerAssignedSY && <option value="">All Academic Years</option>}
           {combinedSchoolYearOptions.map((sy) => (
             <option key={sy} value={sy}>
               {formatDisplaySY(sy)}
@@ -1160,13 +1582,17 @@ export default function Publish() {
         </select>
       </div>
 
-      <div className="h-6 w-px bg-gray-200" />
+      <div className="h-6 w-px bg-[#C6DFCF]" />
 
       <div>
-        <p className="text-[10px] font-medium text-gray-400 leading-none">
+        <label
+          htmlFor="publish-sem-select"
+          className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
+        >
           Semester
-        </p>
+        </label>
         <select
+          id="publish-sem-select"
           value={semester}
           onChange={(e) => handleSemesterChange(e.target.value)}
           className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
@@ -1191,32 +1617,51 @@ export default function Publish() {
     >
       <div className="space-y-6">
         {/* PAGE HEADER */}
-        <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
-          <div className="space-y-2">
-            <p className="text-[11px] font-bold tracking-wider uppercase text-[#1D4B2C]">
-              {departmentName}
-            </p>
+        <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 rounded-2xl border border-[#DCE8E0] bg-gradient-to-r from-[#F7FAF8] via-white to-white p-5 sm:p-6 shadow-2xs">
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-3 flex-wrap">
+              <button
+                type="button"
+                onClick={handleBackToEvents}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[#DCE8E0] bg-white hover:bg-[#F2F7F4] text-xs font-semibold text-[#1D4B2C] transition-colors cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Back to Events</span>
+              </button>
+
+              <div className="inline-flex items-center gap-2">
+                <span className="h-2 w-2 rounded-full bg-[#1D4B2C]" />
+                <p className="text-[11px] font-bold tracking-wider uppercase text-[#1D4B2C]">
+                  {departmentName}
+                </p>
+              </div>
+            </div>
+
             <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900">
               Publish &amp; Event Setup
             </h1>
             <p className="text-xs text-gray-500">
-              Finalize your event details, venue, registration, evaluation, and certificate before publishing.
+              Showing only the specific event selected from the events table for publishing and setup.
             </p>
 
             {activeEvent && (
-              <div className="pt-1">
-                {isApprovedByAdviser ? (
-                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-semibold">
+              <div className="pt-1.5">
+                {isEligibleToPublish ? (
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#F2F7F4] border border-[#DCE8E0] text-[#1D4B2C] text-[11px] font-semibold">
                     <CheckCircle2 className="w-3.5 h-3.5" />
                     <span>
-                      Unlocked — {activeEvent.approval_status} 
+                      {isPublishedLive
+                        ? 'Ongoing Event — Live on Student Portal'
+                        : isOnlineEvent
+                        ? 'Ready to Publish — Online Event Approved'
+                        : 'Ready to Publish — Event & Facility Approved'}
                     </span>
                   </span>
                 ) : (
-                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#FBF4E4] text-[#8A5D10] border border-[#F1E1BE] text-[11px] font-semibold">
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FBF4E4] text-[#8A5D10] border border-[#F1E1BE] text-[11px] font-semibold">
                     <Lock className="w-3.5 h-3.5" />
                     <span>
-                      Locked ({activeEvent.approval_status}) — Adviser approval required before publishing
+                      Locked — Approved event and facility clearance required
                     </span>
                   </span>
                 )}
@@ -1224,38 +1669,26 @@ export default function Publish() {
             )}
           </div>
 
-          {/* Top Action Buttons */}
-          <div className="flex flex-col items-start md:items-end gap-1.5 shrink-0">
-            <div className="flex items-center gap-2.5">
-              <button
-                type="button"
-                disabled={!activeEvent || savingDraft}
-                onClick={() => persistEventSetup(false)}
-                className="px-4 py-2.5 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-xs font-semibold text-gray-700 shadow-2xs transition-colors disabled:opacity-40"
-              >
-                {savingDraft ? 'Saving...' : 'Save draft'}
-              </button>
-
-              <button
-                type="button"
-                disabled={!activeEvent || !isApprovedByAdviser || publishingEvent}
-                onClick={() => persistEventSetup(true)}
-                className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold transition-colors disabled:opacity-40"
-              >
-                <span>
-                  {publishingEvent
-                    ? 'Publishing...'
-                    : isPublishedLive
-                    ? 'Update Published Event'
-                    : 'Publish Event'}
-                </span>
-                <ArrowUpRight className="w-3.5 h-3.5" />
-              </button>
-            </div>
+          <div className="flex flex-col items-start lg:items-end gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={!activeEvent || !isEligibleToPublish || publishingEvent}
+              onClick={handlePublishEvent}
+              className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold transition-colors disabled:opacity-40 cursor-pointer"
+            >
+              <span>
+                {publishingEvent
+                  ? 'Publishing...'
+                  : isPublishedLive
+                  ? 'Update Published Event'
+                  : 'Publish Event'}
+              </span>
+              <ArrowUpRight className="w-3.5 h-3.5" />
+            </button>
 
             <span className="text-[11px] text-gray-400">
               {isPublishedLive
-                ? 'Live on the student portal'
+                ? 'Ongoing / live on the student portal'
                 : 'Not yet live on the student portal'}
             </span>
           </div>
@@ -1263,10 +1696,10 @@ export default function Publish() {
 
         {banner && (
           <div
-            className={`p-3.5 rounded-2xl border text-xs font-medium flex items-center gap-2.5 ${
+            className={`p-3.5 rounded-xl border text-xs font-medium flex items-center gap-2.5 ${
               banner.type === 'error'
                 ? 'bg-red-50 border-red-200 text-red-700'
-                : 'bg-[#E1EFE6]/80 border-[#C6DFCF] text-[#1D4B2C]'
+                : 'bg-[#F2F7F4] border-[#C6DFCF] text-[#1D4B2C]'
             }`}
           >
             <CheckCircle2 className="w-4 h-4 shrink-0" />
@@ -1277,37 +1710,35 @@ export default function Publish() {
         {/* SELECTED EVENT SUMMARY BAR */}
         <div className="rounded-2xl border border-gray-200/90 bg-white px-5 py-4 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="min-w-0 flex-1">
-            {loadingEvents ? (
-              <p className="text-xs text-gray-400">Loading department events...</p>
-            ) : !activeEvent ? (
-              <p className="text-xs text-gray-500">
-                No department events found for the selected term. Create an event request first to configure publishing setup.
+            {loadingEvents && !activeEvent ? (
+              <p className="text-xs text-gray-400">
+                Loading selected event details...
               </p>
+            ) : !activeEvent ? (
+              <div className="flex items-center gap-2.5 text-xs text-amber-800">
+                <AlertCircle className="w-4 h-4 shrink-0 text-amber-700" />
+                <span>
+                  No specific event was passed. Click <strong>Publish</strong> on a row in the events table to load that event here.
+                </span>
+              </div>
             ) : (
               <div className="space-y-1">
-                <div className="flex items-center gap-3 flex-wrap">
+                <div className="flex items-center gap-2.5 flex-wrap">
                   <h2 className="text-sm font-bold text-gray-900">
                     {activeEvent.title}
                   </h2>
 
-                  {filteredDeptEvents.length > 1 && (
-                    <select
-                      value={selectedEventId}
-                      onChange={(e) => setSelectedEventId(e.target.value)}
-                      className="px-2.5 py-1 rounded-lg border border-gray-200 bg-[#FAFDFB] text-[11px] font-semibold text-gray-700 focus:outline-none focus:border-[#1D4B2C]"
-                    >
-                      {filteredDeptEvents.map((ev) => (
-                        <option key={ev.event_id} value={ev.event_id}>
-                          Switch: {ev.event_id} · {ev.title} ({ev.approval_status})
-                        </option>
-                      ))}
-                    </select>
-                  )}
+                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-[#F2F7F4] border border-[#DCE8E0] text-[#1D4B2C] text-[10px] font-bold">
+                    {activeRequirementSummary}
+                  </span>
                 </div>
 
                 <p className="text-[11px] text-gray-400">
-                  {activeEvent.event_id} · Status: {activeEvent.approval_status} ·{' '}
-                  {resolvedVenueLabel} · {departmentName}
+                  {activeEvent.event_id} · {activeRequirementSummary} · Status:{' '}
+                  {isPublishedLive
+                    ? 'Ongoing (Published)'
+                    : 'To Be Published (Approved)'}{' '}
+                  · {resolvedVenueLabel} · {departmentName}
                 </p>
               </div>
             )}
@@ -1319,20 +1750,20 @@ export default function Publish() {
                 <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
                   EVENT DATE
                 </p>
-                <p className="text-xs font-bold text-gray-900 mt-0.5">
+                <p className="text-xs font-bold text-gray-900 mt-0.5 tabular-nums">
                   {resolvedEventDate}
                 </p>
               </div>
 
               {isPublishedLive ? (
-                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-semibold">
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#F2F7F4] border border-[#DCE8E0] text-[#1D4B2C] text-[11px] font-semibold">
                   <span className="w-1.5 h-1.5 rounded-full bg-[#1D4B2C]" />
-                  <span>Published</span>
+                  <span>Ongoing</span>
                 </span>
               ) : (
-                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-gray-100 text-gray-600 text-[11px] font-semibold">
-                  <span className="w-1.5 h-1.5 rounded-full bg-gray-400" />
-                  <span>{activeEvent.approval_status || 'Unpublished'}</span>
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-semibold">
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                  <span>To Be Published</span>
                 </span>
               )}
             </div>
@@ -1340,10 +1771,10 @@ export default function Publish() {
         </div>
 
         {/* 2x2 SETUP CARDS GRID */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
           {/* CARD 01: EVENT DETAILS, VENUE & MATERIALS */}
-          <section className="rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs space-y-5">
-            <div className="flex items-start gap-3">
+          <section className="h-full flex flex-col rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-4">
+            <div className="flex items-start gap-3 pb-3.5 border-b border-gray-100">
               <span className="px-2 py-1 rounded-md bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-bold shrink-0">
                 01
               </span>
@@ -1352,27 +1783,28 @@ export default function Publish() {
                   Event Details &amp; Materials
                 </h3>
                 <p className="text-xs text-gray-500 mt-0.5">
-                  Edit the venue, schedule details, description, and banner students will see.
+                  Review the approved venue and schedule, and customize the description and banner students will see.
                 </p>
               </div>
             </div>
 
-            {/* Venue & Schedule Editor */}
-            <div className="rounded-2xl border border-[#C6DFCF]/80 bg-[#FAFDFB] p-4 space-y-3">
+            <div className="rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] p-3.5 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <label className="inline-flex items-center gap-1.5 text-xs font-bold text-gray-800">
                   <MapPin className="w-3.5 h-3.5 text-[#1D4B2C]" />
                   <span>Event Venue</span>
                 </label>
-                <span className="text-[11px] text-gray-400">
-                  {resolvedVenueLabel}
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-gray-400">
+                  <Lock className="w-3 h-3" />
+                  <span>Locked</span>
                 </span>
               </div>
 
               <select
                 value={selectedVenueId}
-                onChange={(e) => setSelectedVenueId(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 text-xs font-semibold text-gray-900 bg-white focus:outline-none focus:border-[#1D4B2C]"
+                disabled
+                aria-readonly="true"
+                className="w-full px-3.5 py-2 rounded-xl border border-gray-200 text-xs font-semibold text-gray-700 bg-gray-100/80 cursor-not-allowed"
               >
                 <option value="">No campus venue / Online</option>
                 {venues.map((v) => (
@@ -1383,7 +1815,7 @@ export default function Publish() {
                 ))}
               </select>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 <div>
                   <label className="block text-[11px] font-semibold text-gray-600 mb-1">
                     Venue Date
@@ -1391,8 +1823,9 @@ export default function Publish() {
                   <input
                     type="date"
                     value={venueEventDate}
-                    onChange={(e) => setVenueEventDate(e.target.value)}
-                    className="w-full px-2.5 py-2 rounded-xl border border-gray-200 text-xs font-medium text-gray-900 bg-white focus:outline-none focus:border-[#1D4B2C]"
+                    disabled
+                    readOnly
+                    className="w-full px-2.5 py-1.5 rounded-xl border border-gray-200 text-xs font-medium text-gray-700 bg-gray-100/80 cursor-not-allowed"
                   />
                 </div>
 
@@ -1403,8 +1836,9 @@ export default function Publish() {
                   <input
                     type="time"
                     value={venueStartTime}
-                    onChange={(e) => setVenueStartTime(e.target.value)}
-                    className="w-full px-2.5 py-2 rounded-xl border border-gray-200 text-xs font-medium text-gray-900 bg-white focus:outline-none focus:border-[#1D4B2C]"
+                    disabled
+                    readOnly
+                    className="w-full px-2.5 py-1.5 rounded-xl border border-gray-200 text-xs font-medium text-gray-700 bg-gray-100/80 cursor-not-allowed"
                   />
                 </div>
 
@@ -1415,24 +1849,24 @@ export default function Publish() {
                   <input
                     type="time"
                     value={venueEndTime}
-                    onChange={(e) => setVenueEndTime(e.target.value)}
-                    className="w-full px-2.5 py-2 rounded-xl border border-gray-200 text-xs font-medium text-gray-900 bg-white focus:outline-none focus:border-[#1D4B2C]"
+                    disabled
+                    readOnly
+                    className="w-full px-2.5 py-1.5 rounded-xl border border-gray-200 text-xs font-medium text-gray-700 bg-gray-100/80 cursor-not-allowed"
                   />
                 </div>
               </div>
             </div>
 
-            {/* Final Event Description with Toolbar */}
             <div>
               <label className="block text-xs font-semibold text-gray-800 mb-1.5">
                 Final event description
               </label>
               <div className="rounded-xl border border-gray-200 overflow-hidden focus-within:border-[#1D4B2C] focus-within:ring-2 focus-within:ring-[#1D4B2C]/15">
-                <div className="flex items-center gap-1 px-3 py-2 bg-[#FAFDFB] border-b border-gray-100 text-gray-600">
+                <div className="flex items-center gap-1 px-3 py-1.5 bg-[#FAFDFB] border-b border-gray-100 text-gray-600">
                   <button
                     type="button"
                     onClick={() => applyTextFormat('bold')}
-                    className="p-1.5 rounded hover:bg-gray-200/60"
+                    className="p-1.5 rounded hover:bg-gray-200/60 cursor-pointer"
                     title="Bold"
                   >
                     <Bold className="w-3.5 h-3.5" />
@@ -1440,7 +1874,7 @@ export default function Publish() {
                   <button
                     type="button"
                     onClick={() => applyTextFormat('italic')}
-                    className="p-1.5 rounded hover:bg-gray-200/60"
+                    className="p-1.5 rounded hover:bg-gray-200/60 cursor-pointer"
                     title="Italic"
                   >
                     <Italic className="w-3.5 h-3.5" />
@@ -1448,7 +1882,7 @@ export default function Publish() {
                   <button
                     type="button"
                     onClick={() => applyTextFormat('underline')}
-                    className="p-1.5 rounded hover:bg-gray-200/60"
+                    className="p-1.5 rounded hover:bg-gray-200/60 cursor-pointer"
                     title="Underline"
                   >
                     <Underline className="w-3.5 h-3.5" />
@@ -1457,7 +1891,7 @@ export default function Publish() {
                   <button
                     type="button"
                     onClick={() => applyTextFormat('list')}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded hover:bg-gray-200/60 text-[11px] font-medium"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded hover:bg-gray-200/60 text-[11px] font-medium cursor-pointer"
                   >
                     <List className="w-3 h-3" />
                     <span>List</span>
@@ -1465,7 +1899,7 @@ export default function Publish() {
                   <button
                     type="button"
                     onClick={() => applyTextFormat('link')}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded hover:bg-gray-200/60 text-[11px] font-medium"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded hover:bg-gray-200/60 text-[11px] font-medium cursor-pointer"
                   >
                     <Link2 className="w-3 h-3" />
                     <span>Link</span>
@@ -1474,23 +1908,22 @@ export default function Publish() {
 
                 <textarea
                   ref={descTextareaRef}
-                  rows={4}
+                  rows={3}
                   value={finalDescription}
                   onChange={(e) => setFinalDescription(e.target.value)}
                   placeholder="Write the final student-facing description for your event..."
-                  className="w-full p-3.5 text-xs text-gray-800 leading-relaxed focus:outline-none resize-y"
+                  className="w-full p-3 bg-[#FAFDFB] focus:bg-white text-xs text-gray-800 leading-relaxed focus:outline-none resize-y min-h-[76px]"
                 />
               </div>
             </div>
 
-            {/* Promotional Graphics / Event Banner Dropzone */}
-            <div className="space-y-2.5">
+            <div className="space-y-2 mt-auto">
               <label className="block text-xs font-semibold text-gray-800">
                 Promotional graphics / event banner
               </label>
 
               {existingBannerUrl && posterFiles.length === 0 && (
-                <div className="rounded-xl border border-[#C6DFCF] bg-[#F7FAF8] p-2.5 flex items-center justify-between gap-3">
+                <div className="rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] p-2.5 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5 min-w-0">
                     {/\.(png|jpe?g|webp)$/i.test(existingBannerUrl) ? (
                       <img
@@ -1520,7 +1953,7 @@ export default function Publish() {
                   <button
                     type="button"
                     onClick={() => setExistingBannerUrl('')}
-                    className="text-gray-400 hover:text-red-600 p-1 shrink-0"
+                    className="text-gray-400 hover:text-red-600 p-1 shrink-0 cursor-pointer"
                     title="Remove saved banner"
                   >
                     <X className="w-3.5 h-3.5" />
@@ -1540,7 +1973,7 @@ export default function Publish() {
                   handlePosterFiles(e.dataTransfer.files);
                 }}
                 onClick={() => posterInputRef.current?.click()}
-                className={`rounded-2xl border-2 border-dashed px-5 py-6 flex items-center justify-center gap-3.5 cursor-pointer transition-colors ${
+                className={`rounded-xl border-2 border-dashed px-4 py-4 flex items-center justify-center gap-3.5 cursor-pointer transition-colors ${
                   isDraggingPoster
                     ? 'border-[#1D4B2C] bg-[#E1EFE6]/50'
                     : 'border-[#C6DFCF] bg-[#F7FAF8] hover:border-[#1D4B2C]'
@@ -1599,7 +2032,7 @@ export default function Publish() {
                             return prev.filter((_, i) => i !== idx);
                           })
                         }
-                        className="text-gray-400 hover:text-red-600 p-1"
+                        className="text-gray-400 hover:text-red-600 p-1 cursor-pointer"
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>
@@ -1611,8 +2044,8 @@ export default function Publish() {
           </section>
 
           {/* CARD 02: REGISTRATION SETUP */}
-          <section className="rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs space-y-5">
-            <div className="flex items-start gap-3">
+          <section className="h-full flex flex-col rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-5">
+            <div className="flex items-start gap-3 pb-3.5 border-b border-gray-100">
               <span className="px-2 py-1 rounded-md bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-bold shrink-0">
                 02
               </span>
@@ -1621,69 +2054,129 @@ export default function Publish() {
                   Registration Setup
                 </h3>
                 <p className="text-xs text-gray-500 mt-0.5">
-                  Confirm who can register and when registration closes.
+                  Confirm participant capacity, registration cutoff time, and audience visibility.
                 </p>
               </div>
             </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-gray-800 mb-1.5">
-                Participant Cap
-              </label>
-              <div className="flex items-center gap-3">
-                <input
-                  type="number"
-                  min="1"
-                  value={participantCap}
-                  onChange={(e) => setParticipantCap(e.target.value)}
-                  placeholder="100"
-                  className="w-32 px-3.5 py-2.5 rounded-xl border border-gray-200 text-xs font-semibold text-gray-900 focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
-                />
-                <span className="text-[11px] text-gray-400">
-                  Maximum number of registrants.
-                </span>
+            <div className="space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-gray-800 mb-1.5">
+                  Participant Cap
+                </label>
+                <div className="flex items-center gap-3">
+                  <input
+                    type="number"
+                    min="1"
+                    value={participantCap}
+                    onChange={(e) => setParticipantCap(e.target.value)}
+                    placeholder="100"
+                    className="w-32 px-3.5 py-2.5 rounded-xl border border-gray-200 bg-[#FAFDFB] focus:bg-white text-xs font-semibold text-gray-900 focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
+                  />
+                  <span className="text-[11px] text-gray-400">
+                    Maximum number of registrants.
+                  </span>
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label className="block text-xs font-semibold text-gray-800">
+                    Registration Cutoff Time
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <input
+                    type="date"
+                    value={cutoffDate}
+                    disabled
+                    readOnly
+                    aria-readonly="true"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 bg-gray-100/80 text-xs font-medium text-gray-600 cursor-not-allowed"
+                  />
+                  <input
+                    type="time"
+                    value={cutoffTime}
+                    onChange={(e) => setCutoffTime(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 bg-[#FAFDFB] focus:bg-white text-xs font-semibold text-gray-900 focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label className="block text-xs font-semibold text-gray-800">
+                    Audience Visibility
+                  </label>
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-gray-400">
+                    <Lock className="w-3 h-3" />
+                    <span>Locked</span>
+                  </span>
+                </div>
+                <select
+                  value={audienceScope}
+                  disabled
+                  aria-readonly="true"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 bg-gray-100/80 text-xs font-medium text-gray-700 cursor-not-allowed"
+                >
+                  <option value="Department Exclusive">
+                    Department-only · {departmentCode} students
+                  </option>
+                  <option value="Department Only">
+                    Department-only · {departmentCode} students
+                  </option>
+                  <option value="Open to All DWCC">
+                    Campus-wide · Open to all DWCC students
+                  </option>
+                </select>
+                <p className="text-[11px] text-gray-400 mt-1.5">
+                  {audienceScope === 'Department Exclusive' ||
+                  audienceScope === 'Department Only'
+                    ? 'Only students in your department can view and register.'
+                    : 'All enrolled DWCC students across departments can view and register.'}
+                </p>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label className="block text-xs font-semibold text-gray-800">
+                    Attendance Requirement
+                  </label>
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-gray-400">
+                    <Lock className="w-3 h-3" />
+                    <span>Locked</span>
+                  </span>
+                </div>
+                <div className="px-3.5 py-2.5 rounded-xl border border-gray-200 bg-gray-100/80 text-xs font-semibold text-gray-700">
+                  {activeRequirementSummary}
+                </div>
+                <p className="text-[11px] text-gray-400 mt-1.5">
+                  {requirementType === 'Optional' &&
+                    'Optional attendance for eligible students.'}
+                  {requirementType === 'Department Required' &&
+                    `Mandatory for students under ${departmentName}.`}
+                  {requirementType === 'Year Level Required' &&
+                    `Mandatory for ${
+                      requiredYearLevel || '—'
+                    } Year students under ${departmentName}.`}
+                </p>
               </div>
             </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-gray-800 mb-1.5">
-                Registration Cutoff Date
-              </label>
-              <input
-                type="datetime-local"
-                value={registrationCutoff}
-                onChange={(e) => setRegistrationCutoff(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 text-xs font-medium text-gray-900 focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-gray-800 mb-1.5">
-                Audience Visibility
-              </label>
-              <select
-                value={audienceScope}
-                onChange={(e) => setAudienceScope(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 text-xs font-medium text-gray-900 bg-white focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
-              >
-                <option value="Department Exclusive">
-                  Department-only · {departmentCode} students
-                </option>
-                <option value="Open to All DWCC">
-                  Campus-wide · Open to all DWCC students
-                </option>
-              </select>
-              <p className="text-[11px] text-gray-400 mt-1.5">
-                {audienceScope === 'Department Exclusive'
-                  ? 'Only students in your department can view and register.'
-                  : 'All enrolled DWCC students across departments can view and register.'}
+            <div className="mt-auto rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] p-3.5 space-y-1">
+              <p className="text-[11px] font-bold text-gray-800">
+                Registration &amp; Eligibility Summary
+              </p>
+              <p className="text-[11px] text-gray-500 leading-relaxed">
+                Students are verified against the active department semester masterlist ({activeRequirementSummary}) upon registration and RFID check-in.
               </p>
             </div>
           </section>
 
-          {/* CARD 03: EVALUATION BUILDER */}
-          <section className="rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs space-y-4">
-            <div className="flex items-start gap-3">
+          {/* CARD 03: SCROLLABLE EVALUATION BUILDER */}
+          <section className="h-full flex flex-col rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-3.5 min-w-0">
+            <div className="flex items-start gap-3 pb-3.5 border-b border-gray-100">
               <span className="px-2 py-1 rounded-md bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-bold shrink-0">
                 03
               </span>
@@ -1692,16 +2185,110 @@ export default function Publish() {
                   Evaluation Builder
                 </h3>
                 <p className="text-xs text-gray-500 mt-0.5">
-                  Create the feedback form participants complete after the event.
+                  Pick an existing evaluation template or create a new one for participants after the event.
                 </p>
               </div>
+            </div>
+
+            {/* Choice: Pick an Existing Template or Create a New One */}
+            <div className="rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] p-3 space-y-2.5">
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleSwitchEvalMode('existing')}
+                  className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                    evalMode === 'existing'
+                      ? 'bg-[#1D4B2C] text-white border-[#1D4B2C]'
+                      : 'bg-white text-gray-700 border-gray-200 hover:border-[#1D4B2C]'
+                  }`}
+                >
+                  <LayoutTemplate className="w-3.5 h-3.5" />
+                  <span>Use Existing Template</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleSwitchEvalMode('new')}
+                  className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                    evalMode === 'new'
+                      ? 'bg-[#1D4B2C] text-white border-[#1D4B2C]'
+                      : 'bg-white text-gray-700 border-gray-200 hover:border-[#1D4B2C]'
+                  }`}
+                >
+                  <FilePlus2 className="w-3.5 h-3.5" />
+                  <span>Create New Template</span>
+                </button>
+              </div>
+
+              {evalMode === 'existing' ? (
+                <div>
+                  <label
+                    htmlFor="existing-eval-template-select"
+                    className="block text-[11px] font-semibold text-gray-700 mb-1"
+                  >
+                    Select saved evaluation template
+                  </label>
+                  <select
+                    id="existing-eval-template-select"
+                    value={selectedTemplateId}
+                    onChange={(e) => handleSelectExistingTemplate(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-gray-200 bg-white text-xs font-semibold text-gray-900 focus:outline-none focus:border-[#1D4B2C] cursor-pointer"
+                  >
+                    <option value="">
+                      {evaluationTemplates.length > 0
+                        ? 'Choose a template...'
+                        : 'No saved templates found — switch to Create New Template'}
+                    </option>
+                    {evaluationTemplates.map((tpl) => {
+                      const idVal = String(tpl.template_id ?? tpl.id);
+                      const label =
+                        tpl.template_name ||
+                        tpl.title ||
+                        tpl.name ||
+                        `Template #${idVal}`;
+                      const qCount = Array.isArray(
+                        tpl.questions ?? tpl.evaluation_questions
+                      )
+                        ? (tpl.questions ?? tpl.evaluation_questions).length
+                        : null;
+                      return (
+                        <option key={idVal} value={idVal}>
+                          {label}
+                          {qCount != null ? ` (${qCount} questions)` : ''}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+              ) : (
+                <div>
+                  <label
+                    htmlFor="new-eval-template-name"
+                    className="block text-[11px] font-semibold text-gray-700 mb-1"
+                  >
+                    New evaluation template name (optional)
+                  </label>
+                  <input
+                    id="new-eval-template-name"
+                    type="text"
+                    value={newTemplateName}
+                    onChange={(e) => setNewTemplateName(e.target.value)}
+                    placeholder={
+                      activeEvent?.title
+                        ? `${activeEvent.title} Evaluation`
+                        : 'e.g., Seminar Post-Event Evaluation'
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-gray-200 bg-white text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C]"
+                  />
+                </div>
+              )}
             </div>
 
             <div className="flex items-center border-b border-gray-100">
               <button
                 type="button"
                 onClick={() => setEvalTab('questions')}
-                className={`flex-1 py-2 text-xs font-bold border-b-2 transition-colors ${
+                className={`flex-1 py-2 text-xs font-bold border-b-2 transition-colors cursor-pointer ${
                   evalTab === 'questions'
                     ? 'border-[#1D4B2C] text-[#1D4B2C]'
                     : 'border-transparent text-gray-400 hover:text-gray-700'
@@ -1712,7 +2299,7 @@ export default function Publish() {
               <button
                 type="button"
                 onClick={() => setEvalTab('preview')}
-                className={`flex-1 py-2 text-xs font-bold border-b-2 transition-colors ${
+                className={`flex-1 py-2 text-xs font-bold border-b-2 transition-colors cursor-pointer ${
                   evalTab === 'preview'
                     ? 'border-[#1D4B2C] text-[#1D4B2C]'
                     : 'border-transparent text-gray-400 hover:text-gray-700'
@@ -1723,164 +2310,217 @@ export default function Publish() {
             </div>
 
             {evalTab === 'questions' ? (
-              <div className="space-y-3">
-                {questions.map((q, idx) => {
-                  const isRequired = Boolean(q.required);
-                  const choiceOptions = normalizeQuestionOptions(q.options);
+              <div className="flex-1 flex flex-col min-h-0 space-y-2.5">
+                <div
+                  ref={evalScrollContainerRef}
+                  className="max-h-[430px] overflow-y-auto pr-1.5 space-y-3 scrollbar-thin"
+                >
+                  {questions.map((q, idx) => {
+                    const isRequired = Boolean(q.required);
+                    const choiceOptions = normalizeQuestionOptions(q.options);
 
-                  return (
-                    <div
-                      key={q.localId}
-                      className={`rounded-2xl border p-4 space-y-3 ${
-                        idx === 0
-                          ? 'border-[#9CC3AA] bg-[#FAFDFB]'
-                          : 'border-gray-200/90 bg-white'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 text-xs font-bold text-gray-700">
-                          <GripVertical className="w-3.5 h-3.5 text-gray-300" />
-                          <span>Question {idx + 1}</span>
-                        </div>
-
-                        <div className="flex items-center gap-1.5">
-                          <select
-                            value={q.type}
-                            onChange={(e) =>
-                              handleUpdateQuestion(idx, { type: e.target.value })
-                            }
-                            className="px-2.5 py-1 rounded-lg border border-gray-200 bg-white text-[11px] font-semibold text-gray-700 focus:outline-none focus:border-[#1D4B2C]"
-                          >
-                            <option value="Likert scale">Likert scale</option>
-                            <option value="Multiple choice">Multiple choice</option>
-                            <option value="Open ended">Open ended</option>
-                          </select>
-
-                          <button
-                            type="button"
-                            disabled={idx === 0}
-                            onClick={() => handleMoveQuestion(idx, -1)}
-                            className="p-1 rounded-lg border border-gray-200 text-gray-500 hover:bg-gray-50 disabled:opacity-30"
-                            title="Move up"
-                          >
-                            <ArrowUp className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={idx === questions.length - 1}
-                            onClick={() => handleMoveQuestion(idx, 1)}
-                            className="p-1 rounded-lg border border-gray-200 text-gray-500 hover:bg-gray-50 disabled:opacity-30"
-                            title="Move down"
-                          >
-                            <ArrowDown className="w-3 h-3" />
-                          </button>
-                          {questions.length > 1 && (
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveQuestion(idx)}
-                              className="p-1 rounded-lg border border-gray-200 text-gray-400 hover:text-red-600 hover:bg-red-50"
-                              title="Delete question"
-                            >
-                              <Trash2 className="w-3 h-3" />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-
-                      <input
-                        type="text"
-                        value={q.text}
-                        onChange={(e) =>
-                          handleUpdateQuestion(idx, { text: e.target.value })
-                        }
-                        placeholder="Enter your evaluation question..."
-                        className="w-full px-3.5 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 bg-white focus:outline-none focus:border-[#1D4B2C]"
-                      />
-
-                      {q.type === 'Likert scale' && (
-                        <div className="space-y-1.5">
-                          <div className="grid grid-cols-5 gap-2">
-                            {[1, 2, 3, 4, 5].map((num) => (
-                              <div
-                                key={num}
-                                className="py-1.5 rounded-lg border border-gray-200 bg-white text-center text-xs font-semibold text-gray-700"
-                              >
-                                {num}
-                              </div>
-                            ))}
+                    return (
+                      <div
+                        key={q.localId}
+                        className={`rounded-xl border p-3.5 space-y-2.5 ${
+                          idx === 0
+                            ? 'border-[#DCE8E0] bg-[#F7FAF8]'
+                            : 'border-gray-200/90 bg-white'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 text-xs font-bold text-gray-700">
+                            <GripVertical className="w-3.5 h-3.5 text-gray-300" />
+                            <span>Question {idx + 1}</span>
                           </div>
-                          <div className="flex items-center justify-between gap-2 text-[10px] text-gray-400">
-                            <span>Very dissatisfied</span>
-                            <button
-                              type="button"
-                              aria-pressed={isRequired}
-                              onClick={() => handleToggleQuestionRequired(idx)}
-                              title={
-                                isRequired
-                                  ? 'Click to make Optional'
-                                  : 'Click to make Required'
+
+                          <div className="flex items-center gap-1.5">
+                            <select
+                              value={q.type}
+                              onChange={(e) =>
+                                handleUpdateQuestion(idx, {
+                                  type: e.target.value,
+                                })
                               }
-                              className={`px-2 py-0.5 rounded-md border font-semibold transition-colors cursor-pointer ${
-                                isRequired
-                                  ? 'bg-[#E1EFE6] text-[#1D4B2C] border-[#C6DFCF] hover:bg-[#d2e7d9]'
-                                  : 'bg-gray-100 text-gray-600 border-gray-200 hover:bg-gray-200/70'
-                              }`}
+                              className="px-2.5 py-1 rounded-lg border border-gray-200 bg-white text-[11px] font-semibold text-gray-700 focus:outline-none focus:border-[#1D4B2C] cursor-pointer"
                             >
-                              {isRequired ? 'Required' : 'Optional'}
-                            </button>
-                            <span>Very satisfied</span>
-                          </div>
-                        </div>
-                      )}
+                              <option value="Likert scale">Likert scale</option>
+                              <option value="Multiple choice">
+                                Multiple choice
+                              </option>
+                              <option value="Open ended">Open ended</option>
+                            </select>
 
-                      {q.type === 'Multiple choice' && (
-                        <div className="space-y-2.5">
-                          <div className="space-y-1.5">
-                            {choiceOptions.map((opt, optIdx) => (
-                              <div
-                                key={`${q.localId}-opt-${optIdx}`}
-                                className="flex items-center gap-2"
-                              >
-                                <span className="w-3.5 h-3.5 rounded-full border border-gray-300 bg-white shrink-0" />
-                                <input
-                                  type="text"
-                                  value={opt}
-                                  onChange={(e) =>
-                                    handleUpdateQuestionOption(
-                                      idx,
-                                      optIdx,
-                                      e.target.value
-                                    )
-                                  }
-                                  placeholder={`Choice ${optIdx + 1}`}
-                                  className="flex-1 px-3 py-1.5 rounded-lg border border-gray-200 bg-white text-xs text-gray-800 focus:outline-none focus:border-[#1D4B2C]"
-                                />
-                                {choiceOptions.length > 2 && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleRemoveQuestionOption(idx, optIdx)
-                                    }
-                                    className="p-1 rounded-lg text-gray-400 hover:text-red-600 hover:bg-red-50"
-                                    title="Remove choice"
-                                  >
-                                    <X className="w-3.5 h-3.5" />
-                                  </button>
-                                )}
-                              </div>
-                            ))}
-                          </div>
-
-                          <div className="flex items-center justify-between gap-2 text-[11px] text-gray-400">
                             <button
                               type="button"
-                              onClick={() => handleAddQuestionOption(idx)}
-                              className="inline-flex items-center gap-1 font-semibold text-[#1D4B2C] hover:underline"
+                              disabled={idx === 0}
+                              onClick={() => handleMoveQuestion(idx, -1)}
+                              className="p-1 rounded-lg border border-gray-200 bg-white text-gray-500 hover:bg-[#F7FAF8] disabled:opacity-30 cursor-pointer"
+                              title="Move up"
                             >
-                              <Plus className="w-3 h-3" />
-                              <span>Add choice</span>
+                              <ArrowUp className="w-3 h-3" />
                             </button>
+                            <button
+                              type="button"
+                              disabled={idx === questions.length - 1}
+                              onClick={() => handleMoveQuestion(idx, 1)}
+                              className="p-1 rounded-lg border border-gray-200 bg-white text-gray-500 hover:bg-[#F7FAF8] disabled:opacity-30 cursor-pointer"
+                              title="Move down"
+                            >
+                              <ArrowDown className="w-3 h-3" />
+                            </button>
+                            {questions.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveQuestion(idx)}
+                                className="p-1 rounded-lg border border-gray-200 bg-white text-gray-400 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                                title="Delete question"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
 
+                        <input
+                          type="text"
+                          value={q.text}
+                          onChange={(e) =>
+                            handleUpdateQuestion(idx, { text: e.target.value })
+                          }
+                          placeholder="Enter your evaluation question..."
+                          className="w-full px-3.5 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 bg-white focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
+                        />
+
+                        {q.type === 'Likert scale' && (
+                          <div className="space-y-1.5">
+                            <div className="grid grid-cols-5 gap-2">
+                              {[1, 2, 3, 4, 5].map((num) => (
+                                <div
+                                  key={num}
+                                  className="py-1.5 rounded-lg border border-gray-200 bg-white text-center text-xs font-semibold text-gray-700"
+                                >
+                                  {num}
+                                </div>
+                              ))}
+                            </div>
+                            <div className="flex items-center justify-between gap-2 text-[10px] text-gray-400">
+                              <span>Strongly disagree</span>
+                              <button
+                                type="button"
+                                aria-pressed={isRequired}
+                                onClick={() => handleToggleQuestionRequired(idx)}
+                                title={
+                                  isRequired
+                                    ? 'Click to make Optional'
+                                    : 'Click to make Required'
+                                }
+                                className={`px-2 py-0.5 rounded-md border font-semibold transition-colors cursor-pointer ${
+                                  isRequired
+                                    ? 'bg-[#E1EFE6] text-[#1D4B2C] border-[#C6DFCF] hover:bg-[#d2e7d9]'
+                                    : 'bg-gray-100 text-gray-600 border-gray-200 hover:bg-gray-200/70'
+                                }`}
+                              >
+                                {isRequired ? 'Required' : 'Optional'}
+                              </button>
+                              <span>Strongly agree</span>
+                            </div>
+                          </div>
+                        )}
+
+                        {q.type === 'Multiple choice' && (
+                          <div className="space-y-2">
+                            <div className="space-y-1.5">
+                              {choiceOptions.map((opt, optIdx) => (
+                                <div
+                                  key={`${q.localId}-opt-${optIdx}`}
+                                  className="flex items-center gap-2"
+                                >
+                                  <span
+                                    className={`w-3.5 h-3.5 border border-gray-300 bg-white shrink-0 ${
+                                      q.choiceMode === 'checkbox'
+                                        ? 'rounded-xs'
+                                        : 'rounded-full'
+                                    }`}
+                                  />
+                                  <input
+                                    type="text"
+                                    value={opt}
+                                    onChange={(e) =>
+                                      handleUpdateQuestionOption(
+                                        idx,
+                                        optIdx,
+                                        e.target.value
+                                      )
+                                    }
+                                    placeholder={`Choice ${optIdx + 1}`}
+                                    className="flex-1 px-3 py-1.5 rounded-lg border border-gray-200 bg-white text-xs text-gray-800 focus:outline-none focus:border-[#1D4B2C]"
+                                  />
+                                  {choiceOptions.length > 2 && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleRemoveQuestionOption(idx, optIdx)
+                                      }
+                                      className="p-1 rounded-lg text-gray-400 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                                      title="Remove choice"
+                                    >
+                                      <X className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 text-[11px] text-gray-400">
+                              <div className="flex items-center gap-3">
+                                <button
+                                  type="button"
+                                  onClick={() => handleAddQuestionOption(idx)}
+                                  className="inline-flex items-center gap-1 font-semibold text-[#1D4B2C] hover:underline cursor-pointer"
+                                >
+                                  <Plus className="w-3 h-3" />
+                                  <span>Add choice</span>
+                                </button>
+
+                                <select
+                                  value={q.choiceMode || 'radio'}
+                                  onChange={(e) =>
+                                    handleUpdateQuestion(idx, {
+                                      choiceMode: e.target.value,
+                                    })
+                                  }
+                                  className="px-2 py-0.5 rounded-md border border-gray-200 bg-white text-[10px] font-semibold text-gray-600 focus:outline-none focus:border-[#1D4B2C] cursor-pointer"
+                                >
+                                  <option value="radio">Single select</option>
+                                  <option value="checkbox">Multi select</option>
+                                </select>
+                              </div>
+
+                              <button
+                                type="button"
+                                aria-pressed={isRequired}
+                                onClick={() => handleToggleQuestionRequired(idx)}
+                                title={
+                                  isRequired
+                                    ? 'Click to make Optional'
+                                    : 'Click to make Required'
+                                }
+                                className={`px-2.5 py-0.5 rounded-md border text-[11px] font-semibold transition-colors cursor-pointer ${
+                                  isRequired
+                                    ? 'bg-[#E1EFE6] text-[#1D4B2C] border-[#C6DFCF] hover:bg-[#d2e7d9]'
+                                    : 'bg-gray-100 text-gray-600 border-gray-200 hover:bg-gray-200/70'
+                                }`}
+                              >
+                                {isRequired ? 'Required' : 'Optional'}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {q.type === 'Open ended' && (
+                          <div className="flex items-center justify-between gap-2 text-[11px] text-gray-400">
+                            <span>Long-answer response</span>
                             <button
                               type="button"
                               aria-pressed={isRequired}
@@ -1899,52 +2539,29 @@ export default function Publish() {
                               {isRequired ? 'Required' : 'Optional'}
                             </button>
                           </div>
-                        </div>
-                      )}
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
 
-                      {q.type === 'Open ended' && (
-                        <div className="flex items-center justify-between gap-2 text-[11px] text-gray-400">
-                          <span>Long-answer response</span>
-                          <button
-                            type="button"
-                            aria-pressed={isRequired}
-                            onClick={() => handleToggleQuestionRequired(idx)}
-                            title={
-                              isRequired
-                                ? 'Click to make Optional'
-                                : 'Click to make Required'
-                            }
-                            className={`px-2.5 py-0.5 rounded-md border text-[11px] font-semibold transition-colors cursor-pointer ${
-                              isRequired
-                                ? 'bg-[#E1EFE6] text-[#1D4B2C] border-[#C6DFCF] hover:bg-[#d2e7d9]'
-                                : 'bg-gray-100 text-gray-600 border-gray-200 hover:bg-gray-200/70'
-                            }`}
-                          >
-                            {isRequired ? 'Required' : 'Optional'}
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-
-                <div className="flex items-center justify-between pt-1">
+                <div className="flex items-center justify-between pt-2 mt-auto border-t border-gray-100">
                   <button
                     type="button"
                     onClick={handleAddQuestion}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-xs font-semibold text-gray-700"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-gray-200 bg-white hover:bg-[#F7FAF8] hover:border-[#1D4B2C] text-xs font-semibold text-gray-700 hover:text-[#1D4B2C] transition-colors cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" />
                     <span>Add question</span>
                   </button>
 
                   <span className="text-[11px] text-gray-400">
-                    Use ↑ ↓ to re-order questions.
+                    Scroll list · Use ↑ ↓ to reorder
                   </span>
                 </div>
               </div>
             ) : (
-              <div className="p-4 rounded-2xl border border-gray-200/80 bg-[#FAFDFB] space-y-4">
+              <div className="p-4 rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] space-y-4 max-h-[470px] overflow-y-auto pr-2">
                 {questions.map((q, idx) => (
                   <div key={q.localId} className="space-y-1.5">
                     <p className="text-xs font-bold text-gray-800">
@@ -1952,27 +2569,41 @@ export default function Publish() {
                       {q.required && <span className="text-red-500">*</span>}
                     </p>
                     {q.type === 'Likert scale' ? (
-                      <div className="grid grid-cols-5 gap-2">
-                        {[1, 2, 3, 4, 5].map((n) => (
-                          <div
-                            key={n}
-                            className="py-1.5 rounded-lg border border-gray-200 bg-white text-center text-xs text-gray-600"
-                          >
-                            {n}
-                          </div>
-                        ))}
+                      <div className="space-y-1">
+                        <div className="grid grid-cols-5 gap-2">
+                          {[1, 2, 3, 4, 5].map((n) => (
+                            <div
+                              key={n}
+                              className="py-1.5 rounded-lg border border-gray-200 bg-white text-center text-xs text-gray-600"
+                            >
+                              {n}
+                            </div>
+                          ))}
+                        </div>
+                        <div className="flex items-center justify-between text-[10px] text-gray-400">
+                          <span>Strongly disagree</span>
+                          <span>Strongly agree</span>
+                        </div>
                       </div>
                     ) : q.type === 'Multiple choice' ? (
                       <div className="space-y-1.5">
-                        {normalizeQuestionOptions(q.options).map((opt, oIdx) => (
-                          <div
-                            key={`${q.localId}-prev-${oIdx}`}
-                            className="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-gray-200 bg-white text-xs text-gray-700"
-                          >
-                            <span className="w-3.5 h-3.5 rounded-full border border-gray-300 shrink-0" />
-                            <span>{opt || `Choice ${oIdx + 1}`}</span>
-                          </div>
-                        ))}
+                        {normalizeQuestionOptions(q.options).map(
+                          (opt, oIdx) => (
+                            <div
+                              key={`${q.localId}-prev-${oIdx}`}
+                              className="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-gray-200 bg-white text-xs text-gray-700"
+                            >
+                              <span
+                                className={`w-3.5 h-3.5 border border-gray-300 shrink-0 ${
+                                  q.choiceMode === 'checkbox'
+                                    ? 'rounded-xs'
+                                    : 'rounded-full'
+                                }`}
+                              />
+                              <span>{opt || `Choice ${oIdx + 1}`}</span>
+                            </div>
+                          )
+                        )}
                       </div>
                     ) : (
                       <div className="px-3 py-2 rounded-xl border border-gray-200 bg-white text-[11px] text-gray-400">
@@ -1990,8 +2621,8 @@ export default function Publish() {
           </section>
 
           {/* CARD 04: CERTIFICATE TEMPLATE & CUSTOMIZABLE MESSAGE */}
-          <section className="rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs space-y-4">
-            <div className="flex items-start gap-3">
+          <section className="h-full flex flex-col rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-3.5">
+            <div className="flex items-start gap-3 pb-3.5 border-b border-gray-100">
               <span className="px-2 py-1 rounded-md bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-bold shrink-0">
                 04
               </span>
@@ -2005,7 +2636,7 @@ export default function Publish() {
               </div>
             </div>
 
-            <div className="space-y-2">
+            <div className="space-y-1.5">
               <label className="block text-xs font-semibold text-gray-800">
                 Certificate background image (URL or upload PNG/JPG)
               </label>
@@ -2022,12 +2653,12 @@ export default function Publish() {
                     });
                   }}
                   placeholder="Paste direct image URL or upload PNG/JPG"
-                  className="flex-1 px-3.5 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C]"
+                  className="flex-1 px-3.5 py-2 rounded-xl border border-gray-200 bg-[#FAFDFB] focus:bg-white text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
                 />
                 <button
                   type="button"
                   onClick={() => setLoadedTemplateUrl(templatePath.trim())}
-                  className="px-3.5 py-2 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-xs font-semibold text-gray-700 shrink-0"
+                  className="px-3.5 py-2 rounded-xl border border-gray-200 bg-white hover:bg-[#F7FAF8] hover:border-[#1D4B2C] text-xs font-semibold text-gray-700 hover:text-[#1D4B2C] transition-colors shrink-0 cursor-pointer"
                 >
                   Load
                 </button>
@@ -2044,7 +2675,7 @@ export default function Publish() {
                 <button
                   type="button"
                   onClick={() => certFileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#E1EFE6] hover:bg-[#d2e7d9] text-[#1D4B2C] text-xs font-semibold shrink-0"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#E1EFE6] hover:bg-[#d2e7d9] text-[#1D4B2C] text-xs font-semibold shrink-0 cursor-pointer"
                 >
                   <Upload className="w-3.5 h-3.5" />
                   <span>Upload</span>
@@ -2059,8 +2690,7 @@ export default function Publish() {
               )}
             </div>
 
-            {/* Customizable Per-Event Certificate Delivery Message */}
-            <div className="rounded-2xl border border-[#C6DFCF]/80 bg-[#FAFDFB] p-3.5 space-y-2">
+            <div className="rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] p-3 space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label
                   htmlFor="certificate-delivery-message"
@@ -2069,7 +2699,7 @@ export default function Publish() {
                   Certificate delivery message (per event)
                 </label>
 
-                <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1">
                   {[
                     '{{student_name}}',
                     '{{event_title}}',
@@ -2080,7 +2710,7 @@ export default function Publish() {
                       key={token}
                       type="button"
                       onClick={() => handleInsertCertificateToken(token)}
-                      className="px-2 py-0.5 rounded-md bg-white border border-[#C6DFCF] text-[10.5px] font-mono font-semibold text-[#1D4B2C] hover:bg-[#E1EFE6] transition-colors"
+                      className="px-2 py-0.5 rounded-md bg-white border border-[#C6DFCF] text-[10px] font-mono font-semibold text-[#1D4B2C] hover:bg-[#E1EFE6] transition-colors cursor-pointer"
                       title={`Insert ${token}`}
                     >
                       {token}
@@ -2092,11 +2722,11 @@ export default function Publish() {
               <textarea
                 id="certificate-delivery-message"
                 ref={certMessageRef}
-                rows={3}
+                rows={2}
                 value={certificateMessage}
                 onChange={(e) => setCertificateMessage(e.target.value)}
                 placeholder={DEFAULT_CERTIFICATE_MESSAGE}
-                className="w-full p-3 rounded-xl border border-gray-200 bg-white text-xs text-gray-800 leading-relaxed focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15 resize-y"
+                className="w-full p-2.5 rounded-xl border border-gray-200 bg-white text-xs text-gray-800 leading-relaxed focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15 resize-y"
               />
 
               <div className="flex items-center justify-between gap-2 text-[11px] text-gray-500">
@@ -2114,7 +2744,7 @@ export default function Publish() {
                   onClick={() =>
                     setCertificateMessage(DEFAULT_CERTIFICATE_MESSAGE)
                   }
-                  className="text-[11px] font-semibold text-[#1D4B2C] hover:underline shrink-0"
+                  className="text-[11px] font-semibold text-[#1D4B2C] hover:underline shrink-0 cursor-pointer"
                 >
                   Reset default
                 </button>
@@ -2132,7 +2762,7 @@ export default function Publish() {
                 </span>
               </div>
 
-              <div className="rounded-2xl border border-gray-200/90 bg-[#F7FAF8] p-4">
+              <div className="rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] p-3">
                 <div
                   style={
                     activeCertificateBgUrl
@@ -2143,18 +2773,18 @@ export default function Publish() {
                         }
                       : undefined
                   }
-                  className="relative aspect-16/10 w-full rounded-xl bg-white border-4 border-[#DFD2B5] shadow-2xs overflow-hidden"
+                  className="relative aspect-16/9 max-h-[210px] w-full rounded-xl bg-white border-4 border-[#DFD2B5] shadow-2xs overflow-hidden"
                 >
                   {!activeCertificateBgUrl && (
-                    <div className="absolute inset-0 flex flex-col items-center justify-between py-5 px-6 text-center pointer-events-none">
+                    <div className="absolute inset-0 flex flex-col items-center justify-between py-4 px-5 text-center pointer-events-none">
                       <div>
                         <p className="text-[9px] font-bold tracking-[0.2em] uppercase text-[#1D4B2C]">
                           DIVINE WORD COLLEGE OF CALAPAN
                         </p>
-                        <h4 className="text-sm sm:text-base font-extrabold tracking-wide text-gray-900 mt-1">
+                        <h4 className="text-sm font-extrabold tracking-wide text-gray-900 mt-0.5">
                           CERTIFICATE OF PARTICIPATION
                         </h4>
-                        <p className="text-[10px] text-gray-400 mt-1">
+                        <p className="text-[10px] text-gray-400 mt-0.5">
                           This certificate is proudly presented to
                         </p>
                       </div>
@@ -2196,7 +2826,7 @@ export default function Publish() {
                           )}px`,
                           textAlign: field.alignment.toLowerCase(),
                         }}
-                        className={`absolute px-2.5 py-1 rounded-lg border border-dashed font-mono font-bold whitespace-nowrap transition-colors ${
+                        className={`absolute px-2.5 py-1 rounded-lg border border-dashed font-mono font-bold whitespace-nowrap transition-colors cursor-pointer ${
                           idx === activeFieldIdx
                             ? 'border-[#1D4B2C] bg-[#E1EFE6]/90 text-[#1D4B2C] shadow-xs z-10'
                             : 'border-gray-400 bg-white/85 text-gray-800 hover:border-[#1D4B2C]'
@@ -2211,7 +2841,7 @@ export default function Publish() {
             </div>
 
             {activeDynamicField && (
-              <div className="space-y-3 pt-1">
+              <div className="space-y-2.5 mt-auto pt-1">
                 <div className="grid grid-cols-3 gap-2.5">
                   <div>
                     <label className="block text-[11px] font-semibold text-gray-600 mb-1">
@@ -2231,12 +2861,14 @@ export default function Publish() {
                           tag: map[e.target.value] || '{{student_name}}',
                         });
                       }}
-                      className="w-full px-2.5 py-2 rounded-xl border border-gray-200 text-xs font-medium text-gray-800 bg-white focus:outline-none focus:border-[#1D4B2C]"
+                      className="w-full px-2.5 py-2 rounded-xl border border-gray-200 bg-[#FAFDFB] focus:bg-white text-xs font-medium text-gray-800 focus:outline-none focus:border-[#1D4B2C] cursor-pointer"
                     >
                       <option value="Student name">Student name</option>
                       <option value="Event title">Event title</option>
                       <option value="Event date">Event date</option>
-                      <option value="Certificate code">Certificate code</option>
+                      <option value="Certificate code">
+                        Certificate code
+                      </option>
                     </select>
                   </div>
 
@@ -2244,7 +2876,7 @@ export default function Publish() {
                     <label className="block text-[11px] font-semibold text-gray-600 mb-1">
                       X / Y position
                     </label>
-                    <div className="flex items-center gap-1 px-2.5 py-2 rounded-xl border border-gray-200 text-xs font-medium text-gray-800 bg-white">
+                    <div className="flex items-center gap-1 px-2.5 py-2 rounded-xl border border-gray-200 bg-[#FAFDFB] text-xs font-medium text-gray-800 tabular-nums">
                       <input
                         type="number"
                         min="0"
@@ -2258,7 +2890,7 @@ export default function Publish() {
                             ),
                           })
                         }
-                        className="w-9 text-center focus:outline-none"
+                        className="w-9 text-center bg-transparent focus:outline-none"
                       />
                       <span className="text-gray-400">% /</span>
                       <input
@@ -2274,7 +2906,7 @@ export default function Publish() {
                             ),
                           })
                         }
-                        className="w-9 text-center focus:outline-none"
+                        className="w-9 text-center bg-transparent focus:outline-none"
                       />
                       <span className="text-gray-400">%</span>
                     </div>
@@ -2291,7 +2923,7 @@ export default function Publish() {
                           fontSize: Number(e.target.value),
                         })
                       }
-                      className="w-full px-2.5 py-2 rounded-xl border border-gray-200 text-xs font-medium text-gray-800 bg-white focus:outline-none focus:border-[#1D4B2C]"
+                      className="w-full px-2.5 py-2 rounded-xl border border-gray-200 bg-[#FAFDFB] focus:bg-white text-xs font-medium text-gray-800 focus:outline-none focus:border-[#1D4B2C] cursor-pointer"
                     >
                       {[14, 16, 20, 24, 28, 32, 36].map((sz) => (
                         <option key={sz} value={sz}>
@@ -2312,7 +2944,7 @@ export default function Publish() {
                       onChange={(e) =>
                         updateActiveDynamicField({ alignment: e.target.value })
                       }
-                      className="w-full px-2.5 py-2 rounded-xl border border-gray-200 text-xs font-medium text-gray-800 bg-white focus:outline-none focus:border-[#1D4B2C]"
+                      className="w-full px-2.5 py-2 rounded-xl border border-gray-200 bg-[#FAFDFB] focus:bg-white text-xs font-medium text-gray-800 focus:outline-none focus:border-[#1D4B2C] cursor-pointer"
                     >
                       <option value="Left">Left</option>
                       <option value="Center">Center</option>
@@ -2324,7 +2956,7 @@ export default function Publish() {
                     <button
                       type="button"
                       onClick={handleAddDynamicText}
-                      className="text-xs font-bold text-[#1D4B2C] hover:underline"
+                      className="text-xs font-bold text-[#1D4B2C] hover:underline cursor-pointer"
                     >
                       + Add dynamic text
                     </button>
@@ -2333,7 +2965,7 @@ export default function Publish() {
                       <button
                         type="button"
                         onClick={() => handleRemoveDynamicText(activeFieldIdx)}
-                        className="text-xs font-semibold text-red-600 hover:underline"
+                        className="text-xs font-semibold text-red-600 hover:underline cursor-pointer"
                       >
                         Remove selected
                       </button>
@@ -2347,18 +2979,9 @@ export default function Publish() {
 
         {/* BOTTOM STATUS FOOTER */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1 text-xs">
-          <div>
-            {draftSavedNotice ? (
-              <span className="inline-flex items-center gap-1.5 font-semibold text-[#1D4B2C]">
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                <span>Draft changes saved</span>
-              </span>
-            ) : (
-              <span className="text-gray-400">
-                Save your draft anytime while configuring event details.
-              </span>
-            )}
-          </div>
+          <span className="text-gray-400">
+            Showing only the event passed from the events table row action.
+          </span>
 
           <span className="text-[11px] text-gray-400">
             Publishing makes this event visible and opens registration to your selected audience.

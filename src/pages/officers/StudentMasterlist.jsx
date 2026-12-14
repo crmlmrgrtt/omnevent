@@ -15,15 +15,18 @@ import {
   UserX,
   Info,
   CreditCard,
+  Pencil,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 import { OFFICER_NAV_ITEMS } from './Overview';
 
-const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
-const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
-const DEFAULT_SEMESTERS = ['1st Semester', '2nd Semester', 'Summer'];
+const DEFAULT_SEMESTERS = ['1st Semester', '2nd Semester'];
+
+function isSummerTerm(value = '') {
+  return String(value || '').trim().toLowerCase() === 'summer';
+}
 
 function normalizeSchoolYear(sy = '') {
   return String(sy || '')
@@ -32,46 +35,13 @@ function normalizeSchoolYear(sy = '') {
 }
 
 function normalizeSemester(sem = '') {
-  return String(sem || '').trim();
+  const clean = String(sem || '').trim();
+  return isSummerTerm(clean) ? '' : clean;
 }
 
 function formatDisplaySY(sy = '') {
   const clean = normalizeSchoolYear(sy);
   return clean.includes('-') ? clean.replace('-', ' – ') : clean;
-}
-
-function readSharedSchoolYears() {
-  try {
-    const years = new Set();
-    const rawList = localStorage.getItem(SHARED_SY_STORAGE_KEY);
-    if (rawList) {
-      const parsed = JSON.parse(rawList);
-      if (Array.isArray(parsed)) {
-        parsed.forEach((y) => {
-          const norm = normalizeSchoolYear(y);
-          if (norm) years.add(norm);
-        });
-      }
-    }
-    const activeSY = normalizeSchoolYear(
-      localStorage.getItem(SHARED_ACTIVE_SY_KEY) || ''
-    );
-    if (activeSY) years.add(activeSY);
-
-    return Array.from(years).sort((a, b) =>
-      b.localeCompare(a, undefined, { numeric: true })
-    );
-  } catch {
-    return [];
-  }
-}
-
-function readSharedActiveSchoolYear() {
-  try {
-    return normalizeSchoolYear(localStorage.getItem(SHARED_ACTIVE_SY_KEY) || '');
-  } catch {
-    return '';
-  }
 }
 
 function getSchoolYearFromDate(dateStr) {
@@ -89,6 +59,27 @@ function getSchoolYearFromDate(dateStr) {
   return month >= 8 ? `${year}-${year + 1}` : `${year - 1}-${year}`;
 }
 
+/**
+ * Resolves the assigned officer's school year from explicit profile fields,
+ * falling back to August-July derived from profile.created_at.
+ */
+function resolveAssignedOfficerSchoolYear(profile) {
+  if (!profile || typeof profile !== 'object') return '';
+
+  const explicitSY = normalizeSchoolYear(
+    profile.school_year ??
+      profile.schoolYear ??
+      profile.academic_year ??
+      profile.assigned_school_year ??
+      profile.officer_school_year ??
+      profile.term_school_year ??
+      ''
+  );
+  if (explicitSY) return explicitSY;
+
+  return getSchoolYearFromDate(profile.created_at || '');
+}
+
 function resolveSemesterFromRecord(rowSem, dateStr) {
   const explicit = normalizeSemester(rowSem);
   if (explicit) return explicit;
@@ -98,15 +89,15 @@ function resolveSemesterFromRecord(rowSem, dateStr) {
   if (match) {
     const month = Number(match[2]);
     if (month >= 8 && month <= 12) return '1st Semester';
-    if (month >= 1 && month <= 5) return '2nd Semester';
-    return 'Summer';
+    if (month >= 1 && month <= 7) return '2nd Semester';
+    return '';
   }
   const dt = new Date(dateStr);
   if (Number.isNaN(dt.getTime())) return '';
   const month = dt.getMonth() + 1;
   if (month >= 8 && month <= 12) return '1st Semester';
-  if (month >= 1 && month <= 5) return '2nd Semester';
-  return 'Summer';
+  if (month >= 1 && month <= 7) return '2nd Semester';
+  return '';
 }
 
 function matchesRowTerm(rowSY, rowSem, dateStr, selectedSY, selectedSem) {
@@ -221,11 +212,6 @@ function looksLikeIdInsteadOfName(val = '') {
 /**
  * Enforces standard format:
  * "Lastname, firstname secondname [middle name]"
- * - Single comma separating Lastname from First Name(s) (and optional Middle Name)
- * - No comma between first name(s) and middle name
- * - Lastname can be one or more words (e.g., "Dela Cruz")
- * - First name can be single or multiple words (e.g., "Juan Miguel" or "Ma. Theresa")
- * - Middle name is optional
  */
 function validateAndFormatStandardFullName(rawName = '') {
   const clean = String(rawName || '').trim().replace(/\s+/g, ' ');
@@ -292,6 +278,21 @@ function normalizeGender(rawGender = '') {
   if (clean === 'm' || clean === 'male') return 'Male';
   if (clean === 'f' || clean === 'female') return 'Female';
   return '';
+}
+
+function splitCourseAndYear(courseAndYear = '', fallbackDeptCode = '') {
+  const raw = String(courseAndYear || '').trim();
+  if (!raw) {
+    return { course: fallbackDeptCode || '', yearLevel: '' };
+  }
+  const parts = raw.split(/\s*[-–—]\s*/);
+  if (parts.length >= 2) {
+    return {
+      course: parts[0].trim() || fallbackDeptCode || '',
+      yearLevel: parts.slice(1).join(' - ').trim(),
+    };
+  }
+  return { course: raw, yearLevel: '' };
 }
 
 function validateMasterlistRow({
@@ -383,19 +384,23 @@ export default function StudentMasterlist() {
   const { profile } = useAuth();
   const navigate = useNavigate();
   const fileInputRef = useRef(null);
-  const userSelectedSYRef = useRef(false);
+  const uploadHistoryRef = useRef([]);
   const userSelectedSemRef = useRef(false);
 
-  // Academic term options and active top selection
-  const [schoolYear, setSchoolYear] = useState('');
+  const assignedOfficerSY = useMemo(
+    () => resolveAssignedOfficerSchoolYear(profile),
+    [profile]
+  );
+
+  // Academic term options and officer-assigned school year
+  const [schoolYear, setSchoolYear] = useState(() =>
+    resolveAssignedOfficerSchoolYear(profile)
+  );
   const [semester, setSemester] = useState('');
-  const [activeAcademicYear, setActiveAcademicYear] = useState(() =>
-    readSharedActiveSchoolYear()
-  );
+  const [activeAcademicYear, setActiveAcademicYear] = useState('');
   const [activeTermSemester, setActiveTermSemester] = useState('');
-  const [schoolYearOptions, setSchoolYearOptions] = useState(() =>
-    readSharedSchoolYears()
-  );
+  const [hasActiveAcademicYear, setHasActiveAcademicYear] = useState(false);
+  const [schoolYearOptions, setSchoolYearOptions] = useState([]);
   const [semesterOptions, setSemesterOptions] = useState(DEFAULT_SEMESTERS);
   const [termsLoaded, setTermsLoaded] = useState(false);
 
@@ -420,17 +425,48 @@ export default function StudentMasterlist() {
   const [savingRoster, setSavingRoster] = useState(false);
   const [uploadBanner, setUploadBanner] = useState(null);
 
+  // Edit Masterlist Entry Modal State
+  const [editingStudent, setEditingStudent] = useState(null);
+  const [editForm, setEditForm] = useState({
+    studentId: '',
+    fullName: '',
+    email: '',
+    course: '',
+    yearLevel: '',
+    gender: '',
+  });
+  const [editErrors, setEditErrors] = useState([]);
+  const [savingEdit, setSavingEdit] = useState(false);
+
   // Search, Filter & Verify State
   const [searchQuery, setSearchQuery] = useState('');
   const [accountFilter, setAccountFilter] = useState('all'); // 'all' | 'has_account' | 'no_account'
   const [verifications, setVerifications] = useState([]);
 
+  const departmentName =
+    profile?.departments?.department_name || 'Department Workspace';
+
+  useEffect(() => {
+    uploadHistoryRef.current = uploadHistory;
+  }, [uploadHistory]);
+
+  useEffect(() => {
+    if (assignedOfficerSY) {
+      setSchoolYear(assignedOfficerSY);
+    }
+  }, [assignedOfficerSY]);
+
+  const effectiveOfficerSY = useMemo(
+    () => normalizeSchoolYear(assignedOfficerSY || schoolYear),
+    [assignedOfficerSY, schoolYear]
+  );
+
   const activeSchoolYear = useMemo(
     () =>
       String(schoolYear || '').trim().toLowerCase() === 'all'
         ? ''
-        : normalizeSchoolYear(schoolYear),
-    [schoolYear]
+        : normalizeSchoolYear(effectiveOfficerSY || schoolYear),
+    [schoolYear, effectiveOfficerSY]
   );
 
   const activeSemester = useMemo(
@@ -443,26 +479,45 @@ export default function StudentMasterlist() {
 
   const hasTermFilter = Boolean(activeSchoolYear || activeSemester);
 
-  const activeOnlySchoolYearOptions = useMemo(() => {
-    const activeSY = normalizeSchoolYear(
-      activeAcademicYear || readSharedActiveSchoolYear()
-    );
-    return activeSY ? [activeSY] : [];
-  }, [activeAcademicYear]);
+  // Write actions are allowed only when the academic year is active in the DB
+  const isAcademicYearActive = useMemo(() => {
+    const cleanActiveSY = normalizeSchoolYear(activeAcademicYear);
+    return Boolean(hasActiveAcademicYear && cleanActiveSY);
+  }, [hasActiveAcademicYear, activeAcademicYear]);
 
+  // Import academic year strictly reflects the officer's assigned academic year when active
+  const activeOnlySchoolYearOptions = useMemo(() => {
+    if (!isAcademicYearActive) return [];
+    const scopedSY = normalizeSchoolYear(
+      effectiveOfficerSY || activeAcademicYear
+    );
+    return scopedSY ? [scopedSY] : [];
+  }, [isAcademicYearActive, effectiveOfficerSY, activeAcademicYear]);
+
+  // Strictly the active semester from the database
   const activeOnlySemesterOptions = useMemo(() => {
+    if (!isAcademicYearActive) return [];
     const activeSem = normalizeSemester(activeTermSemester);
     return activeSem ? [activeSem] : [];
-  }, [activeTermSemester]);
+  }, [isAcademicYearActive, activeTermSemester]);
 
-  const handleSchoolYearChange = useCallback((val) => {
-    userSelectedSYRef.current = true;
-    setSelectedMasterlistId(null);
-    setViewedBatchMeta(null);
-    setSchoolYear(normalizeSchoolYear(val));
-    setAccountFilter('all');
-    setVerifications([]);
-  }, []);
+  useEffect(() => {
+    if (!isAcademicYearActive) {
+      setIsDragging(false);
+    }
+  }, [isAcademicYearActive]);
+
+  const handleSchoolYearChange = useCallback(
+    (val) => {
+      const nextSY = normalizeSchoolYear(val);
+      setSelectedMasterlistId(null);
+      setViewedBatchMeta(null);
+      setSchoolYear(assignedOfficerSY || nextSY);
+      setAccountFilter('all');
+      setVerifications([]);
+    },
+    [assignedOfficerSY]
+  );
 
   const handleSemesterChange = useCallback((val) => {
     userSelectedSemRef.current = true;
@@ -482,74 +537,111 @@ export default function StudentMasterlist() {
           departmentId: profile?.department_id ?? 0,
         });
         const termData = res?.data || res || {};
-        const years = Array.isArray(termData.schoolYears)
-          ? termData.schoolYears.map(normalizeSchoolYear).filter(Boolean)
+
+        const ayRows = Array.isArray(termData.academicYears)
+          ? termData.academicYears
           : [];
+        const activeAyRow =
+          ayRows.find((r) => Boolean(r?.is_active) && !r?.closed_at) || null;
+
+        const officerScopedSY = normalizeSchoolYear(
+          assignedOfficerSY ||
+            termData.officerSchoolYear ||
+            termData.officer_school_year ||
+            ''
+        );
+
+        const years = officerScopedSY
+          ? [officerScopedSY]
+          : Array.isArray(termData.schoolYears)
+            ? termData.schoolYears.map(normalizeSchoolYear).filter(Boolean)
+            : [];
         const sems = Array.isArray(termData.semesters)
           ? termData.semesters.map(normalizeSemester).filter(Boolean)
           : [];
-        const resolvedActiveSY = normalizeSchoolYear(
-          termData.activeSchoolYear ||
-            termData.active_school_year ||
-            readSharedActiveSchoolYear() ||
-            years[0] ||
-            ''
-        );
-        const resolvedActiveSem = normalizeSemester(
-          termData.activeSemester ||
-            termData.active_semester ||
-            sems[0] ||
-            DEFAULT_SEMESTERS[0] ||
-            ''
-        );
+
+        const isTermActive =
+          termData?.termDeactivated !== true &&
+          termData?.hasActiveTerm !== false &&
+          Boolean(
+            activeAyRow ||
+              termData?.isActive === true ||
+              termData?.is_active === true ||
+              (termData?.hasActiveTerm === true &&
+                (termData.activeSchoolYear || termData.active_school_year))
+          );
+
+        const resolvedActiveSY = isTermActive
+          ? normalizeSchoolYear(
+              activeAyRow?.school_year ||
+                termData.activeSchoolYear ||
+                termData.active_school_year ||
+                ''
+            )
+          : '';
+
+        const resolvedActiveSem = isTermActive
+          ? normalizeSemester(
+              activeAyRow?.active_semester ||
+                termData.activeSemester ||
+                termData.active_semester ||
+                ''
+            )
+          : '';
 
         if (!active) return;
-        if (resolvedActiveSY) {
-          setActiveAcademicYear(resolvedActiveSY);
-        }
-        if (resolvedActiveSem) {
-          setActiveTermSemester(resolvedActiveSem);
+
+        const confirmedActive = Boolean(isTermActive && resolvedActiveSY);
+        setHasActiveAcademicYear(confirmedActive);
+        setActiveAcademicYear(confirmedActive ? resolvedActiveSY : '');
+        setActiveTermSemester(confirmedActive ? resolvedActiveSem : '');
+
+        if (officerScopedSY) {
+          setSchoolYear(officerScopedSY);
+          setSchoolYearOptions([officerScopedSY]);
+        } else {
+          setSchoolYearOptions(
+            Array.from(
+              new Set([
+                ...(confirmedActive && resolvedActiveSY
+                  ? [resolvedActiveSY]
+                  : []),
+                ...years,
+              ])
+            ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+          );
         }
 
-        setSchoolYearOptions((prev) =>
-          Array.from(
-            new Set([
-              ...(resolvedActiveSY ? [resolvedActiveSY] : []),
-              ...years,
-              ...prev,
-              ...readSharedSchoolYears(),
-            ])
-          ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
-        );
-
-        setSemesterOptions((prev) =>
+        setSemesterOptions(
           Array.from(
             new Set(
               [
                 ...DEFAULT_SEMESTERS,
-                ...prev.map(normalizeSemester),
+                ...(confirmedActive && resolvedActiveSem
+                  ? [resolvedActiveSem]
+                  : []),
                 ...sems,
               ].filter(Boolean)
             )
           )
         );
 
-        if (!userSelectedSYRef.current && resolvedActiveSY) {
-          setSchoolYear((prev) => prev || resolvedActiveSY);
-        }
-
-        if (!userSelectedSemRef.current && resolvedActiveSem) {
-          setSemester((prev) => prev || resolvedActiveSem);
+        if (
+          confirmedActive &&
+          !userSelectedSemRef.current &&
+          resolvedActiveSem
+        ) {
+          setSemester(resolvedActiveSem);
         }
       } catch {
         if (!active) return;
-        const fallbackActiveSY = readSharedActiveSchoolYear();
-        if (fallbackActiveSY) setActiveAcademicYear(fallbackActiveSY);
-        setSchoolYearOptions((prev) =>
-          Array.from(new Set([...prev, ...readSharedSchoolYears()])).sort(
-            (a, b) => b.localeCompare(a, undefined, { numeric: true })
-          )
-        );
+        setHasActiveAcademicYear(false);
+        setActiveAcademicYear('');
+        setActiveTermSemester('');
+        if (assignedOfficerSY) {
+          setSchoolYear(assignedOfficerSY);
+          setSchoolYearOptions([assignedOfficerSY]);
+        }
       } finally {
         if (active) setTermsLoaded(true);
       }
@@ -559,27 +651,9 @@ export default function StudentMasterlist() {
     return () => {
       active = false;
     };
-  }, [profile?.department_id]);
+  }, [profile?.department_id, assignedOfficerSY]);
 
-  useEffect(() => {
-    if (activeOnlySchoolYearOptions.length === 1) {
-      const onlyActiveSY = activeOnlySchoolYearOptions[0];
-      if (!userSelectedSYRef.current && !schoolYear) {
-        setSchoolYear(onlyActiveSY);
-      }
-    }
-  }, [activeOnlySchoolYearOptions, schoolYear]);
-
-  useEffect(() => {
-    if (activeOnlySemesterOptions.length === 1) {
-      const onlyActiveSem = activeOnlySemesterOptions[0];
-      if (!userSelectedSemRef.current && !semester) {
-        setSemester(onlyActiveSem);
-      }
-    }
-  }, [activeOnlySemesterOptions, semester]);
-
-  // 1. Fetch Student Users + masterlist_entries (active/term roster including inactive, or selected batch)
+  // 1. Fetch Student Users + masterlist_entries
   const fetchTermRosterAndUsers = useCallback(async () => {
     if (!profile?.department_id) {
       setLoadingRoster(false);
@@ -591,6 +665,7 @@ export default function StudentMasterlist() {
       const isViewingSpecificBatch =
         selectedMasterlistId !== null && selectedMasterlistId !== undefined;
       const includeAllBatchesForTerm = isViewingSpecificBatch || hasTermFilter;
+      const scopedSY = normalizeSchoolYear(effectiveOfficerSY || activeSchoolYear);
 
       const rawPayload = await callProxy('getOfficerMasterlistRoster', {
         departmentId: profile.department_id,
@@ -599,27 +674,51 @@ export default function StudentMasterlist() {
         masterlist_id: isViewingSpecificBatch ? selectedMasterlistId : undefined,
         rosterScope: includeAllBatchesForTerm ? 'all' : 'active',
         includeInactive: includeAllBatchesForTerm ? true : undefined,
-        schoolYear: isViewingSpecificBatch ? undefined : activeSchoolYear || undefined,
-        school_year: isViewingSpecificBatch ? undefined : activeSchoolYear || undefined,
-        semester: isViewingSpecificBatch ? undefined : activeSemester || undefined,
+        schoolYear: isViewingSpecificBatch
+          ? undefined
+          : scopedSY || undefined,
+        school_year: isViewingSpecificBatch
+          ? undefined
+          : scopedSY || undefined,
+        semester: isViewingSpecificBatch
+          ? undefined
+          : activeSemester || undefined,
       });
       const data = rawPayload?.data || rawPayload || {};
 
-      const serverActiveSY = normalizeSchoolYear(
-        data?.activeSchoolYear || data?.active_school_year || ''
-      );
-      if (serverActiveSY) {
-        setActiveAcademicYear(serverActiveSY);
-      }
-
-      const serverActiveSem = normalizeSemester(
-        data?.activeSemester || data?.active_semester || ''
-      );
-      if (serverActiveSem) {
-        setActiveTermSemester(serverActiveSem);
-      }
-
       if (
+        data?.hasActiveTerm === false ||
+        data?.termDeactivated === true
+      ) {
+        setHasActiveAcademicYear(false);
+        setActiveAcademicYear('');
+        setActiveTermSemester('');
+      } else {
+        const serverActiveSY = normalizeSchoolYear(
+          data?.activeSchoolYear || data?.active_school_year || ''
+        );
+        const serverActiveSem = normalizeSemester(
+          data?.activeSemester || data?.active_semester || ''
+        );
+        if (serverActiveSY) {
+          setHasActiveAcademicYear(true);
+          setActiveAcademicYear(serverActiveSY);
+        }
+        if (serverActiveSem) {
+          setActiveTermSemester(serverActiveSem);
+        }
+      }
+
+      const lockedSY = normalizeSchoolYear(
+        assignedOfficerSY ||
+          data?.officerSchoolYear ||
+          data?.officer_school_year ||
+          ''
+      );
+      if (lockedSY) {
+        setSchoolYear(lockedSY);
+        setSchoolYearOptions([lockedSY]);
+      } else if (
         Array.isArray(data?.availableSchoolYears) &&
         data.availableSchoolYears.length > 0
       ) {
@@ -697,15 +796,17 @@ export default function StudentMasterlist() {
           : [];
 
       if (isViewingSpecificBatch && entriesData.length === 0) {
-        const cachedBatch = uploadHistory.find(
+        const cachedBatch = uploadHistoryRef.current.find(
           (h) => String(h.id) === String(selectedMasterlistId)
         );
-        if (Array.isArray(cachedBatch?.entries) && cachedBatch.entries.length > 0) {
+        if (
+          Array.isArray(cachedBatch?.entries) &&
+          cachedBatch.entries.length > 0
+        ) {
           entriesData = cachedBatch.entries;
         }
       }
 
-      // Sort active batch entries ahead of inactive batch entries when merging
       const activeListIds = new Set(
         lists
           .filter((m) => Boolean(m.is_active ?? m.isActive))
@@ -729,6 +830,7 @@ export default function StudentMasterlist() {
         const normalizedEntries = sortedEntries
           .map((entry) => ({
             entry_id: entry.entry_id,
+            masterlist_id: entry.masterlist_id ?? entry.masterlistId ?? null,
             student_number: String(
               entry.dwcc_id_number || entry.student_number || ''
             ).trim(),
@@ -808,13 +910,14 @@ export default function StudentMasterlist() {
     profile?.department_id,
     profile?.departments?.department_code,
     selectedMasterlistId,
+    assignedOfficerSY,
+    effectiveOfficerSY,
     activeSchoolYear,
     activeSemester,
     hasTermFilter,
-    uploadHistory,
   ]);
 
-  // 2. Fetch Upload History scoped to All Terms or Selected SY / Semester
+  // 2. Fetch Upload History scoped to Officer's Assigned SY and Selected Semester
   const fetchUploadHistory = useCallback(async () => {
     if (!profile?.department_id) {
       setLoadingHistory(false);
@@ -823,11 +926,12 @@ export default function StudentMasterlist() {
     setLoadingHistory(true);
 
     try {
+      const scopedSY = normalizeSchoolYear(effectiveOfficerSY || activeSchoolYear);
       const rawPayload = await callProxy('getOfficerMasterlistHistory', {
         departmentId: profile.department_id,
         department_id: profile.department_id,
-        schoolYear: activeSchoolYear || undefined,
-        school_year: activeSchoolYear || undefined,
+        schoolYear: scopedSY || undefined,
+        school_year: scopedSY || undefined,
         semester: activeSemester || undefined,
       });
       const data = rawPayload?.data || rawPayload || {};
@@ -941,7 +1045,7 @@ export default function StudentMasterlist() {
     } finally {
       setLoadingHistory(false);
     }
-  }, [profile?.department_id, activeSchoolYear, activeSemester]);
+  }, [profile?.department_id, effectiveOfficerSY, activeSchoolYear, activeSemester]);
 
   useEffect(() => {
     if (!termsLoaded) return;
@@ -954,17 +1058,28 @@ export default function StudentMasterlist() {
   }, [termsLoaded, fetchUploadHistory]);
 
   const combinedSchoolYearOptions = useMemo(() => {
+    if (effectiveOfficerSY) {
+      return [effectiveOfficerSY];
+    }
     const derivedFromHistory = uploadHistory
       .map((h) => normalizeSchoolYear(h.schoolYear))
       .filter(Boolean);
     return Array.from(
       new Set([
+        ...(isAcademicYearActive && activeAcademicYear
+          ? [normalizeSchoolYear(activeAcademicYear)]
+          : []),
         ...schoolYearOptions.map(normalizeSchoolYear).filter(Boolean),
         ...derivedFromHistory,
-        ...readSharedSchoolYears(),
       ])
     ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-  }, [schoolYearOptions, uploadHistory]);
+  }, [
+    effectiveOfficerSY,
+    isAcademicYearActive,
+    activeAcademicYear,
+    schoolYearOptions,
+    uploadHistory,
+  ]);
 
   const headerSemesterOptions = useMemo(() => {
     const derivedFromHistory = uploadHistory
@@ -1020,6 +1135,8 @@ export default function StudentMasterlist() {
         '—';
 
       merged.push({
+        entryId: entry.entry_id ?? null,
+        masterlistId: entry.masterlist_id ?? null,
         studentId: entry.student_number,
         fullName: entry.full_name || getUserDisplayName(matchedUser),
         programYear:
@@ -1030,8 +1147,9 @@ export default function StudentMasterlist() {
         email: entry.email || matchedUser?.email || null,
         hasAccount: Boolean(matchedUser),
         gmailVerified:
-          gmailMatches && isValidDwccGmail(entry.email || matchedUser?.email || ''),
-        accountStatus: matchedUser?.account_status || 'No Account Yet',
+          gmailMatches &&
+          isValidDwccGmail(entry.email || matchedUser?.email || ''),
+        accountStatus: matchedUser?.account_status || 'Inactive',
         inMasterlist: true,
       });
     });
@@ -1045,6 +1163,8 @@ export default function StudentMasterlist() {
             : u.departments;
           const uEmail = normalizeEmail(u.email || '');
           merged.push({
+            entryId: null,
+            masterlistId: null,
             studentId: u.dwcc_id_number,
             fullName: getUserDisplayName(u),
             programYear: deptObj?.department_code || 'Student Account',
@@ -1132,17 +1252,143 @@ export default function StudentMasterlist() {
     }
     const syText = activeSchoolYear
       ? formatDisplaySY(activeSchoolYear)
-      : 'All School Years';
+      : 'All Academic Years';
     const semText = activeSemester ? activeSemester : 'All Semesters';
     return `${syText} · ${semText}`;
   }, [selectedMasterlistId, viewedBatchMeta, activeSchoolYear, activeSemester]);
 
+  const openEditStudentModal = (student) => {
+    if (!isAcademicYearActive) return;
+    if (!student?.inMasterlist || !student?.entryId) return;
+    const { course, yearLevel } = splitCourseAndYear(
+      student.programYear,
+      profile?.departments?.department_code || ''
+    );
+    setEditingStudent(student);
+    setEditForm({
+      studentId: student.studentId || '',
+      fullName: student.fullName || '',
+      email: student.email || '',
+      course,
+      yearLevel,
+      gender: normalizeGender(student.gender || '') || 'Male',
+    });
+    setEditErrors([]);
+  };
+
+  const closeEditStudentModal = () => {
+    if (savingEdit) return;
+    setEditingStudent(null);
+    setEditErrors([]);
+  };
+
+  const handleSaveEditedStudent = async (e) => {
+    e.preventDefault();
+    if (!isAcademicYearActive) {
+      setEditErrors([
+        'Actions are disabled because the academic year is not active.',
+      ]);
+      return;
+    }
+    if (!editingStudent?.entryId || !profile?.department_id) return;
+
+    const seenIdsMap = new Map();
+    const seenEmailsMap = new Map();
+    const validation = validateMasterlistRow({
+      studentId: editForm.studentId,
+      fullName: editForm.fullName,
+      email: editForm.email,
+      course: editForm.course,
+      yearLevel: editForm.yearLevel,
+      gender: editForm.gender,
+      seenIdsMap,
+      seenEmailsMap,
+      rowNumber: 1,
+    });
+
+    const duplicateIdInRoster = combinedEnrolledStudents.some(
+      (s) =>
+        s.entryId !== editingStudent.entryId &&
+        String(s.studentId || '').trim().toLowerCase() ===
+          String(editForm.studentId || '').trim().toLowerCase()
+    );
+    if (duplicateIdInRoster) {
+      validation.issues.push(
+        `Student ID "${String(editForm.studentId || '').trim()}" already exists in this roster.`
+      );
+    }
+
+    const cleanEmail = normalizeEmail(editForm.email);
+    const duplicateEmailInRoster = combinedEnrolledStudents.some(
+      (s) =>
+        s.entryId !== editingStudent.entryId &&
+        cleanEmail &&
+        normalizeEmail(s.email || '') === cleanEmail
+    );
+    if (duplicateEmailInRoster) {
+      validation.issues.push(
+        `DWCC Gmail "${cleanEmail}" is already assigned to another student in this roster.`
+      );
+    }
+
+    if (validation.issues.length > 0) {
+      setEditErrors(validation.issues);
+      return;
+    }
+
+    setSavingEdit(true);
+    setEditErrors([]);
+    setUploadBanner(null);
+
+    try {
+      const cleanId = String(editForm.studentId || '').trim();
+      const cleanCourse = String(editForm.course || '').trim();
+      const cleanYear = String(editForm.yearLevel || '').trim();
+      const courseAndYear = `${cleanCourse} - ${cleanYear}`;
+
+      await callProxy('updateMasterlistEntry', {
+        entryId: editingStudent.entryId,
+        entry_id: editingStudent.entryId,
+        masterlistId:
+          editingStudent.masterlistId ?? selectedMasterlistId ?? undefined,
+        masterlist_id:
+          editingStudent.masterlistId ?? selectedMasterlistId ?? undefined,
+        departmentId: profile.department_id,
+        department_id: profile.department_id,
+        dwcc_id_number: cleanId,
+        dwccIdNumber: cleanId,
+        student_number: cleanId,
+        full_name: validation.formattedName,
+        fullName: validation.formattedName,
+        email: cleanEmail,
+        dwcc_gmail: cleanEmail,
+        gmail: cleanEmail,
+        course: cleanCourse,
+        year_level: cleanYear,
+        course_and_year: courseAndYear,
+        courseAndYear,
+        gender: validation.normalizedGender,
+      });
+
+      setUploadBanner({
+        type: 'success',
+        text: `Updated masterlist entry for ${validation.formattedName} (${cleanId}).`,
+      });
+      setEditingStudent(null);
+      await Promise.all([fetchTermRosterAndUsers(), fetchUploadHistory()]);
+    } catch (err) {
+      setEditErrors([
+        err?.message || 'Failed to update student masterlist entry.',
+      ]);
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
   const handleDownloadTemplate = () => {
     const deptCode = profile?.departments?.department_code || 'DEPT';
     const csvContent = [
-      'I.D. No.,Name,DWCC Gmail,Course,Year Level,Gender',
-      `2026-0001,"Dela Cruz, Juan Miguel Santos",j.delacruz@dwcc.edu.ph,${deptCode},1st Year,Male`,
-      `2026-0002,"Dela Cruz, Maria Clara",m.delacruz@dwcc.edu.ph,${deptCode},1st Year,Female`,
+      'I.D. No.,Fullname (Last Name, First Name Middle Name),DWCC Gmail,Course,Year Level,Gender',
     ].join('\n');
 
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
@@ -1158,6 +1404,14 @@ export default function StudentMasterlist() {
 
   const processIncomingFile = (file) => {
     if (!file) return;
+    if (!isAcademicYearActive) {
+      setUploadBanner({
+        type: 'error',
+        text: 'File upload is disabled because there is no active academic year.',
+      });
+      return;
+    }
+
     const validExt = /\.(csv|xlsx|xls)$/i.test(file.name);
     if (!validExt) {
       setUploadBanner({
@@ -1363,7 +1617,9 @@ export default function StudentMasterlist() {
             );
           }
           if (!normGender) {
-            rowErrors.push('Missing or invalid Gender (Male or Female required).');
+            rowErrors.push(
+              'Missing or invalid Gender (Male or Female required).'
+            );
           }
 
           return {
@@ -1391,11 +1647,25 @@ export default function StudentMasterlist() {
   const handleDrop = (e) => {
     e.preventDefault();
     setIsDragging(false);
+    if (!isAcademicYearActive) {
+      setUploadBanner({
+        type: 'error',
+        text: 'File upload is disabled because there is no active academic year.',
+      });
+      return;
+    }
     const file = e.dataTransfer.files?.[0];
     processIncomingFile(file);
   };
 
   const handleSaveMasterlist = async () => {
+    if (!isAcademicYearActive) {
+      setUploadBanner({
+        type: 'error',
+        text: 'Saving a masterlist is disabled while the academic year is not active.',
+      });
+      return;
+    }
     if (!selectedFile || !profile?.department_id || !profile?.user_id) return;
     const cleanSY = normalizeSchoolYear(activeOnlySchoolYearOptions[0] || '');
     const cleanSem = normalizeSemester(activeOnlySemesterOptions[0] || '');
@@ -1528,34 +1798,60 @@ export default function StudentMasterlist() {
     }
   };
 
+  const displayedSY =
+    effectiveOfficerSY || combinedSchoolYearOptions[0] || '';
+
   const headerSelectors = (
-    <div className="flex items-center gap-6">
+    <div className="flex items-center gap-5 rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] px-3.5 py-1.5">
       <div>
-        <p className="text-[10px] font-medium text-gray-400 leading-none">
-          School Year
-        </p>
-        <select
-          value={normalizeSchoolYear(schoolYear)}
-          onChange={(e) => handleSchoolYearChange(e.target.value)}
-          className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+        <label
+          htmlFor="masterlist-sy-select"
+          className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
         >
-          <option value="">All School Years</option>
-          {combinedSchoolYearOptions.map((sy) => (
-            <option key={sy} value={sy}>
-              {formatDisplaySY(sy)}
-            </option>
-          ))}
-        </select>
+          Academic Year
+        </label>
+        {effectiveOfficerSY ? (
+          <div
+            id="masterlist-sy-select"
+            className="text-xs font-bold text-gray-900 mt-1 pr-2 flex items-center gap-1.5"
+          >
+            <span>{formatDisplaySY(effectiveOfficerSY)}</span>
+            {isAcademicYearActive &&
+              effectiveOfficerSY === activeAcademicYear && (
+                <span className="text-[10px] font-semibold text-[#1D4B2C]">
+                  (Active)
+                </span>
+              )}
+          </div>
+        ) : (
+          <select
+            id="masterlist-sy-select"
+            value={normalizeSchoolYear(schoolYear)}
+            onChange={(e) => handleSchoolYearChange(e.target.value)}
+            className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+          >
+            <option value="">All Academic Years</option>
+            {combinedSchoolYearOptions.map((sy) => (
+              <option key={sy} value={sy}>
+                {formatDisplaySY(sy)}
+              </option>
+            ))}
+          </select>
+        )}
       </div>
 
-      <div className="h-6 w-px bg-gray-200" />
+      <div className="h-6 w-px bg-[#C6DFCF]" />
 
       <div>
-        <p className="text-[10px] font-medium text-gray-400 leading-none">
+        <label
+          htmlFor="masterlist-sem-select"
+          className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
+        >
           Semester
-        </p>
+        </label>
         <select
-          value={normalizeSemester(semester)}
+          id="masterlist-sem-select"
+          value={semester}
           onChange={(e) => handleSemesterChange(e.target.value)}
           className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
         >
@@ -1579,11 +1875,14 @@ export default function StudentMasterlist() {
     >
       <div className="space-y-6">
         {/* PAGE HEADER */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 rounded-2xl border border-[#DCE8E0] bg-gradient-to-r from-[#F7FAF8] via-white to-white p-5 sm:p-6 shadow-2xs">
           <div>
-            <p className="text-[11px] font-bold tracking-wider uppercase text-gray-400">
-              STUDENT MANAGEMENT / MASTERLIST
-            </p>
+            <div className="inline-flex items-center gap-2">
+              <span className="h-2 w-2 rounded-full bg-[#1D4B2C]" />
+              <p className="text-[11px] font-bold tracking-wider uppercase text-[#1D4B2C]">
+                {departmentName}
+              </p>
+            </div>
             <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900 mt-1">
               Department Student Masterlist
             </h1>
@@ -1595,24 +1894,25 @@ export default function StudentMasterlist() {
           <div className="flex flex-wrap items-center gap-3 shrink-0">
             <button
               type="button"
+              disabled={!isAcademicYearActive}
               onClick={() => navigate('/officers/masterlist/rfid-registration')}
-              className="inline-flex items-center gap-2 px-4 py-3 rounded-2xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold shadow-2xs transition-colors"
+              className="inline-flex items-center gap-2 px-4 py-3 rounded-2xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold shadow-2xs transition-colors disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
             >
               <CreditCard className="w-4 h-4" />
               <span>Register Student RFID</span>
             </button>
 
-            <div className="inline-flex items-center gap-3 px-4 py-3 rounded-2xl bg-[#E1EFE6]/75 border border-[#C6DFCF]">
+            <div className="inline-flex items-center gap-3 px-4 py-2.5 rounded-2xl bg-[#E1EFE6]/80 border border-[#C6DFCF]">
               <div className="w-7 h-7 rounded-full bg-[#1D4B2C]/10 text-[#1D4B2C] flex items-center justify-center">
                 <CheckCircle2 className="w-4 h-4" />
               </div>
               <div>
-                <p className="text-xs font-bold text-[#1D4B2C] leading-tight">
+                <p className="text-xs font-bold text-[#1D4B2C] leading-tight tabular-nums">
                   {loadingRoster
                     ? 'Loading roster...'
                     : `${combinedEnrolledStudents.length.toLocaleString()} enrolled students`}
                 </p>
-                <p className="text-[11px] text-[#1D4B2C]/80 mt-0.5">
+                <p className="text-[11px] text-[#1D4B2C]/80 mt-0.5 tabular-nums">
                   {withAccountCount} with account · {withoutAccountCount} without account
                 </p>
               </div>
@@ -1621,7 +1921,7 @@ export default function StudentMasterlist() {
         </div>
 
         {/* SECTION 1: IMPORT CSV / EXCEL FILE */}
-        <section className="rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs space-y-5">
+        <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-5">
           <div className="flex items-start justify-between gap-4">
             <div>
               <h2 className="text-base font-bold text-gray-900">
@@ -1642,21 +1942,35 @@ export default function StudentMasterlist() {
             <button
               type="button"
               onClick={handleDownloadTemplate}
-              className="text-xs font-semibold text-[#1D4B2C] hover:underline shrink-0"
+              className="text-xs font-semibold text-[#1D4B2C] hover:underline shrink-0 cursor-pointer"
             >
               Download template
             </button>
           </div>
 
+          {termsLoaded && !isAcademicYearActive && (
+            <div className="p-3.5 rounded-xl border border-amber-200 bg-amber-50/90 text-xs text-amber-900 flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+              <span>
+                Actions are disabled because there is currently no active academic year. You can still view existing rosters, search/verify records, and review upload history.
+              </span>
+            </div>
+          )}
+
           {uploadBanner && (
             <div
-              className={`p-3 rounded-xl border text-xs font-medium ${
+              className={`p-3.5 rounded-xl border text-xs font-medium flex items-start gap-2.5 ${
                 uploadBanner.type === 'error'
                   ? 'bg-red-50 border-red-200 text-red-700'
                   : 'bg-[#F2F7F4] border-[#C6DFCF] text-[#1D4B2C]'
               }`}
             >
-              {uploadBanner.text}
+              {uploadBanner.type === 'error' ? (
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-[#1D4B2C]" />
+              )}
+              <span>{uploadBanner.text}</span>
             </div>
           )}
 
@@ -1664,18 +1978,25 @@ export default function StudentMasterlist() {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 w-full md:max-w-md">
               <div>
                 <label className="block text-[11px] font-semibold text-gray-700 mb-1.5">
-                  Active Academic Year
+                  Assigned / Active Academic Year
                 </label>
                 <input
                   type="text"
                   disabled
                   readOnly
                   value={
-                    activeOnlySchoolYearOptions.length === 0
-                      ? 'No active academic year'
-                      : `${formatDisplaySY(activeOnlySchoolYearOptions[0])} (Active)`
+                    activeOnlySchoolYearOptions.length > 0
+                      ? `${formatDisplaySY(activeOnlySchoolYearOptions[0])}${
+                          isAcademicYearActive &&
+                          activeOnlySchoolYearOptions[0] === activeAcademicYear
+                            ? ' (Active)'
+                            : ''
+                        }`
+                      : displayedSY
+                        ? `${formatDisplaySY(displayedSY)} (Inactive)`
+                        : 'No active academic year'
                   }
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 text-xs font-medium text-gray-900 bg-gray-50 focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15 disabled:cursor-not-allowed disabled:opacity-90"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 text-xs font-semibold text-gray-900 bg-[#FAFDFB] focus:outline-none disabled:cursor-not-allowed disabled:opacity-95"
                 />
               </div>
 
@@ -1688,11 +2009,11 @@ export default function StudentMasterlist() {
                   disabled
                   readOnly
                   value={
-                    activeOnlySemesterOptions.length === 0
+                    !isAcademicYearActive || activeOnlySemesterOptions.length === 0
                       ? 'No active semester'
                       : `${activeOnlySemesterOptions[0]} (Active)`
                   }
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 text-xs font-medium text-gray-900 bg-gray-50 focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15 disabled:cursor-not-allowed disabled:opacity-90"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 text-xs font-semibold text-gray-900 bg-[#FAFDFB] focus:outline-none disabled:cursor-not-allowed disabled:opacity-95"
                 />
               </div>
             </div>
@@ -1706,21 +2027,28 @@ export default function StudentMasterlist() {
           <div
             onDragOver={(e) => {
               e.preventDefault();
-              setIsDragging(true);
+              if (isAcademicYearActive) setIsDragging(true);
             }}
             onDragLeave={() => setIsDragging(false)}
             onDrop={handleDrop}
-            onClick={() => fileInputRef.current?.click()}
-            className={`rounded-2xl border-2 border-dashed px-6 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 cursor-pointer transition-colors ${
-              isDragging
-                ? 'border-[#1D4B2C] bg-[#E1EFE6]/50'
-                : 'border-gray-200 bg-[#FAFDFB] hover:border-[#1D4B2C]/50'
+            onClick={() => {
+              if (!isAcademicYearActive) return;
+              fileInputRef.current?.click();
+            }}
+            aria-disabled={!isAcademicYearActive}
+            className={`rounded-2xl border-2 border-dashed px-6 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 transition-colors ${
+              !isAcademicYearActive
+                ? 'border-gray-200 bg-gray-50/80 opacity-60 cursor-not-allowed'
+                : isDragging
+                  ? 'border-[#1D4B2C] bg-[#E1EFE6]/50 cursor-pointer'
+                  : 'border-[#DCE8E0] bg-[#FAFDFB] hover:border-[#1D4B2C]/50 hover:bg-[#F7FAF8] cursor-pointer'
             }`}
           >
             <input
               ref={fileInputRef}
               type="file"
               accept=".csv,.xlsx,.xls"
+              disabled={!isAcademicYearActive}
               onChange={handleFileInputChange}
               className="hidden"
             />
@@ -1741,18 +2069,20 @@ export default function StudentMasterlist() {
 
             <button
               type="button"
+              disabled={!isAcademicYearActive}
               onClick={(e) => {
                 e.stopPropagation();
+                if (!isAcademicYearActive) return;
                 fileInputRef.current?.click();
               }}
-              className="px-4 py-2 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-xs font-semibold text-gray-700 shadow-2xs shrink-0"
+              className="px-4 py-2 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-xs font-semibold text-gray-700 shadow-2xs shrink-0 disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
             >
               Browse files
             </button>
           </div>
 
           {selectedFile && (
-            <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-[#F7FAF8] border border-gray-200/80">
+            <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-[#F7FAF8] border border-[#DCE8E0]">
               <div className="flex items-center gap-2.5 min-w-0">
                 <FileSpreadsheet className="w-4 h-4 text-[#1D4B2C] shrink-0" />
                 <span className="text-xs font-semibold text-gray-900 truncate">
@@ -1761,7 +2091,7 @@ export default function StudentMasterlist() {
               </div>
 
               <div className="flex items-center gap-4 shrink-0">
-                <span className="text-[11px] text-gray-400 hidden sm:inline">
+                <span className="text-[11px] text-gray-500 hidden sm:inline tabular-nums">
                   {selectedFile.sizeLabel} · {validParsedRows.length} valid /{' '}
                   {invalidParsedRows.length} errors ·{' '}
                   {selectedFile.statusLabel}
@@ -1773,7 +2103,7 @@ export default function StudentMasterlist() {
                     setParsedRows([]);
                     setUploadBanner(null);
                   }}
-                  className="text-gray-400 hover:text-gray-700 p-1"
+                  className="text-gray-400 hover:text-gray-700 p-1 cursor-pointer"
                   aria-label="Remove file"
                 >
                   <X className="w-3.5 h-3.5" />
@@ -1785,8 +2115,12 @@ export default function StudentMasterlist() {
           <div className="pt-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-xs font-semibold text-gray-700 transition-colors"
+              disabled={!isAcademicYearActive}
+              onClick={() => {
+                if (!isAcademicYearActive) return;
+                fileInputRef.current?.click();
+              }}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-gray-200 bg-white hover:bg-[#F7FAF8] text-xs font-semibold text-gray-700 transition-colors disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5 text-gray-500" />
               <span>Replace / Re-upload Masterlist</span>
@@ -1801,7 +2135,7 @@ export default function StudentMasterlist() {
                 type="button"
                 disabled={!selectedFile || parsedRows.length === 0}
                 onClick={() => setShowPreviewModal(true)}
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold transition-colors disabled:opacity-40"
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold transition-colors disabled:opacity-40 cursor-pointer"
               >
                 <Eye className="w-3.5 h-3.5" />
                 <span>Preview Parsed Rows</span>
@@ -1810,13 +2144,14 @@ export default function StudentMasterlist() {
               <button
                 type="button"
                 disabled={
+                  !isAcademicYearActive ||
                   !selectedFile ||
                   savingRoster ||
                   validParsedRows.length === 0 ||
                   invalidParsedRows.length > 0
                 }
                 onClick={handleSaveMasterlist}
-                className="px-5 py-2.5 rounded-xl bg-[#E5EAE7] hover:bg-[#1D4B2C] hover:text-white text-gray-700 text-xs font-semibold transition-colors disabled:opacity-40"
+                className="px-5 py-2.5 rounded-xl bg-[#E5EAE7] hover:bg-[#1D4B2C] hover:text-white text-gray-700 text-xs font-semibold transition-colors disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
               >
                 {savingRoster ? 'Saving...' : 'Save'}
               </button>
@@ -1825,23 +2160,23 @@ export default function StudentMasterlist() {
         </section>
 
         {/* SECTION 2: SEARCH & VERIFY ROSTER + MASTERLIST ENTRIES */}
-        <section className="rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs space-y-5">
+        <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-5">
           <div className="flex items-start justify-between gap-4">
             <div>
               <h2 className="text-base font-bold text-gray-900">
                 Search &amp; Verify Roster
               </h2>
               <p className="text-xs text-gray-500 mt-0.5">
-                Confirm enrollment, official DWCC Gmail sign-up eligibility, and walk-in check-ins.
+                Confirm enrollment, official DWCC Gmail sign-up eligibility, edit incorrect student details, and verify walk-in check-ins.
               </p>
             </div>
-            <div className="w-8 h-8 rounded-lg bg-[#F2F7F4] text-[#1D4B2C] flex items-center justify-center shrink-0">
+            <div className="w-9 h-9 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center shrink-0">
               <ShieldCheck className="w-4 h-4" />
             </div>
           </div>
 
           {selectedMasterlistId && (
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-amber-50/80 border border-amber-200/80 text-xs">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-amber-50/90 border border-amber-200/90 text-xs">
               <span className="text-amber-900 font-medium">
                 Viewing entries from uploaded batch:{' '}
                 <strong className="font-bold">{activeScopeLabel}</strong>
@@ -1852,7 +2187,7 @@ export default function StudentMasterlist() {
                   setSelectedMasterlistId(null);
                   setViewedBatchMeta(null);
                 }}
-                className="text-xs font-semibold text-[#1D4B2C] hover:underline shrink-0"
+                className="text-xs font-semibold text-[#1D4B2C] hover:underline shrink-0 cursor-pointer"
               >
                 Back to active roster
               </button>
@@ -1877,7 +2212,7 @@ export default function StudentMasterlist() {
             <button
               type="submit"
               disabled={!searchQuery.trim()}
-              className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold transition-colors disabled:opacity-40 shrink-0"
+              className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold transition-colors disabled:opacity-40 shrink-0 cursor-pointer"
             >
               <span>Verify student</span>
               <ArrowRight className="w-3.5 h-3.5" />
@@ -1893,7 +2228,7 @@ export default function StudentMasterlist() {
                 <button
                   type="button"
                   onClick={() => setVerifications([])}
-                  className="text-gray-400 hover:text-gray-600"
+                  className="text-gray-400 hover:text-gray-600 cursor-pointer"
                 >
                   Clear checks
                 </button>
@@ -1907,8 +2242,8 @@ export default function StudentMasterlist() {
                       key={`${item.id}-${idx}`}
                       className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 rounded-xl border ${
                         isEligible
-                          ? 'bg-[#F7FAF8] border-gray-200/80'
-                          : 'bg-red-50/40 border-red-200/70'
+                          ? 'bg-[#F7FAF8] border-[#DCE8E0]'
+                          : 'bg-red-50/50 border-red-200/80'
                       }`}
                     >
                       <div className="flex items-center gap-4 min-w-0">
@@ -1919,7 +2254,7 @@ export default function StudentMasterlist() {
                           <p className="text-xs font-bold text-gray-900 truncate">
                             {item.name}
                           </p>
-                          <p className="text-[11px] text-gray-400 truncate">
+                          <p className="text-[11px] text-gray-500 truncate">
                             {item.meta}
                           </p>
                         </div>
@@ -1930,12 +2265,12 @@ export default function StudentMasterlist() {
                           {item.note}
                         </span>
                         {isEligible ? (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-semibold">
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#E1EFE6] text-[#1D4B2C] border border-[#C6DFCF] text-[11px] font-semibold">
                             <CheckCircle2 className="w-3 h-3" />
                             <span>Eligible</span>
                           </span>
                         ) : (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-red-100/80 text-red-700 text-[11px] font-semibold">
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-rose-50 text-rose-700 border border-rose-200 text-[11px] font-semibold">
                             <AlertTriangle className="w-3 h-3" />
                             <span>Not found</span>
                           </span>
@@ -1969,7 +2304,7 @@ export default function StudentMasterlist() {
                     key={tab.id}
                     type="button"
                     onClick={() => setAccountFilter(tab.id)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer tabular-nums ${
                       accountFilter === tab.id
                         ? 'bg-[#E1EFE6] text-[#1D4B2C]'
                         : 'text-gray-500 hover:bg-gray-50 hover:text-gray-800'
@@ -1980,28 +2315,29 @@ export default function StudentMasterlist() {
                 ))}
               </div>
 
-              <span className="text-[11px] text-gray-400">
-                Roster scope · {activeScopeLabel}
+              <span className="inline-flex items-center rounded-full bg-[#F2F7F4] border border-[#DCE8E0] px-2.5 py-0.5 text-[11px] font-medium text-[#1D4B2C]">
+                Scope: {activeScopeLabel}
               </span>
             </div>
 
             <div className="overflow-x-auto border border-gray-100 rounded-xl">
               <table className="w-full text-left border-collapse">
                 <thead>
-                  <tr className="bg-[#F7FAF8] text-[10px] font-bold uppercase tracking-wider text-gray-400 border-b border-gray-100">
+                  <tr className="bg-[#FAFDFB] text-[10px] font-bold uppercase tracking-wider text-gray-400 border-b border-gray-100">
                     <th className="py-3 px-4">Student ID</th>
                     <th className="py-3 px-3">Student Name &amp; DWCC Gmail</th>
                     <th className="py-3 px-3 text-center">Program / Year</th>
                     <th className="py-3 px-3 text-center">Gender</th>
                     <th className="py-3 px-3 text-center">Portal Account</th>
-                    <th className="py-3 px-4 text-right">Term Status</th>
+                    <th className="py-3 px-3 text-right">Term Status</th>
+                    <th className="py-3 px-4 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100 text-xs">
                   {loadingRoster ? (
                     <tr>
                       <td
-                        colSpan="6"
+                        colSpan="7"
                         className="py-8 text-center text-gray-400"
                       >
                         Loading enrolled students for {activeScopeLabel}...
@@ -2010,7 +2346,7 @@ export default function StudentMasterlist() {
                   ) : filteredRoster.length === 0 ? (
                     <tr>
                       <td
-                        colSpan="6"
+                        colSpan="7"
                         className="py-8 text-center text-gray-400"
                       >
                         No enrolled students match the current filter for{' '}
@@ -2020,8 +2356,10 @@ export default function StudentMasterlist() {
                   ) : (
                     filteredRoster.map((student, index) => (
                       <tr
-                        key={`${student.studentId}-${index}`}
-                        className="hover:bg-[#F7FAF8] transition-colors"
+                        key={`${student.entryId ?? student.studentId}-${index}`}
+                        className={`${
+                          index % 2 === 1 ? 'bg-[#FAFDFB]/70' : 'bg-white'
+                        } hover:bg-[#F2F7F4]/70 transition-colors`}
                       >
                         <td className="py-3 px-4 font-mono font-bold text-gray-900 whitespace-nowrap">
                           {student.studentId}
@@ -2042,27 +2380,42 @@ export default function StudentMasterlist() {
                         </td>
                         <td className="py-3 px-3 whitespace-nowrap text-center">
                           {student.hasAccount ? (
-                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-semibold">
+                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#E1EFE6] text-[#1D4B2C] border border-[#C6DFCF] text-[11px] font-semibold">
                               <UserCheck className="w-3 h-3" />
-                              <span>Has Account ({student.accountStatus})</span>
+                              <span>{student.accountStatus}</span>
                             </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-50 text-amber-800 border border-amber-200/80 text-[11px] font-semibold">
+                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 border border-amber-200/80 text-[11px] font-semibold">
                               <UserX className="w-3 h-3" />
-                              <span>No Account Yet</span>
+                              <span>Inactive</span>
                             </span>
                           )}
                         </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <td className="py-3 px-3 text-right whitespace-nowrap">
                           {student.inMasterlist ? (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#F2F7F4] text-[#1D4B2C] text-[11px] font-semibold">
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#F2F7F4] text-[#1D4B2C] text-[11px] font-semibold">
                               <CheckCircle2 className="w-3 h-3" />
                               <span>Enrolled</span>
                             </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-gray-100 text-gray-600 text-[11px] font-semibold">
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-gray-100 text-gray-600 text-[11px] font-semibold">
                               <span>Account Only</span>
                             </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          {student.inMasterlist && student.entryId ? (
+                            <button
+                              type="button"
+                              disabled={!isAcademicYearActive}
+                              onClick={() => openEditStudentModal(student)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-gray-200 bg-white hover:border-[#1D4B2C] hover:text-[#1D4B2C] text-[11px] font-semibold text-gray-700 transition-colors disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              <span>Edit</span>
+                            </button>
+                          ) : (
+                            <span className="text-[11px] text-gray-300">—</span>
                           )}
                         </td>
                       </tr>
@@ -2075,7 +2428,7 @@ export default function StudentMasterlist() {
         </section>
 
         {/* SECTION 3: UPLOAD HISTORY */}
-        <section className="rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs space-y-5">
+        <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-5">
           <div>
             <h2 className="text-base font-bold text-gray-900">Upload History</h2>
             <p className="text-xs text-gray-500 mt-0.5">
@@ -2084,7 +2437,7 @@ export default function StudentMasterlist() {
           </div>
 
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <span className="text-[11px] text-gray-400">
+            <span className="text-[11px] text-gray-400 tabular-nums">
               {filteredHistory.length} uploads in {activeScopeLabel}
             </span>
             {selectedMasterlistId && (
@@ -2094,21 +2447,21 @@ export default function StudentMasterlist() {
                   setSelectedMasterlistId(null);
                   setViewedBatchMeta(null);
                 }}
-                className="text-xs font-semibold text-[#1D4B2C] hover:underline self-start sm:self-auto"
+                className="text-xs font-semibold text-[#1D4B2C] hover:underline self-start sm:self-auto cursor-pointer"
               >
                 Return to active roster
               </button>
             )}
           </div>
 
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto border border-gray-100 rounded-xl">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="text-[10px] font-bold uppercase tracking-wider text-gray-400 border-b border-gray-100">
-                  <th className="py-3 pr-4">File Name</th>
+                <tr className="bg-[#FAFDFB] text-[10px] font-bold uppercase tracking-wider text-gray-400 border-b border-gray-100">
+                  <th className="py-3 px-4">File Name</th>
                   <th className="py-3 px-3">Upload Date</th>
                   <th className="py-3 px-3">Total Student Rows Parsed</th>
-                  <th className="py-3 pl-3 text-right">
+                  <th className="py-3 px-4 text-right">
                     Verification Match Status
                   </th>
                 </tr>
@@ -2127,7 +2480,7 @@ export default function StudentMasterlist() {
                     </td>
                   </tr>
                 ) : (
-                  filteredHistory.map((row) => {
+                  filteredHistory.map((row, idx) => {
                     const isSelected = selectedMasterlistId === row.id;
                     return (
                       <tr
@@ -2135,11 +2488,13 @@ export default function StudentMasterlist() {
                         onClick={() => setSelectedMasterlistId(row.id)}
                         className={`cursor-pointer transition-colors ${
                           isSelected
-                            ? 'bg-[#E1EFE6]/55'
-                            : 'hover:bg-[#F7FAF8]'
+                            ? 'bg-[#E1EFE6]/60'
+                            : idx % 2 === 1
+                              ? 'bg-[#FAFDFB]/70 hover:bg-[#F2F7F4]/70'
+                              : 'bg-white hover:bg-[#F2F7F4]/70'
                         }`}
                       >
-                        <td className="py-3.5 pr-4">
+                        <td className="py-3.5 px-4">
                           <div className="flex items-start gap-2.5">
                             <FileSpreadsheet className="w-4 h-4 text-gray-400 mt-0.5 shrink-0" />
                             <div>
@@ -2148,9 +2503,9 @@ export default function StudentMasterlist() {
                                   {row.fileName}
                                 </p>
                                 <span
-                                  className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
                                     row.isActive
-                                      ? 'bg-[#E1EFE6] text-[#1D4B2C]'
+                                      ? 'bg-[#E1EFE6] text-[#1D4B2C] border border-[#C6DFCF]'
                                       : 'bg-gray-100 text-gray-600'
                                   }`}
                                 >
@@ -2169,20 +2524,20 @@ export default function StudentMasterlist() {
                             </div>
                           </div>
                         </td>
-                        <td className="py-3.5 px-3 text-gray-500 whitespace-nowrap">
+                        <td className="py-3.5 px-3 text-gray-500 whitespace-nowrap tabular-nums">
                           {row.uploadDate}
                         </td>
-                        <td className="py-3.5 px-3 font-bold text-gray-900">
+                        <td className="py-3.5 px-3 font-bold text-gray-900 tabular-nums">
                           {row.rowsParsed.toLocaleString()}
                         </td>
-                        <td className="py-3.5 pl-3 text-right whitespace-nowrap">
+                        <td className="py-3.5 px-4 text-right whitespace-nowrap">
                           {row.status === 'Matched' ? (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-semibold">
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#E1EFE6] text-[#1D4B2C] border border-[#C6DFCF] text-[11px] font-semibold">
                               <CheckCircle2 className="w-3 h-3" />
                               <span>Matched</span>
                             </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-50 text-amber-800 border border-amber-200/80 text-[11px] font-semibold">
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 border border-amber-200/80 text-[11px] font-semibold">
                               <AlertTriangle className="w-3 h-3" />
                               <span>Pending Sign-Ups</span>
                             </span>
@@ -2205,6 +2560,197 @@ export default function StudentMasterlist() {
         </section>
       </div>
 
+      {/* EDIT STUDENT MASTERLIST ENTRY MODAL */}
+      {editingStudent && isAcademicYearActive && (
+        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-gray-200 max-w-lg w-full p-6 shadow-xl space-y-4">
+            <div className="flex items-start justify-between gap-4 border-b border-gray-100 pb-4">
+              <div>
+                <h3 className="text-base font-bold text-gray-900">
+                  Edit Student Masterlist Entry
+                </h3>
+                <p className="text-xs text-gray-500 mt-0.5">
+                  Update student details for{' '}
+                  <span className="font-mono font-semibold text-gray-800">
+                    {editingStudent.studentId}
+                  </span>
+                  .
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={closeEditStudentModal}
+                disabled={savingEdit}
+                className="p-1.5 rounded-lg text-gray-400 hover:bg-gray-100 hover:text-gray-700 cursor-pointer disabled:opacity-40"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {editErrors.length > 0 && (
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 space-y-1">
+                {editErrors.map((errMsg, idx) => (
+                  <p key={idx}>{errMsg}</p>
+                ))}
+              </div>
+            )}
+
+            <form onSubmit={handleSaveEditedStudent} className="space-y-3.5">
+              <div>
+                <label
+                  htmlFor="edit-student-id"
+                  className="block text-[11px] font-semibold text-gray-700 mb-1"
+                >
+                  Student I.D. No.
+                </label>
+                <input
+                  id="edit-student-id"
+                  type="text"
+                  value={editForm.studentId}
+                  onChange={(e) =>
+                    setEditForm((prev) => ({
+                      ...prev,
+                      studentId: e.target.value,
+                    }))
+                  }
+                  className="w-full px-3.5 py-2 rounded-xl border border-gray-200 text-xs font-mono text-gray-900 focus:outline-none focus:border-[#1D4B2C]"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="edit-student-name"
+                  className="block text-[11px] font-semibold text-gray-700 mb-1"
+                >
+                  Full Name (Lastname, firstname secondname [middle name])
+                </label>
+                <input
+                  id="edit-student-name"
+                  type="text"
+                  value={editForm.fullName}
+                  onChange={(e) =>
+                    setEditForm((prev) => ({
+                      ...prev,
+                      fullName: e.target.value,
+                    }))
+                  }
+                  placeholder="Dela Cruz, Juan Miguel Santos"
+                  className="w-full px-3.5 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C]"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="edit-student-email"
+                  className="block text-[11px] font-semibold text-gray-700 mb-1"
+                >
+                  DWCC Gmail (@dwcc.edu.ph)
+                </label>
+                <input
+                  id="edit-student-email"
+                  type="email"
+                  value={editForm.email}
+                  onChange={(e) =>
+                    setEditForm((prev) => ({
+                      ...prev,
+                      email: e.target.value,
+                    }))
+                  }
+                  placeholder="j.delacruz@dwcc.edu.ph"
+                  className="w-full px-3.5 py-2 rounded-xl border border-gray-200 text-xs font-mono text-gray-900 focus:outline-none focus:border-[#1D4B2C]"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label
+                    htmlFor="edit-student-course"
+                    className="block text-[11px] font-semibold text-gray-700 mb-1"
+                  >
+                    Course
+                  </label>
+                  <input
+                    id="edit-student-course"
+                    type="text"
+                    value={editForm.course}
+                    onChange={(e) =>
+                      setEditForm((prev) => ({
+                        ...prev,
+                        course: e.target.value,
+                      }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C]"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="edit-student-year"
+                    className="block text-[11px] font-semibold text-gray-700 mb-1"
+                  >
+                    Year Level
+                  </label>
+                  <input
+                    id="edit-student-year"
+                    type="text"
+                    value={editForm.yearLevel}
+                    onChange={(e) =>
+                      setEditForm((prev) => ({
+                        ...prev,
+                        yearLevel: e.target.value,
+                      }))
+                    }
+                    placeholder="1st Year"
+                    className="w-full px-3 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 focus:outline-none focus:border-[#1D4B2C]"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="edit-student-gender"
+                    className="block text-[11px] font-semibold text-gray-700 mb-1"
+                  >
+                    Gender
+                  </label>
+                  <select
+                    id="edit-student-gender"
+                    value={editForm.gender}
+                    onChange={(e) =>
+                      setEditForm((prev) => ({
+                        ...prev,
+                        gender: e.target.value,
+                      }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 bg-white focus:outline-none focus:border-[#1D4B2C]"
+                  >
+                    <option value="Male">Male</option>
+                    <option value="Female">Female</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-gray-100">
+                <button
+                  type="button"
+                  onClick={closeEditStudentModal}
+                  disabled={savingEdit}
+                  className="px-4 py-2 rounded-xl border border-gray-200 text-xs font-semibold text-gray-700 hover:bg-gray-50 cursor-pointer disabled:opacity-40"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingEdit || !isAcademicYearActive}
+                  className="px-4 py-2 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
+                >
+                  {savingEdit ? 'Saving Changes...' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* PREVIEW PARSED ROWS MODAL */}
       {showPreviewModal && selectedFile && (
         <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
@@ -2214,7 +2760,7 @@ export default function StudentMasterlist() {
                 <h3 className="text-base font-bold text-gray-900">
                   Preview Parsed Roster Rows
                 </h3>
-                <p className="text-xs text-gray-500 mt-0.5">
+                <p className="text-xs text-gray-500 mt-0.5 tabular-nums">
                   {selectedFile.name} · {activeScopeLabel} ·{' '}
                   {validParsedRows.length} valid · {invalidParsedRows.length}{' '}
                   with errors
@@ -2223,7 +2769,7 @@ export default function StudentMasterlist() {
               <button
                 type="button"
                 onClick={() => setShowPreviewModal(false)}
-                className="p-1.5 rounded-lg text-gray-400 hover:bg-gray-100 hover:text-gray-700"
+                className="p-1.5 rounded-lg text-gray-400 hover:bg-gray-100 hover:text-gray-700 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -2237,7 +2783,7 @@ export default function StudentMasterlist() {
 
             <div className="max-h-80 overflow-y-auto border border-gray-100 rounded-xl">
               <table className="w-full text-left text-xs">
-                <thead className="bg-[#F7FAF8] text-[10px] font-bold uppercase tracking-wider text-gray-500 border-b border-gray-100">
+                <thead className="bg-[#FAFDFB] text-[10px] font-bold uppercase tracking-wider text-gray-500 border-b border-gray-100">
                   <tr>
                     <th className="py-2.5 px-3">Row</th>
                     <th className="py-2.5 px-3">Student ID</th>
@@ -2258,7 +2804,7 @@ export default function StudentMasterlist() {
                         key={`${r.studentId}-${r.rowNumber}-${i}`}
                         className={hasErr ? 'bg-red-50/50' : ''}
                       >
-                        <td className="py-2.5 px-3 text-gray-400 font-mono">
+                        <td className="py-2.5 px-3 text-gray-400 font-mono tabular-nums">
                           {r.rowNumber}
                         </td>
                         <td className="py-2.5 px-3 font-mono font-semibold text-gray-900">
@@ -2283,12 +2829,12 @@ export default function StudentMasterlist() {
                               {r.errors.join(' ')}
                             </span>
                           ) : r.hasAccount ? (
-                            <span className="px-2 py-0.5 rounded bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-semibold">
-                              Valid · Has Account
+                            <span className="px-2.5 py-0.5 rounded-full bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-semibold">
+                              Valid · Active
                             </span>
                           ) : (
-                            <span className="px-2 py-0.5 rounded bg-[#F2F7F4] text-[#1D4B2C] text-[11px] font-semibold">
-                              Valid · Awaiting Sign-Up
+                            <span className="px-2.5 py-0.5 rounded-full bg-[#F2F7F4] text-[#1D4B2C] text-[11px] font-semibold">
+                              Valid · Inactive
                             </span>
                           )}
                         </td>
@@ -2303,20 +2849,22 @@ export default function StudentMasterlist() {
               <button
                 type="button"
                 onClick={() => setShowPreviewModal(false)}
-                className="px-4 py-2 rounded-xl border border-gray-200 text-xs font-semibold text-gray-700 hover:bg-gray-50"
+                className="px-4 py-2 rounded-xl border border-gray-200 text-xs font-semibold text-gray-700 hover:bg-gray-50 cursor-pointer"
               >
                 Close
               </button>
               <button
                 type="button"
                 disabled={
-                  invalidParsedRows.length > 0 || validParsedRows.length === 0
+                  !isAcademicYearActive ||
+                  invalidParsedRows.length > 0 ||
+                  validParsedRows.length === 0
                 }
                 onClick={async () => {
                   setShowPreviewModal(false);
                   await handleSaveMasterlist();
                 }}
-                className="px-4 py-2 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold disabled:opacity-40"
+                className="px-4 py-2 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
               >
                 Confirm &amp; Save Roster
               </button>

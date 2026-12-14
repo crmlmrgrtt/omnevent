@@ -1,8 +1,41 @@
-import { useEffect, useState } from 'react';
-import { Eye, EyeOff } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Navigate } from 'react-router-dom';
+import {
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Lock,
+  Save,
+  ShieldCheck,
+  UserCheck,
+} from 'lucide-react';
 import SidebarLayout from '../shared/SidebarLayout';
 import { callProxy } from '../lib/backendProxy';
 import { useAuth } from '../context/AuthContext';
+
+const CLOSED_ACCOUNT_CERTIFICATES_ROUTE = '/closed/certificates';
+
+function isClosedAccount(profile) {
+  return (
+    String(profile?.account_status ?? profile?.status ?? '')
+      .trim()
+      .toLowerCase() === 'closed'
+  );
+}
+
+function getInitials(name = '', email = '') {
+  const cleanName = String(name || '').trim();
+  if (cleanName) {
+    const parts = cleanName.split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) {
+      return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+    }
+    return cleanName.slice(0, 2).toUpperCase();
+  }
+  const cleanEmail = String(email || '').trim();
+  return cleanEmail ? cleanEmail.slice(0, 2).toUpperCase() : 'DW';
+}
 
 export default function Setting({
   profile: propProfile = null,
@@ -13,6 +46,7 @@ export default function Setting({
 }) {
   const { profile: authProfile, role: authRole } = useAuth();
   const activeProfile = propProfile || authProfile || null;
+  const isClosed = isClosedAccount(activeProfile);
   const currentRole =
     activeProfile?.roles?.role_name || activeProfile?.role || authRole || '';
   const isStudent = String(currentRole).trim().toLowerCase() === 'student';
@@ -53,6 +87,33 @@ export default function Setting({
       : '—');
 
   const roleValue = currentRole || '—';
+  const accountStatusValue = activeProfile?.account_status || 'Active';
+
+  const hasProfileChanges = useMemo(() => {
+    const baseName = String(activeProfile?.fullname || '').trim();
+    const baseEmail = String(activeProfile?.email || '')
+      .trim()
+      .toLowerCase();
+    const nameChanged = fullname.trim() !== baseName;
+    const emailChanged =
+      isEmailEditable && email.trim().toLowerCase() !== baseEmail;
+    const passwordChanged = Boolean(
+      oldPassword || newPassword || confirmPassword
+    );
+    return nameChanged || emailChanged || passwordChanged;
+  }, [
+    activeProfile,
+    fullname,
+    email,
+    isEmailEditable,
+    oldPassword,
+    newPassword,
+    confirmPassword,
+  ]);
+
+  if (isClosed) {
+    return <Navigate to={CLOSED_ACCOUNT_CERTIFICATES_ROUTE} replace />;
+  }
 
   function validateForm() {
     if (!fullname.trim()) {
@@ -82,6 +143,7 @@ export default function Setting({
 
   async function handleSubmit(e) {
     e.preventDefault();
+    if (isClosed) return;
     setStatusMessage(null);
 
     const validationError = validateForm();
@@ -92,7 +154,6 @@ export default function Setting({
 
     setIsSaving(true);
 
-    // Students can update Name and optional Password; Email is locked for students
     const payload = {
       fullname: fullname.trim(),
       ...(isEmailEditable ? { email: email.trim().toLowerCase() } : {}),
@@ -144,56 +205,128 @@ export default function Setting({
     currentRole === 'Student'
       ? 'DWCC STUDENT PORTAL'
       : currentRole === 'Department Officer'
-      ? 'OFFICER PORTAL'
-      : currentRole === 'Department Adviser'
-      ? 'DEPARTMENT ADVISER'
-      : currentRole === 'ISSO System Admin'
-      ? 'ISSO PORTAL'
-      : portalLabel;
+        ? 'OFFICER PORTAL'
+        : currentRole === 'Department Adviser'
+          ? 'DEPARTMENT ADVISER'
+          : currentRole === 'Admin Office Personnel'
+            ? 'ADMIN OFFICE PORTAL'
+            : currentRole === 'ISSO System Admin'
+              ? 'ISSO PORTAL'
+              : portalLabel;
 
   const readOnlyInputClass =
-    'mt-2 w-full rounded-xl border border-gray-200/80 bg-[#F7FAF8] px-3.5 py-2.5 text-xs text-gray-600 cursor-not-allowed focus:outline-none';
+    'mt-2 w-full rounded-xl border border-gray-200/80 bg-[#F7FAF8] px-4 py-3 text-xs font-medium text-gray-600 cursor-not-allowed focus:outline-none';
 
   const editableInputClass =
-    'mt-2 w-full rounded-xl border border-gray-200 bg-white px-3.5 py-2.5 text-xs text-gray-900 placeholder:text-gray-400 focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15 focus:outline-none';
+    'mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-xs font-medium text-gray-900 placeholder:text-gray-400 focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15 focus:outline-none transition';
 
   const passwordInputClass =
-    'w-full rounded-xl border border-gray-200 bg-white pl-3.5 pr-9 py-2.5 text-xs text-gray-900 placeholder:text-gray-400 focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15 focus:outline-none';
+    'w-full rounded-xl border border-gray-200 bg-white pl-4 pr-10 py-3 text-xs font-medium text-gray-900 placeholder:text-gray-400 focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15 focus:outline-none transition';
 
   return (
     <SidebarLayout portalLabel={resolvedPortalLabel} navItems={navItems}>
       <form
         onSubmit={handleSubmit}
-        className="w-full max-w-5xl space-y-5 text-gray-900"
+        className="w-full max-w-7xl space-y-6 text-gray-900"
         noValidate
       >
+        {/* PAGE HEADER */}
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+          <div>
+            <p className="text-[11px] font-bold tracking-wider uppercase text-[#1D4B2C]">
+              ACCOUNT &amp; SECURITY PREFERENCES
+            </p>
+            <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900 mt-1">
+              Account Settings
+            </h1>
+            <p className="text-xs text-gray-500 mt-1">
+              Manage your display profile, institutional contact details, and password security.
+            </p>
+          </div>
+
+          <div className="inline-flex items-center gap-2 rounded-full border border-[#C6DFCF] bg-[#E1EFE6]/70 px-3.5 py-1.5 text-[11px] font-semibold text-[#1D4B2C] self-start sm:self-auto">
+            <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+            <span>Status: {accountStatusValue}</span>
+          </div>
+        </div>
+
+        {/* STATUS FEEDBACK BANNER */}
         {statusMessage && (
           <div
             role="status"
-            className={`rounded-2xl border px-4 py-3 text-xs font-semibold ${
+            className={`flex items-center gap-2.5 rounded-2xl border px-4 py-3.5 text-xs font-semibold ${
               statusMessage.type === 'error'
                 ? 'border-red-200 bg-red-50 text-red-700'
-                : 'border-emerald-200 bg-[#F2F7F4] text-[#1D4B2C]'
+                : 'border-[#C6DFCF] bg-[#F2F7F4] text-[#1D4B2C]'
             }`}
           >
-            {statusMessage.text}
+            {statusMessage.type === 'success' && (
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-[#1D4B2C]" />
+            )}
+            <span>{statusMessage.text}</span>
           </div>
         )}
 
+        {/* PROFILE SUMMARY BANNER */}
+        <div className="w-full rounded-2xl border border-[#DCE8E0] bg-[#F2F7F4] px-6 py-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-center gap-4 min-w-0">
+            <div className="h-12 w-12 rounded-2xl bg-[#1D4B2C] text-white font-bold text-sm flex items-center justify-center shrink-0 shadow-2xs">
+              {getInitials(
+                fullname || activeProfile?.fullname,
+                email || activeProfile?.email
+              )}
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="text-sm font-bold text-gray-900 truncate">
+                  {fullname.trim() || activeProfile?.fullname || 'DWCC User'}
+                </p>
+                <span className="inline-flex items-center rounded-full bg-[#E1EFE6] border border-[#C6DFCF] px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-[#1D4B2C]">
+                  {roleValue}
+                </span>
+              </div>
+              <p className="text-xs text-[#365B43] truncate mt-0.5">
+                {email || activeProfile?.email || 'No email assigned'} · ID:{' '}
+                <span className="font-mono font-semibold">{userIdValue}</span>
+              </p>
+            </div>
+          </div>
+
+          <div className="text-xs text-[#365B43] sm:text-right shrink-0">
+            <span className="block text-[10px] font-bold uppercase tracking-wider text-[#1D4B2C]/80">
+              Assigned Scope
+            </span>
+            <span className="font-semibold text-gray-800">{departmentValue}</span>
+          </div>
+        </div>
+
         {/* 1. Personal Information */}
-        <section className="w-300 rounded-2xl border border-gray-200/80 bg-white p-6 shadow-xs">
-          <h2 className="text-sm font-bold text-gray-900">
-            Personal Information
-          </h2>
+        <section className="w-full rounded-2xl border border-gray-200/90 bg-white p-6 sm:p-7 shadow-2xs space-y-6">
+          <div className="flex items-center justify-between gap-3 border-b border-gray-100 pb-4">
+            <div className="flex items-center gap-3">
+              <div className="h-9 w-9 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center shrink-0">
+                <UserCheck className="h-4 w-4" />
+              </div>
+              <div>
+                <h2 className="text-sm font-bold text-gray-900">
+                  Personal Information
+                </h2>
+                <p className="text-[11px] text-gray-500 mt-0.5">
+                  Institutional ID, department, and role are managed by administration.
+                </p>
+              </div>
+            </div>
+          </div>
 
           {/* Locked Account Metadata: ID, Department, Role */}
-          <div className="mt-5 grid grid-cols-1 gap-5 md:grid-cols-3">
+          <div className="grid grid-cols-1 gap-6 md:grid-cols-3">
             <div>
               <label
                 htmlFor="settings-id"
-                className="block text-xs font-semibold text-gray-800"
+                className="flex items-center justify-between text-xs font-semibold text-gray-800"
               >
-                ID
+                <span>ID</span>
+                <Lock className="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
               </label>
               <input
                 id="settings-id"
@@ -208,9 +341,10 @@ export default function Setting({
             <div>
               <label
                 htmlFor="settings-department"
-                className="block text-xs font-semibold text-gray-800"
+                className="flex items-center justify-between text-xs font-semibold text-gray-800"
               >
-                Department
+                <span>Department</span>
+                <Lock className="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
               </label>
               <input
                 id="settings-department"
@@ -225,9 +359,10 @@ export default function Setting({
             <div>
               <label
                 htmlFor="settings-role"
-                className="block text-xs font-semibold text-gray-800"
+                className="flex items-center justify-between text-xs font-semibold text-gray-800"
               >
-                Role
+                <span>Role</span>
+                <Lock className="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
               </label>
               <input
                 id="settings-role"
@@ -241,13 +376,13 @@ export default function Setting({
           </div>
 
           {/* Personal Fields: Name (editable for all) & Email (non-editable for students) */}
-          <div className="mt-5 grid grid-cols-1 gap-5 md:grid-cols-2">
+          <div className="grid grid-cols-1 gap-6 md:grid-cols-2 pt-1">
             <div>
               <label
                 htmlFor="settings-name"
                 className="block text-xs font-semibold text-gray-800"
               >
-                Name
+                Full Name
               </label>
               <input
                 id="settings-name"
@@ -257,14 +392,23 @@ export default function Setting({
                 placeholder="Enter your full name"
                 className={editableInputClass}
               />
+              <p className="mt-1.5 text-[11px] text-gray-400">
+                Shown on your profile and generated event records.
+              </p>
             </div>
 
             <div>
               <label
                 htmlFor="settings-email"
-                className="block text-xs font-semibold text-gray-800"
+                className="flex items-center justify-between text-xs font-semibold text-gray-800"
               >
-                Email
+                <span>Email Address</span>
+                {isStudent && (
+                  <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-gray-400">
+                    <Lock className="h-3 w-3" aria-hidden="true" />
+                    Locked for students
+                  </span>
+                )}
               </label>
               <input
                 id="settings-email"
@@ -276,15 +420,34 @@ export default function Setting({
                 placeholder="name@dwcc.edu.ph"
                 className={isStudent ? readOnlyInputClass : editableInputClass}
               />
+              <p className="mt-1.5 text-[11px] text-gray-400">
+                {isStudent
+                  ? 'Contact ISSO or your department if your DWCC email needs updating.'
+                  : 'Used for account notifications and sign-in.'}
+              </p>
             </div>
           </div>
         </section>
 
         {/* 2. Change Password */}
-        <section className="w-300 rounded-2xl border border-gray-200/80 bg-white p-6 shadow-xs">
-          <h2 className="text-sm font-bold text-gray-900">Change Password</h2>
+        <section className="w-full rounded-2xl border border-gray-200/90 bg-white p-6 sm:p-7 shadow-2xs space-y-6">
+          <div className="flex items-center justify-between gap-3 border-b border-gray-100 pb-4">
+            <div className="flex items-center gap-3">
+              <div className="h-9 w-9 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center shrink-0">
+                <KeyRound className="h-4 w-4" />
+              </div>
+              <div>
+                <h2 className="text-sm font-bold text-gray-900">
+                  Change Password
+                </h2>
+                <p className="text-[11px] text-gray-500 mt-0.5">
+                  Leave these fields blank if you only want to update your personal details. Use at least 8 characters.
+                </p>
+              </div>
+            </div>
+          </div>
 
-          <div className="mt-5 grid grid-cols-1 gap-5 md:grid-cols-3">
+          <div className="grid grid-cols-1 gap-6 md:grid-cols-3">
             <div>
               <label
                 htmlFor="settings-old-password"
@@ -299,7 +462,7 @@ export default function Setting({
                   autoComplete="current-password"
                   value={oldPassword}
                   onChange={(e) => setOldPassword(e.target.value)}
-                  placeholder="Enter your password"
+                  placeholder="Enter current password"
                   className={passwordInputClass}
                 />
                 <button
@@ -336,7 +499,7 @@ export default function Setting({
                   autoComplete="new-password"
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="Enter your password"
+                  placeholder="At least 8 characters"
                   className={passwordInputClass}
                 />
                 <button
@@ -357,6 +520,17 @@ export default function Setting({
                   )}
                 </button>
               </div>
+              {newPassword && (
+                <p
+                  className={`mt-1.5 text-[11px] font-medium ${
+                    newPassword.length >= 8 ? 'text-[#1D4B2C]' : 'text-amber-700'
+                  }`}
+                >
+                  {newPassword.length >= 8
+                    ? 'Length requirement met (8+ characters)'
+                    : `${8 - newPassword.length} more character(s) needed`}
+                </p>
+              )}
             </div>
 
             <div>
@@ -373,7 +547,7 @@ export default function Setting({
                   autoComplete="new-password"
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
-                  placeholder="Enter your password"
+                  placeholder="Re-enter new password"
                   className={passwordInputClass}
                 />
                 <button
@@ -398,17 +572,38 @@ export default function Setting({
                   )}
                 </button>
               </div>
+              {confirmPassword && (
+                <p
+                  className={`mt-1.5 text-[11px] font-medium ${
+                    newPassword === confirmPassword
+                      ? 'text-[#1D4B2C]'
+                      : 'text-rose-600'
+                  }`}
+                >
+                  {newPassword === confirmPassword
+                    ? 'Passwords match'
+                    : 'Passwords do not match'}
+                </p>
+              )}
             </div>
           </div>
         </section>
 
-        <div className="w-300 flex justify-end">
+        {/* SAVE ACTION FOOTER */}
+        <div className="w-full flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+          <p className="text-[11px] text-gray-400">
+            {hasProfileChanges
+              ? 'You have unsaved changes.'
+              : 'All profile fields are up to date.'}
+          </p>
+
           <button
             type="submit"
             disabled={isSaving}
-            className="inline-flex items-center justify-center rounded-xl bg-[#1D4B2C] px-5 py-2.5 text-xs font-semibold text-white transition hover:bg-[#153921] disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
+            className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#1D4B2C] px-6 py-3 text-xs font-semibold text-white shadow-2xs transition hover:bg-[#153921] disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
           >
-            {isSaving ? 'Saving...' : 'Save Changes'}
+            <Save className="h-3.5 w-3.5" />
+            <span>{isSaving ? 'Saving...' : 'Save Changes'}</span>
           </button>
         </div>
       </form>

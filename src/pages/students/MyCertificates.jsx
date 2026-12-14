@@ -9,12 +9,25 @@ import {
   RefreshCw,
   CheckCircle2,
   AlertCircle,
+  Lock,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 import { generateCertificateForStudent } from '../../utils/CertificateGenerator';
 import { STUDENT_NAV_ITEMS } from './BrowseEvents';
+
+const CLOSED_ACCOUNT_NAV_ITEMS = [
+  { label: 'My Certificates', to: '/closed/certificates', icon: Award },
+];
+
+function isClosedAccount(profile) {
+  return (
+    String(profile?.account_status ?? profile?.status ?? '')
+      .trim()
+      .toLowerCase() === 'closed'
+  );
+}
 
 function unwrapProxyPayload(payload) {
   if (
@@ -102,6 +115,7 @@ function resolveRecipientName(cert, profile) {
 export default function MyCertificates() {
   const { profile, profileError } = useAuth();
   const navigate = useNavigate();
+  const isClosed = isClosedAccount(profile);
 
   const [certificates, setCertificates] = useState([]);
   const [resolvedUrls, setResolvedUrls] = useState({});
@@ -227,7 +241,7 @@ export default function MyCertificates() {
     try {
       let fileUrl = await loadCertificateUrl(cert);
 
-      if (!fileUrl && profile?.user_id) {
+      if (!fileUrl && !isClosed && profile?.user_id) {
         const meta = extractEventMeta(cert);
         const generated = await generateCertificateForStudent({
           eventId: cert.event_id,
@@ -279,7 +293,7 @@ export default function MyCertificates() {
   };
 
   const handleResendEmail = async (cert) => {
-    if (!cert || !profile?.user_id) return;
+    if (isClosed || !cert || !profile?.user_id) return;
     setResendingId(cert.certificate_id);
     setToastMsg('');
     setToastError(false);
@@ -524,21 +538,44 @@ export default function MyCertificates() {
 
   return (
     <SidebarLayout
-      portalLabel="DWCC STUDENT PORTAL"
-      navItems={STUDENT_NAV_ITEMS}
+      portalLabel={
+        isClosed ? 'DWCC CERTIFICATE ARCHIVE' : 'DWCC STUDENT PORTAL'
+      }
+      navItems={isClosed ? CLOSED_ACCOUNT_NAV_ITEMS : STUDENT_NAV_ITEMS}
     >
       <div className="space-y-6">
         <div>
           <p className="text-[11px] font-bold tracking-wider uppercase text-[#1D4B2C]">
-            CERTIFICATES
+            {isClosed ? 'CLOSED ACCOUNT · CERTIFICATES' : 'CERTIFICATES'}
           </p>
           <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900 mt-1">
             Your experiences, recognized.
           </h1>
           <p className="text-xs text-gray-500 mt-1">
-            A collection of the moments you showed up for.
+            {isClosed
+              ? 'Read-only archive of certificates earned while your account was active.'
+              : 'A collection of the moments you showed up for.'}
           </p>
         </div>
+
+        {isClosed && (
+          <div
+            role="status"
+            className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 flex items-start gap-2.5"
+          >
+            <Lock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <p className="font-bold text-amber-950">
+                Account Closed — Certificate Archive Only
+              </p>
+              <p className="text-amber-800">
+                This account is closed. Event registration, attendance, and
+                account changes are disabled, but you can still view and
+                download all previously issued certificates below.
+              </p>
+            </div>
+          </div>
+        )}
 
         {toastMsg && (
           <div
@@ -585,32 +622,39 @@ export default function MyCertificates() {
               </div>
 
               <h2 className="text-lg font-bold text-gray-900">
-                Your first certificate is ahead.
+                {isClosed
+                  ? 'No stored certificates on record.'
+                  : 'Your first certificate is ahead.'}
               </h2>
               <p className="text-xs text-gray-500 mt-1.5 max-w-sm leading-relaxed">
-                Attend an event and complete its evaluation. Your certificate
-                will appear here and in your Gmail.
+                {isClosed
+                  ? 'There are no issued certificates linked to this closed account.'
+                  : 'Attend an event and complete its evaluation. Your certificate will appear here and in your Gmail.'}
               </p>
 
-              <button
-                type="button"
-                onClick={() => navigate('/students/events')}
-                className="mt-6 px-6 py-2.5 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold transition-colors"
-              >
-                Explore Available Events
-              </button>
+              {!isClosed && (
+                <button
+                  type="button"
+                  onClick={() => navigate('/students/events')}
+                  className="mt-6 px-6 py-2.5 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold transition-colors"
+                >
+                  Explore Available Events
+                </button>
+              )}
             </div>
           </div>
         ) : (
           <>
-            <div className="rounded-2xl bg-[#F2F7F4] border border-[#E2ECE6] px-5 py-3.5 text-xs text-gray-600">
-              Your certificates are also delivered to your DWCC Gmail as a
-              downloadable PDF attachment.
-            </div>
+            {!isClosed && (
+              <div className="rounded-2xl bg-[#F2F7F4] border border-[#E2ECE6] px-5 py-3.5 text-xs text-gray-600">
+                Your certificates are also delivered to your DWCC Gmail as a
+                downloadable PDF attachment.
+              </div>
+            )}
 
             <div className="flex items-center justify-between pt-1">
               <h2 className="text-sm font-bold text-gray-900">
-                Earned certificates
+                {isClosed ? 'Stored certificates' : 'Earned certificates'}
               </h2>
               <span className="text-xs text-gray-400">
                 {certificates.length}{' '}
@@ -640,18 +684,24 @@ export default function MyCertificates() {
                           {meta.title}
                         </h3>
                         <p className="text-[11px] text-gray-400">
-                          Issued {formatShortDate(cert.issued_at)} · Email:{' '}
-                          <span
-                            className={`font-medium ${
-                              emailStatus === 'Sent'
-                                ? 'text-[#1D4B2C]'
-                                : emailStatus === 'Failed'
-                                  ? 'text-red-600'
-                                  : 'text-gray-600'
-                            }`}
-                          >
-                            {emailStatus}
-                          </span>
+                          Issued {formatShortDate(cert.issued_at)}
+                          {!isClosed && (
+                            <>
+                              {' '}
+                              · Email:{' '}
+                              <span
+                                className={`font-medium ${
+                                  emailStatus === 'Sent'
+                                    ? 'text-[#1D4B2C]'
+                                    : emailStatus === 'Failed'
+                                      ? 'text-red-600'
+                                      : 'text-gray-600'
+                                }`}
+                              >
+                                {emailStatus}
+                              </span>
+                            </>
+                          )}
                         </p>
                         <p className="text-[11px] font-mono font-semibold text-[#1D4B2C]">
                           {cert.certificate_code}
@@ -667,26 +717,28 @@ export default function MyCertificates() {
                           View &amp; Download Certificate
                         </button>
 
-                        <button
-                          type="button"
-                          disabled={resendingId === cert.certificate_id}
-                          onClick={() => handleResendEmail(cert)}
-                          title="Send or resend certificate PDF to your DWCC Gmail"
-                          className="py-2.5 px-3 rounded-xl border border-gray-200 hover:border-[#1D4B2C] hover:bg-[#F2F7F4] text-xs font-semibold text-[#1D4B2C] disabled:opacity-50 transition-colors flex items-center gap-1"
-                        >
-                          <RefreshCw
-                            className={`w-3.5 h-3.5 ${
-                              resendingId === cert.certificate_id
-                                ? 'animate-spin'
-                                : ''
-                            }`}
-                          />
-                          <span>
-                            {resendingId === cert.certificate_id
-                              ? 'Resending...'
-                              : 'Resend'}
-                          </span>
-                        </button>
+                        {!isClosed && (
+                          <button
+                            type="button"
+                            disabled={resendingId === cert.certificate_id}
+                            onClick={() => handleResendEmail(cert)}
+                            title="Send or resend certificate PDF to your DWCC Gmail"
+                            className="py-2.5 px-3 rounded-xl border border-gray-200 hover:border-[#1D4B2C] hover:bg-[#F2F7F4] text-xs font-semibold text-[#1D4B2C] disabled:opacity-50 transition-colors flex items-center gap-1"
+                          >
+                            <RefreshCw
+                              className={`w-3.5 h-3.5 ${
+                                resendingId === cert.certificate_id
+                                  ? 'animate-spin'
+                                  : ''
+                              }`}
+                            />
+                            <span>
+                              {resendingId === cert.certificate_id
+                                ? 'Resending...'
+                                : 'Resend'}
+                            </span>
+                          </button>
+                        )}
                       </div>
                     </div>
                   </article>
@@ -733,8 +785,10 @@ export default function MyCertificates() {
                   {selectedCert.certificate_code}
                 </p>
                 <p className="text-[11px] text-gray-400 pt-0.5">
-                  Certificate PDF · Email status:{' '}
-                  {selectedCert.email_dispatch_status || 'Pending'}
+                  Certificate PDF
+                  {!isClosed
+                    ? ` · Email status: ${selectedCert.email_dispatch_status || 'Pending'}`
+                    : ''}
                 </p>
               </div>
 

@@ -7,14 +7,17 @@ import {
   ClipboardCheck,
   Clock,
   Calendar,
-  CheckCircle2,
+  AlertCircle,
   ChevronRight,
   ArrowRight,
   Building2,
   LayoutDashboard,
   CalendarCheck,
-  ScanLine,
   ClipboardList,
+  RotateCcw,
+  Search,
+  BarChart3,
+  Coins,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
@@ -25,32 +28,21 @@ export const OFFICER_NAV_ITEMS = [
   { label: 'Student Masterlist', to: '/officers/masterlist', icon: Users },
   { label: 'Events', to: '/officers/events', icon: CalendarCheck },
   { label: 'Facility Schedule', to: '/officers/facilities', icon: Calendar },
-  {
-    label: 'Publish & Event Setup',
-    to: '/officers/publish-event',
-    icon: ScanLine,
-  },
   { label: 'Attendance', to: '/officers/attendance', icon: ClipboardCheck },
   { label: 'Evaluations', to: '/officers/evaluations', icon: ClipboardList },
+  { label: 'Fines & Ledger', to: '/officers/fines', icon: Coins },
+  { label: 'Reports', to: '/officers/reports', icon: BarChart3 },
 ];
 
-const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
-const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
 const DEFAULT_SEMESTERS = ['1st Semester', '2nd Semester', 'Summer'];
 
-const PENDING_STATUSES = new Set([
+const PENDING_CLEARANCE_STATUSES = new Set([
+  'pending',
   'pending queue',
   'pending review',
-  'pending',
-  'facility pending',
 ]);
-
-const REJECTED_STATUSES = new Set([
-  'declined',
-  'rejected',
-  'cancelled',
-  'canceled',
-]);
+const APPROVED_CLEARANCE_STATUSES = new Set(['approved']);
+const REJECTED_CLEARANCE_STATUSES = new Set(['rejected', 'declined']);
 
 function normalizeSchoolYear(sy = '') {
   return String(sy || '')
@@ -58,66 +50,99 @@ function normalizeSchoolYear(sy = '') {
     .trim();
 }
 
+function normalizeSemesterLabel(sem = '') {
+  const clean = String(sem || '').trim();
+  if (!clean) return '';
+  const lower = clean.toLowerCase();
+  if (lower === '1st' || lower === '1st sem' || lower === '1st semester') {
+    return '1st Semester';
+  }
+  if (lower === '2nd' || lower === '2nd sem' || lower === '2nd semester') {
+    return '2nd Semester';
+  }
+  if (lower === 'summer' || lower === 'summer term') {
+    return 'Summer';
+  }
+  return clean;
+}
+
 function formatDisplaySY(sy = '') {
   const clean = normalizeSchoolYear(sy);
   return clean.includes('-') ? clean.replace('-', ' – ') : clean;
 }
 
-function readSharedSchoolYears() {
-  try {
-    const years = new Set();
-    const rawList = localStorage.getItem(SHARED_SY_STORAGE_KEY);
-    if (rawList) {
-      const parsed = JSON.parse(rawList);
-      if (Array.isArray(parsed)) {
-        parsed.forEach((y) => {
-          const norm = normalizeSchoolYear(y);
-          if (norm) years.add(norm);
-        });
-      }
-    }
-    const activeSY = normalizeSchoolYear(
-      localStorage.getItem(SHARED_ACTIVE_SY_KEY) || ''
-    );
-    if (activeSY) years.add(activeSY);
-
-    return Array.from(years).sort((a, b) =>
-      b.localeCompare(a, undefined, { numeric: true })
-    );
-  } catch {
-    return [];
+function parseLocalDate(dateInput) {
+  if (!dateInput) return null;
+  const str = String(dateInput).trim();
+  const dateOnlyMatch = str.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (dateOnlyMatch) {
+    const y = Number(dateOnlyMatch[1]);
+    const m = Number(dateOnlyMatch[2]);
+    const d = Number(dateOnlyMatch[3]);
+    if (y && m && d) return new Date(y, m - 1, d);
   }
+  const dt = new Date(str);
+  return Number.isNaN(dt.getTime()) ? null : dt;
 }
 
-function getSchoolYearFromDate(dateStr) {
-  if (!dateStr) return '';
-  const match = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (match) {
-    const year = Number(match[1]);
-    const month = Number(match[2]);
-    return month >= 8 ? `${year}-${year + 1}` : `${year - 1}-${year}`;
-  }
-  const dt = new Date(dateStr);
-  if (Number.isNaN(dt.getTime())) return '';
+function deriveSchoolYearFromDate(dateInput) {
+  const dt = parseLocalDate(dateInput);
+  if (!dt) return '';
   const year = dt.getFullYear();
   const month = dt.getMonth() + 1;
   return month >= 8 ? `${year}-${year + 1}` : `${year - 1}-${year}`;
 }
 
+/**
+ * Extracts existing school_year strings from database academic_years rows / lists.
+ */
+function extractExistingDbSchoolYears(termPayload = {}) {
+  const fromRows = Array.isArray(termPayload?.academicYears)
+    ? termPayload.academicYears
+        .map((row) => normalizeSchoolYear(row?.school_year))
+        .filter(Boolean)
+    : [];
+
+  if (fromRows.length > 0) {
+    return Array.from(new Set(fromRows)).sort((a, b) =>
+      b.localeCompare(a, undefined, { numeric: true })
+    );
+  }
+
+  const fromList = Array.isArray(termPayload?.schoolYears)
+    ? termPayload.schoolYears.map(normalizeSchoolYear).filter(Boolean)
+    : Array.isArray(termPayload?.availableSchoolYears)
+      ? termPayload.availableSchoolYears.map(normalizeSchoolYear).filter(Boolean)
+      : [];
+
+  return Array.from(new Set(fromList)).sort((a, b) =>
+    b.localeCompare(a, undefined, { numeric: true })
+  );
+}
+
+/**
+ * Resolves the assigned officer's school year from profile fields or created_at (Aug–Jul rule).
+ */
+function resolveAssignedOfficerSchoolYear(profile) {
+  if (!profile || typeof profile !== 'object') return '';
+  const explicit = normalizeSchoolYear(
+    profile.school_year ??
+      profile.schoolYear ??
+      profile.academic_year ??
+      profile.assigned_school_year ??
+      profile.officer_school_year ??
+      ''
+  );
+  if (explicit) return explicit;
+  return deriveSchoolYearFromDate(profile.created_at ?? profile.createdAt ?? '');
+}
+
 function resolveSemesterFromRecord(rowSem, dateStr) {
-  const explicit = String(rowSem || '').trim();
+  const explicit = normalizeSemesterLabel(rowSem);
   if (explicit) return explicit;
 
-  if (!dateStr) return '';
-  const match = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (match) {
-    const month = Number(match[2]);
-    if (month >= 8 && month <= 12) return '1st Semester';
-    if (month >= 1 && month <= 5) return '2nd Semester';
-    return 'Summer';
-  }
-  const dt = new Date(dateStr);
-  if (Number.isNaN(dt.getTime())) return '';
+  const dt = parseLocalDate(dateStr);
+  if (!dt) return '';
   const month = dt.getMonth() + 1;
   if (month >= 8 && month <= 12) return '1st Semester';
   if (month >= 1 && month <= 5) return '2nd Semester';
@@ -130,12 +155,12 @@ function matchesAcademicTerm(
   selectedSem
 ) {
   const targetSY = normalizeSchoolYear(selectedSY);
-  const targetSem = String(selectedSem || '').trim();
+  const targetSem = normalizeSemesterLabel(selectedSem);
 
   if (!targetSY && !targetSem) return true;
 
   const cleanRowSY =
-    normalizeSchoolYear(rowSY) || getSchoolYearFromDate(dateStr);
+    normalizeSchoolYear(rowSY) || deriveSchoolYearFromDate(dateStr);
   const cleanRowSem = resolveSemesterFromRecord(rowSem, dateStr);
 
   if (targetSY && cleanRowSY && cleanRowSY !== targetSY) {
@@ -154,120 +179,136 @@ function matchesAcademicTerm(
 }
 
 /**
- * Resolves the latest event publication state from audit logs (when ordered
- * newest-first, or by timestamp) while respecting current approval_status.
+ * Classifies an event row using `events.event_status` ('Unpublished' | 'Published' | 'Completed' | 'Cancelled')
+ * and `facility_clearances.clearance_status` ('Pending' | 'Approved' | 'Rejected' | 'Superseded').
  */
-function resolvePublishedEventIds(logs = []) {
-  const publishedIds = new Set();
-  const seenEventIds = new Set();
-
-  const nonPublishPrefixes = new Set([
-    'EVENT_REJECTED',
-    'EVENT_PROPOSAL_REJECTED',
-    'EVENT_DECLINED',
-    'EVENT_CANCELLED_BY_DEPT',
-    'EVENT_CANCELLED',
-    'EVENT_UNPUBLISHED',
-    'EVENT_DRAFT_SAVED',
-    'EVENT_SETUP_DRAFT_SAVED',
-  ]);
-
-  const sortedLogs = [...(Array.isArray(logs) ? logs : [])].sort((a, b) => {
-    const tA = a?.created_at ? new Date(a.created_at).getTime() : 0;
-    const tB = b?.created_at ? new Date(b.created_at).getTime() : 0;
-    return tB - tA;
-  });
-
-  sortedLogs.forEach((log) => {
-    const rawAction = String(log?.action_performed || '').trim();
-    if (!rawAction) return;
-    const parts = rawAction.split('|').map((p) => String(p || '').trim());
-    const prefix = parts[0];
-    const eventId = parts[1];
-    if (!eventId) return;
-
-    // Only consider the most recent status-changing log per event_id
-    if (seenEventIds.has(eventId)) return;
-
-    if (prefix === 'EVENT_PUBLISHED') {
-      seenEventIds.add(eventId);
-      publishedIds.add(eventId);
-    } else if (nonPublishPrefixes.has(prefix)) {
-      seenEventIds.add(eventId);
-    }
-  });
-
-  return publishedIds;
-}
-
-function isEventCurrentlyPublished(ev, publishedIds) {
-  const statusLower = String(ev?.approval_status || '')
+function classifyEventRequestBucket(ev) {
+  const statusLower = String(ev?.event_status || '')
     .trim()
     .toLowerCase();
 
-  // Never mark rejected, cancelled, declined, or pending events as published
-  if (REJECTED_STATUSES.has(statusLower) || PENDING_STATUSES.has(statusLower)) {
-    return false;
+  if (statusLower === 'cancelled') {
+    return null;
   }
-
-  if (statusLower === 'published') {
-    return true;
+  if (ev?.hasRejectedClearance) {
+    return 'rejected';
   }
-
-  if (statusLower !== 'approved') {
-    return false;
+  if (statusLower === 'unpublished' || ev?.hasPendingClearance) {
+    return 'pending';
   }
+  if (statusLower === 'published' || statusLower === 'completed') {
+    return 'approved';
+  }
+  return null;
+}
 
-  const eventIdStr = String(ev?.event_id ?? '').trim();
-  const displayCodeStr = String(ev?.displayCode ?? '').trim();
+/**
+ * Classifies `facility_clearances` rows into 'pending' | 'approved' | 'rejected' | null.
+ */
+function classifyFacilityRequestBucket(fc) {
+  const statusLower = String(fc?.clearance_status || '')
+    .trim()
+    .toLowerCase();
 
-  return (
-    (eventIdStr && publishedIds.has(eventIdStr)) ||
-    (displayCodeStr && publishedIds.has(displayCodeStr))
-  );
+  if (!statusLower || statusLower === 'superseded') {
+    return null;
+  }
+  if (REJECTED_CLEARANCE_STATUSES.has(statusLower)) {
+    return 'rejected';
+  }
+  if (PENDING_CLEARANCE_STATUSES.has(statusLower)) {
+    return 'pending';
+  }
+  if (APPROVED_CLEARANCE_STATUSES.has(statusLower)) {
+    return 'approved';
+  }
+  return null;
 }
 
 export default function Overview() {
   const { profile } = useAuth();
   const navigate = useNavigate();
 
+  const departmentId = useMemo(
+    () =>
+      Number(
+        profile?.department_id ??
+          profile?.departments?.department_id ??
+          0
+      ),
+    [profile]
+  );
+
+  const assignedOfficerSY = useMemo(
+    () => resolveAssignedOfficerSchoolYear(profile),
+    [profile]
+  );
+
   const userSelectedSYRef = useRef(false);
   const userSelectedSemRef = useRef(false);
+  const requestsSectionRef = useRef(null);
 
-  // Academic term options and active top selection
-  const [schoolYear, setSchoolYear] = useState('');
-  const [semester, setSemester] = useState('');
-  const [schoolYearOptions, setSchoolYearOptions] = useState(() =>
-    readSharedSchoolYears()
+  const [schoolYear, setSchoolYear] = useState(() =>
+    resolveAssignedOfficerSchoolYear(profile)
   );
+  const [semester, setSemester] = useState('');
+  const [activeAcademicYear, setActiveAcademicYear] = useState('');
+  const [isCurrentSchoolYearActive, setIsCurrentSchoolYearActive] =
+    useState(false);
+  const [activeTermSemester, setActiveTermSemester] = useState('');
+  const [schoolYearOptions, setSchoolYearOptions] = useState([]);
   const [semesterOptions, setSemesterOptions] = useState(DEFAULT_SEMESTERS);
   const [termsLoaded, setTermsLoaded] = useState(false);
 
-  // Dashboard Metrics & Lists via Worker Proxy
   const [totalStudents, setTotalStudents] = useState(0);
-  const [attendanceRate, setAttendanceRate] = useState('0.0%');
   const [events, setEvents] = useState([]);
   const [facilityRequests, setFacilityRequests] = useState([]);
   const [loading, setLoading] = useState(true);
 
-  // Main Panel Mode Toggle ('events' | 'facilities') & Sub-Filter Tabs
   const [requestViewMode, setRequestViewMode] = useState('events');
   const [requestTab, setRequestTab] = useState('all'); // 'all' | 'pending' | 'approved' | 'rejected'
   const [facilityTab, setFacilityTab] = useState('all'); // 'all' | 'pending' | 'approved' | 'rejected'
+  const [requestSearch, setRequestSearch] = useState('');
+  const [selectedScheduleMonth, setSelectedScheduleMonth] = useState('');
+
+  // Keep initial schoolYear synced if profile hydrates after mount
+  useEffect(() => {
+    if (assignedOfficerSY && !userSelectedSYRef.current) {
+      setSchoolYear((prev) => prev || assignedOfficerSY);
+    }
+  }, [assignedOfficerSY]);
 
   const handleSchoolYearChange = useCallback((val) => {
     userSelectedSYRef.current = true;
     setSchoolYear(normalizeSchoolYear(val));
     setRequestTab('all');
     setFacilityTab('all');
+    setSelectedScheduleMonth('');
   }, []);
 
   const handleSemesterChange = useCallback((val) => {
     userSelectedSemRef.current = true;
-    setSemester(String(val || '').trim());
+    setSemester(normalizeSemesterLabel(val));
     setRequestTab('all');
     setFacilityTab('all');
+    setSelectedScheduleMonth('');
   }, []);
+
+  const handleResetTermScope = useCallback(() => {
+    userSelectedSemRef.current = true;
+    if (assignedOfficerSY) {
+      setSchoolYear(assignedOfficerSY);
+    } else if (activeAcademicYear) {
+      setSchoolYear(activeAcademicYear);
+    } else if (schoolYearOptions[0]) {
+      setSchoolYear(schoolYearOptions[0]);
+    }
+    setSemester('');
+    setRequestTab('all');
+    setFacilityTab('all');
+    setRequestSearch('');
+    setSelectedScheduleMonth('');
+  }, [assignedOfficerSY, schoolYearOptions, activeAcademicYear]);
 
   useEffect(() => {
     let active = true;
@@ -275,50 +316,120 @@ export default function Overview() {
     async function loadAcademicTerms() {
       try {
         const res = await callProxy('getAcademicTerms', {
-          departmentId: profile?.department_id ?? 0,
+          departmentId,
+          department_id: departmentId,
+          schoolYear: assignedOfficerSY || undefined,
+          school_year: assignedOfficerSY || undefined,
         });
         const termData = res?.data || res || {};
-        const years = Array.isArray(termData.schoolYears)
-          ? termData.schoolYears.map(normalizeSchoolYear).filter(Boolean)
-          : [];
+        const dbYears = extractExistingDbSchoolYears(termData);
+
+        const activeYearObj = Array.isArray(termData.activeAcademicYear)
+          ? termData.activeAcademicYear[0]
+          : termData.activeAcademicYear &&
+              typeof termData.activeAcademicYear === 'object'
+            ? termData.activeAcademicYear
+            : Array.isArray(termData.academicYears)
+              ? termData.academicYears.find((r) => Boolean(r?.is_active)) || null
+              : null;
+
+        const isDeactivated =
+          termData?.termDeactivated === true ||
+          termData?.hasActiveTerm === false ||
+          Boolean(activeYearObj?.closed_at);
+
+        const resolvedActiveSY = isDeactivated
+          ? ''
+          : normalizeSchoolYear(
+              termData.activeSchoolYear ||
+                termData.active_school_year ||
+                (typeof termData.activeAcademicYear === 'string'
+                  ? termData.activeAcademicYear
+                  : activeYearObj?.school_year) ||
+                ''
+            );
+
+        const verifiedActiveSY =
+          resolvedActiveSY &&
+          (dbYears.length === 0 || dbYears.includes(resolvedActiveSY))
+            ? resolvedActiveSY
+            : '';
+
+        const rowIsActive =
+          Boolean(verifiedActiveSY) &&
+          !isDeactivated &&
+          (activeYearObj?.is_active === true ||
+            termData?.isActive === true ||
+            termData?.is_active === true ||
+            termData?.hasActiveTerm === true);
+
+        const rawOfficerSY = normalizeSchoolYear(
+          assignedOfficerSY ||
+            termData.officerSchoolYear ||
+            termData.officer_school_year ||
+            ''
+        );
+
         const sems = Array.isArray(termData.semesters)
-          ? termData.semesters.map((s) => String(s || '').trim()).filter(Boolean)
+          ? termData.semesters.map(normalizeSemesterLabel).filter(Boolean)
           : [];
 
-        if (!active) return;
-        setSchoolYearOptions((prev) =>
-          Array.from(new Set([...years, ...prev, ...readSharedSchoolYears()])).sort(
-            (a, b) => b.localeCompare(a, undefined, { numeric: true })
-          )
+        const resolvedActiveSem = normalizeSemesterLabel(
+          termData.activeSemester ||
+            termData.active_semester ||
+            activeYearObj?.active_semester ||
+            ''
         );
+
+        if (!active) return;
+
+        setActiveAcademicYear(verifiedActiveSY);
+        setIsCurrentSchoolYearActive(rowIsActive);
+        if (resolvedActiveSem) setActiveTermSemester(resolvedActiveSem);
+
+        const allAvailableYears = Array.from(
+          new Set([
+            ...(rawOfficerSY ? [rawOfficerSY] : []),
+            ...dbYears,
+            ...(verifiedActiveSY ? [verifiedActiveSY] : []),
+          ])
+        ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+
+        const scopedOptions = rawOfficerSY
+          ? [rawOfficerSY]
+          : allAvailableYears;
+        setSchoolYearOptions(scopedOptions);
+
         if (sems.length > 0) {
           setSemesterOptions(
             Array.from(new Set([...DEFAULT_SEMESTERS, ...sems]))
           );
         }
 
-        if (!userSelectedSYRef.current) {
-          const nextSY = normalizeSchoolYear(
-            termData.activeSchoolYear || years[0] || ''
+        if (rawOfficerSY) {
+          setSchoolYear(rawOfficerSY);
+        } else if (!userSelectedSYRef.current) {
+          setSchoolYear(verifiedActiveSY || allAvailableYears[0] || '');
+        } else {
+          setSchoolYear((prev) =>
+            prev && allAvailableYears.includes(prev)
+              ? prev
+              : verifiedActiveSY || allAvailableYears[0] || ''
           );
-          if (nextSY) {
-            setSchoolYear(nextSY);
-          }
         }
 
-        if (!userSelectedSemRef.current) {
-          const nextSem = String(termData.activeSemester || '').trim();
-          if (nextSem) {
-            setSemester(nextSem);
-          }
+        if (!userSelectedSemRef.current && resolvedActiveSem) {
+          setSemester(resolvedActiveSem);
         }
       } catch {
         if (!active) return;
-        setSchoolYearOptions((prev) =>
-          Array.from(new Set([...prev, ...readSharedSchoolYears()])).sort(
-            (a, b) => b.localeCompare(a, undefined, { numeric: true })
-          )
-        );
+        setActiveAcademicYear('');
+        setIsCurrentSchoolYearActive(false);
+        const fallbackYears = assignedOfficerSY ? [assignedOfficerSY] : [];
+        setSchoolYearOptions(fallbackYears);
+        if (assignedOfficerSY && !userSelectedSYRef.current) {
+          setSchoolYear(assignedOfficerSY);
+        }
       } finally {
         if (active) setTermsLoaded(true);
       }
@@ -328,43 +439,91 @@ export default function Overview() {
     return () => {
       active = false;
     };
-  }, [profile?.department_id]);
+  }, [departmentId, assignedOfficerSY]);
 
   const fetchDashboardData = useCallback(async () => {
-    if (!profile?.department_id) {
+    if (!departmentId) {
       setLoading(false);
       return;
     }
     setLoading(true);
 
     try {
-      const targetSY = normalizeSchoolYear(schoolYear);
-      const targetSem = String(semester || '').trim();
+      const targetSY = normalizeSchoolYear(schoolYear || assignedOfficerSY);
+      const targetSem = normalizeSemesterLabel(semester);
 
       const payload = await callProxy('getOfficerOverviewDashboard', {
-        departmentId: profile.department_id,
-        department_id: profile.department_id,
+        departmentId,
+        department_id: departmentId,
         schoolYear: targetSY || undefined,
         school_year: targetSY || undefined,
         semester: targetSem || undefined,
       });
 
       const data = payload?.data || payload || {};
+      const dbYears = extractExistingDbSchoolYears(data);
 
-      if (
-        Array.isArray(data?.availableSchoolYears) &&
-        data.availableSchoolYears.length > 0
-      ) {
-        setSchoolYearOptions((prev) =>
-          Array.from(
-            new Set([
-              ...prev,
-              ...data.availableSchoolYears
-                .map(normalizeSchoolYear)
-                .filter(Boolean),
-            ])
-          ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
-        );
+      const serverActiveYearObj = Array.isArray(data?.activeAcademicYear)
+        ? data.activeAcademicYear[0]
+        : data?.activeAcademicYear &&
+            typeof data?.activeAcademicYear === 'object'
+          ? data.activeAcademicYear
+          : Array.isArray(data?.academicYears)
+            ? data.academicYears.find((r) => Boolean(r?.is_active)) || null
+            : null;
+
+      const serverDeactivated =
+        data?.termDeactivated === true ||
+        data?.hasActiveTerm === false ||
+        Boolean(serverActiveYearObj?.closed_at);
+
+      const serverActiveSY = normalizeSchoolYear(
+        data?.activeSchoolYear ||
+          data?.active_school_year ||
+          (typeof data?.activeAcademicYear === 'string'
+            ? data.activeAcademicYear
+            : serverActiveYearObj?.school_year) ||
+          ''
+      );
+
+      if (serverDeactivated) {
+        setActiveAcademicYear('');
+        setIsCurrentSchoolYearActive(false);
+      } else if (serverActiveSY) {
+        const confirmedActive =
+          serverActiveYearObj?.is_active === true ||
+          data?.isActive === true ||
+          data?.is_active === true ||
+          data?.hasActiveTerm === true;
+        setActiveAcademicYear(serverActiveSY);
+        setIsCurrentSchoolYearActive(Boolean(confirmedActive));
+      }
+
+      const serverActiveSem = normalizeSemesterLabel(
+        data?.activeSemester ||
+          data?.active_semester ||
+          serverActiveYearObj?.active_semester ||
+          ''
+      );
+      if (serverActiveSem) setActiveTermSemester(serverActiveSem);
+
+      const rawOfficerSY = normalizeSchoolYear(
+        assignedOfficerSY ||
+          data?.officerSchoolYear ||
+          data?.officer_school_year ||
+          ''
+      );
+
+      if (rawOfficerSY) {
+        setSchoolYearOptions([rawOfficerSY]);
+        if (schoolYear !== rawOfficerSY) {
+          setSchoolYear(rawOfficerSY);
+        }
+      } else if (dbYears.length > 0) {
+        setSchoolYearOptions(dbYears);
+        if (targetSY && !dbYears.includes(targetSY)) {
+          setSchoolYear(serverActiveSY || dbYears[0] || '');
+        }
       }
 
       if (
@@ -377,7 +536,7 @@ export default function Overview() {
               [
                 ...DEFAULT_SEMESTERS,
                 ...prev,
-                ...data.availableSemesters.map((s) => String(s || '').trim()),
+                ...data.availableSemesters.map(normalizeSemesterLabel),
               ].filter(Boolean)
             )
           )
@@ -391,51 +550,71 @@ export default function Overview() {
         rawExcluded.map((id) => String(id || '').trim().toLowerCase())
       );
 
-      // 1. Count Enrolled Students from Active Term Masterlist Entries
+      const masterlistsById = new Map(
+        (Array.isArray(data?.masterlists) ? data.masterlists : []).map(
+          (ml) => [String(ml?.masterlist_id ?? ''), ml]
+        )
+      );
+
       const entries = Array.isArray(data?.masterlistEntries)
         ? data.masterlistEntries
         : [];
-      const termEntries = entries.filter((entry) =>
-        matchesAcademicTerm(
+      const termEntries = entries.filter((entry) => {
+        const parentBatch = masterlistsById.get(
+          String(entry?.masterlist_id ?? '')
+        );
+        return matchesAcademicTerm(
           {
-            schoolYear: entry?.school_year ?? entry?.schoolYear ?? '',
-            semester: entry?.semester ?? '',
-            dateStr: entry?.created_at || '',
+            schoolYear:
+              entry?.school_year ?? parentBatch?.school_year ?? '',
+            semester: entry?.semester ?? parentBatch?.semester ?? '',
+            dateStr: parentBatch?.uploaded_at || '',
           },
           targetSY,
           targetSem
-        )
-      );
+        );
+      });
+
       const validCount = termEntries.filter((entry) => {
         const idNorm = String(entry?.dwcc_id_number || '')
           .trim()
           .toLowerCase();
-        return idNorm && !excludedIds.has(idNorm);
+        return (
+          idNorm &&
+          !excludedIds.has(idNorm) &&
+          String(entry?.verification_status || '').toLowerCase() !== 'inactive'
+        );
       }).length;
       setTotalStudents(validCount);
-
-      // 2. Track Latest Published Event IDs from Audit Logs
-      const publishedIds = resolvePublishedEventIds(data?.auditLogs);
 
       const rawEvents = Array.isArray(data?.events) ? data.events : [];
       const collectedClearances = [];
 
       const normalizedEvents = rawEvents.map((ev) => {
-        const displayCode = String(ev.event_id).startsWith('EVT-')
-          ? String(ev.event_id).trim()
-          : `EVT-${new Date(ev.created_at || Date.now()).getFullYear()}-${String(
-              ev.event_id
-            ).padStart(3, '0')}`;
+        const rawEventId = String(ev?.event_id ?? '').trim();
+        const createdYear =
+          parseLocalDate(ev?.created_at)?.getFullYear() ||
+          new Date().getFullYear();
+        const displayCode = rawEventId.startsWith('EVT-')
+          ? rawEventId
+          : `EVT-${createdYear}-${rawEventId.padStart(3, '0')}`;
 
-        const clearances = Array.isArray(ev.facility_clearances)
-          ? ev.facility_clearances
-          : ev.facility_clearances
-          ? [ev.facility_clearances]
-          : [];
+        const clearances = (
+          Array.isArray(ev?.facility_clearances)
+            ? ev.facility_clearances
+            : ev?.facility_clearances
+              ? [ev.facility_clearances]
+              : []
+        ).filter(
+          (c) =>
+            String(c?.clearance_status || '').trim().toLowerCase() !==
+            'superseded'
+        );
 
         const primaryFc =
           clearances.find(
-            (c) => String(c.clearance_status || '').toLowerCase() === 'approved'
+            (c) =>
+              String(c?.clearance_status || '').toLowerCase() === 'approved'
           ) ||
           clearances[0] ||
           null;
@@ -444,7 +623,10 @@ export default function Overview() {
           : primaryFc?.venues;
 
         const effectiveDate =
-          primaryFc?.event_date || ev.event_date || ev.created_at || null;
+          primaryFc?.event_date ||
+          ev?.registration_deadline ||
+          ev?.created_at ||
+          null;
 
         clearances.forEach((fc, idx) => {
           const fcVenueObj = Array.isArray(fc?.venues)
@@ -452,58 +634,83 @@ export default function Overview() {
             : fc?.venues;
           collectedClearances.push({
             ...fc,
-            clearanceKey: fc?.clearance_id ?? `${ev.event_id}-fc-${idx}`,
+            clearanceKey: fc?.clearance_id ?? `${rawEventId}-fc-${idx}`,
             eventId: ev.event_id,
             eventTitle: ev.title,
             eventCode: displayCode,
             venueName: fcVenueObj?.venue_name || 'Facility TBA',
-            schoolYear: ev.school_year ?? fc?.school_year ?? '',
-            semester: ev.semester ?? fc?.semester ?? '',
+            schoolYear: ev.school_year ?? '',
+            semester: ev.semester ?? '',
             effectiveDate:
-              fc?.event_date || ev.event_date || ev.created_at || null,
+              fc?.event_date ||
+              ev?.registration_deadline ||
+              ev?.created_at ||
+              null,
           });
         });
 
-        const validRegs = (ev.event_registrations || []).filter((r) =>
-          ['Registered', 'Walk-In Pre-Added'].includes(r.registration_status)
-        );
-
-        const candidateEvent = {
-          ...ev,
-          displayCode,
-        };
-        const isPublished = isEventCurrentlyPublished(
-          candidateEvent,
-          publishedIds
+        const validRegs = (ev?.event_registrations || []).filter((r) =>
+          ['Registered', 'Walk-In Pre-Added'].includes(
+            r?.registration_status
+          )
         );
 
         const hasPendingClearance = clearances.some((c) =>
-          PENDING_STATUSES.has(
-            String(c.clearance_status || '')
+          PENDING_CLEARANCE_STATUSES.has(
+            String(c?.clearance_status || '')
               .trim()
               .toLowerCase()
           )
         );
 
-        const rawApproval = String(ev.approval_status || '').trim();
-        const displayStatus = isPublished
-          ? 'Published'
-          : rawApproval === 'Approved' && hasPendingClearance
-          ? 'Facility Pending'
-          : rawApproval;
+        const hasRejectedClearance = clearances.some((c) =>
+          REJECTED_CLEARANCE_STATUSES.has(
+            String(c?.clearance_status || '')
+              .trim()
+              .toLowerCase()
+          )
+        );
+
+        const hasApprovedClearance = clearances.some((c) =>
+          APPROVED_CLEARANCE_STATUSES.has(
+            String(c?.clearance_status || '')
+              .trim()
+              .toLowerCase()
+          )
+        );
+
+        const modalityLower = String(ev?.modality || '')
+          .trim()
+          .toLowerCase();
+        const isReadyToPublish =
+          String(ev?.event_status || '').trim() === 'Unpublished' &&
+          !hasPendingClearance &&
+          !hasRejectedClearance &&
+          (hasApprovedClearance || modalityLower === 'online');
+
+        const rawStatus = String(ev?.event_status || 'Unpublished').trim();
+        const displayStatus =
+          rawStatus === 'Unpublished' && hasRejectedClearance
+            ? 'Clearance Rejected'
+            : rawStatus === 'Unpublished' && hasPendingClearance
+              ? 'Facility Pending'
+              : rawStatus;
 
         return {
           ...ev,
           displayCode,
-          eventDate: primaryFc?.event_date || ev.event_date || null,
+          eventDate: primaryFc?.event_date || null,
           effectiveDate,
           startTime: primaryFc?.start_time || null,
           endTime: primaryFc?.end_time || null,
-          venueName: venueObj?.venue_name || 'Online / TBA',
+          venueName:
+            venueObj?.venue_name ||
+            (modalityLower === 'online' ? 'Online' : 'Facility TBA'),
           regCount: validRegs.length,
-          attCount: (ev.attendance_logs || []).length,
-          isPublished,
+          attCount: (ev?.attendance_logs || []).length,
           hasPendingClearance,
+          hasRejectedClearance,
+          isReadyToPublish,
           displayStatus,
         };
       });
@@ -538,85 +745,124 @@ export default function Overview() {
 
       setEvents(termEvents);
       setFacilityRequests(uniqueClearances);
-
-      // 3. Compute Live Attendance Rate from Registrations & Attendance Logs
-      const totalRegs = termEvents.reduce((sum, e) => sum + e.regCount, 0);
-      const totalAtt = termEvents.reduce((sum, e) => sum + e.attCount, 0);
-      if (totalRegs > 0) {
-        const pct = Math.min(100, (totalAtt / totalRegs) * 100).toFixed(1);
-        setAttendanceRate(`${pct}%`);
-      } else {
-        setAttendanceRate('0.0%');
-      }
     } catch {
       setTotalStudents(0);
-      setAttendanceRate('0.0%');
       setEvents([]);
       setFacilityRequests([]);
     } finally {
       setLoading(false);
     }
-  }, [profile?.department_id, schoolYear, semester]);
+  }, [departmentId, assignedOfficerSY, schoolYear, semester]);
 
   useEffect(() => {
     if (!termsLoaded) return;
     fetchDashboardData();
   }, [termsLoaded, fetchDashboardData]);
 
-  const combinedSchoolYearOptions = useMemo(() => {
-    const derivedFromEvents = events
-      .map((ev) =>
-        normalizeSchoolYear(
-          ev.school_year || getSchoolYearFromDate(ev.effectiveDate)
-        )
-      )
-      .filter(Boolean);
-    return Array.from(
-      new Set([
-        ...schoolYearOptions.map(normalizeSchoolYear).filter(Boolean),
-        ...derivedFromEvents,
-        ...readSharedSchoolYears(),
-      ])
-    ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-  }, [schoolYearOptions, events]);
+  const combinedSchoolYearOptions = useMemo(
+    () =>
+      Array.from(
+        new Set(schoolYearOptions.map(normalizeSchoolYear).filter(Boolean))
+      ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true })),
+    [schoolYearOptions]
+  );
 
   const combinedSemesterOptions = useMemo(() => {
     const derivedFromEvents = events
       .map((ev) => resolveSemesterFromRecord(ev.semester, ev.effectiveDate))
       .filter(Boolean);
     return Array.from(
-      new Set([...DEFAULT_SEMESTERS, ...semesterOptions, ...derivedFromEvents])
+      new Set([
+        ...DEFAULT_SEMESTERS,
+        ...(activeTermSemester ? [activeTermSemester] : []),
+        ...semesterOptions,
+        ...derivedFromEvents,
+      ])
     );
-  }, [semesterOptions, events]);
+  }, [semesterOptions, events, activeTermSemester]);
 
-  // Derived Counts from Live Events & Facility Clearances
-  const pendingEvents = useMemo(
-    () =>
-      events.filter((e) => {
-        const statusLower = String(e.approval_status || '')
-          .trim()
-          .toLowerCase();
-        return PENDING_STATUSES.has(statusLower) || e.hasPendingClearance;
-      }),
-    [events]
-  );
+  const eventRequestBuckets = useMemo(() => {
+    const pending = [];
+    const approved = [];
+    const rejected = [];
 
-  const approvedEvents = useMemo(
-    () =>
-      events.filter(
-        (e) =>
-          String(e.approval_status || '').trim() === 'Approved' && !e.isPublished
-      ),
+    events.forEach((ev) => {
+      const bucket = classifyEventRequestBucket(ev);
+      if (bucket === 'pending') pending.push(ev);
+      else if (bucket === 'approved') approved.push(ev);
+      else if (bucket === 'rejected') rejected.push(ev);
+    });
+
+    return {
+      pending,
+      approved,
+      rejected,
+      storedRequests: [...pending, ...approved, ...rejected],
+    };
+  }, [events]);
+
+  const pendingEvents = eventRequestBuckets.pending;
+  const approvedEventRequests = eventRequestBuckets.approved;
+  const rejectedEventRequests = eventRequestBuckets.rejected;
+  const storedEventRequests = eventRequestBuckets.storedRequests;
+
+  const facilityRequestBuckets = useMemo(() => {
+    const pending = [];
+    const approved = [];
+    const rejected = [];
+
+    facilityRequests.forEach((fc) => {
+      const bucket = classifyFacilityRequestBucket(fc);
+      if (bucket === 'pending') pending.push(fc);
+      else if (bucket === 'approved') approved.push(fc);
+      else if (bucket === 'rejected') rejected.push(fc);
+    });
+
+    return {
+      pending,
+      approved,
+      rejected,
+      storedRequests: [...pending, ...approved, ...rejected],
+    };
+  }, [facilityRequests]);
+
+  const pendingFacilityRequests = facilityRequestBuckets.pending;
+  const approvedFacilityRequests = facilityRequestBuckets.approved;
+  const rejectedFacilityRequests = facilityRequestBuckets.rejected;
+  const storedFacilityRequests = facilityRequestBuckets.storedRequests;
+
+  const kpiCounts = useMemo(() => {
+    const pendingTotal =
+      pendingEvents.length + pendingFacilityRequests.length;
+    const rejectedTotal =
+      rejectedEventRequests.length + rejectedFacilityRequests.length;
+
+    return {
+      pendingTotal,
+      pendingEventsCount: pendingEvents.length,
+      pendingFacilityCount: pendingFacilityRequests.length,
+      rejectedTotal,
+      rejectedEventsCount: rejectedEventRequests.length,
+      rejectedFacilityCount: rejectedFacilityRequests.length,
+    };
+  }, [
+    pendingEvents.length,
+    pendingFacilityRequests.length,
+    rejectedEventRequests.length,
+    rejectedFacilityRequests.length,
+  ]);
+
+  const readyToPublishEvents = useMemo(
+    () => events.filter((e) => Boolean(e.isReadyToPublish)),
     [events]
   );
 
   const upcomingEvents = useMemo(
     () =>
-      events.filter(
-        (e) =>
-          ['Approved', 'Published'].includes(
-            String(e.approval_status || '').trim()
-          ) && e.isPublished
+      events.filter((e) =>
+        ['Published', 'Completed'].includes(
+          String(e.event_status || '').trim()
+        )
       ),
     [events]
   );
@@ -626,57 +872,253 @@ export default function Overview() {
     [events]
   );
 
+  const normalizedQuery = requestSearch.trim().toLowerCase();
+
   const filteredRequests = useMemo(() => {
-    if (requestTab === 'pending') return pendingEvents;
-    if (requestTab === 'approved') {
-      return events.filter(
-        (e) => String(e.approval_status || '').trim() === 'Approved'
-      );
-    }
-    if (requestTab === 'rejected') {
-      return events.filter((e) =>
-        REJECTED_STATUSES.has(
-          String(e.approval_status || '')
-            .trim()
-            .toLowerCase()
-        )
-      );
-    }
-    return events;
-  }, [events, requestTab, pendingEvents]);
+    const base =
+      requestTab === 'pending'
+        ? pendingEvents
+        : requestTab === 'approved'
+          ? approvedEventRequests
+          : requestTab === 'rejected'
+            ? rejectedEventRequests
+            : storedEventRequests;
+
+    if (!normalizedQuery) return base;
+    return base.filter((ev) =>
+      [ev.title, ev.displayCode, ev.venueName, ev.displayStatus]
+        .filter(Boolean)
+        .some((val) => String(val).toLowerCase().includes(normalizedQuery))
+    );
+  }, [
+    requestTab,
+    storedEventRequests,
+    pendingEvents,
+    approvedEventRequests,
+    rejectedEventRequests,
+    normalizedQuery,
+  ]);
 
   const filteredFacilityRequests = useMemo(() => {
-    if (facilityTab === 'pending') {
-      return facilityRequests.filter((fc) =>
-        PENDING_STATUSES.has(
-          String(fc.clearance_status || '')
-            .trim()
-            .toLowerCase()
-        )
-      );
+    const base =
+      facilityTab === 'pending'
+        ? pendingFacilityRequests
+        : facilityTab === 'approved'
+          ? approvedFacilityRequests
+          : facilityTab === 'rejected'
+            ? rejectedFacilityRequests
+            : storedFacilityRequests;
+
+    if (!normalizedQuery) return base;
+    return base.filter((fc) =>
+      [
+        fc.venueName,
+        fc.eventTitle,
+        fc.eventCode,
+        fc.clearance_status,
+      ]
+        .filter(Boolean)
+        .some((val) => String(val).toLowerCase().includes(normalizedQuery))
+    );
+  }, [
+    facilityTab,
+    storedFacilityRequests,
+    pendingFacilityRequests,
+    approvedFacilityRequests,
+    rejectedFacilityRequests,
+    normalizedQuery,
+  ]);
+
+  const hasTermFilter = Boolean(semester);
+  const activeStatusFilter =
+    requestViewMode === 'events' ? requestTab : facilityTab;
+
+  const displayedSY = useMemo(() => {
+    const cleanSelected = normalizeSchoolYear(schoolYear);
+    if (cleanSelected && combinedSchoolYearOptions.includes(cleanSelected)) {
+      return cleanSelected;
     }
-    if (facilityTab === 'approved') {
-      return facilityRequests.filter(
-        (fc) => String(fc.clearance_status || '').trim() === 'Approved'
-      );
+    return (
+      assignedOfficerSY ||
+      combinedSchoolYearOptions[0] ||
+      cleanSelected ||
+      ''
+    );
+  }, [schoolYear, assignedOfficerSY, combinedSchoolYearOptions]);
+
+  const activeScopeSummary = useMemo(() => {
+    const parts = [];
+    if (displayedSY) {
+      parts.push(`SY ${formatDisplaySY(displayedSY)}`);
     }
-    if (facilityTab === 'rejected') {
-      return facilityRequests.filter((fc) =>
-        REJECTED_STATUSES.has(
-          String(fc.clearance_status || '')
-            .trim()
-            .toLowerCase()
-        )
-      );
+    if (semester) {
+      parts.push(semester);
+    } else if (displayedSY) {
+      parts.push('Full Academic Year');
     }
-    return facilityRequests;
-  }, [facilityRequests, facilityTab]);
+    if (parts.length > 0) return parts.join(' · ');
+    return 'Assigned Academic Year';
+  }, [displayedSY, semester]);
+
+  const eventFilterTabs = useMemo(
+    () => [
+      { id: 'all', label: 'All', count: storedEventRequests.length },
+      { id: 'pending', label: 'Pending', count: pendingEvents.length },
+      {
+        id: 'approved',
+        label: 'Approved',
+        count: approvedEventRequests.length,
+      },
+      {
+        id: 'rejected',
+        label: 'Rejected',
+        count: rejectedEventRequests.length,
+      },
+    ],
+    [
+      storedEventRequests.length,
+      pendingEvents.length,
+      approvedEventRequests.length,
+      rejectedEventRequests.length,
+    ]
+  );
+
+  const facilityFilterTabs = useMemo(
+    () => [
+      { id: 'all', label: 'All', count: storedFacilityRequests.length },
+      {
+        id: 'pending',
+        label: 'Pending',
+        count: pendingFacilityRequests.length,
+      },
+      {
+        id: 'approved',
+        label: 'Approved',
+        count: approvedFacilityRequests.length,
+      },
+      {
+        id: 'rejected',
+        label: 'Rejected',
+        count: rejectedFacilityRequests.length,
+      },
+    ],
+    [
+      storedFacilityRequests.length,
+      pendingFacilityRequests.length,
+      approvedFacilityRequests.length,
+      rejectedFacilityRequests.length,
+    ]
+  );
+
+  const jumpToBucket = useCallback((mode, tab) => {
+    setRequestViewMode(mode);
+    if (mode === 'events') setRequestTab(tab);
+    else setFacilityTab(tab);
+    requestsSectionRef.current?.scrollIntoView({
+      behavior: 'smooth',
+      block: 'nearest',
+    });
+  }, []);
+
+  const nextStepsItems = useMemo(
+    () => [
+      {
+        key: 'pending',
+        count: kpiCounts.pendingTotal,
+        badgeClass: 'bg-amber-50 border-amber-200/70 text-amber-800',
+        title: 'Review pending requests',
+        description: `${kpiCounts.pendingTotal} ${
+          kpiCounts.pendingTotal === 1 ? 'request needs' : 'requests need'
+        } attention (${kpiCounts.pendingEventsCount} events · ${kpiCounts.pendingFacilityCount} facility)`,
+        onClick: () => jumpToBucket('events', 'pending'),
+      },
+      {
+        key: 'publish',
+        count: readyToPublishEvents.length,
+        badgeClass: 'bg-sky-50 border-sky-200/70 text-sky-800',
+        title: 'Publish approved events',
+        description: `${readyToPublishEvents.length} ${
+          readyToPublishEvents.length === 1 ? 'event is' : 'events are'
+        } ready to go live`,
+        onClick: () => navigate('/officers/events/publish'),
+      },
+      {
+        key: 'evaluations',
+        count: openEvalEvents.length,
+        badgeClass: 'bg-[#E1EFE6] border-[#C6DFCF] text-[#1D4B2C]',
+        title: 'Manage event evaluations',
+        description: `${openEvalEvents.length} evaluation ${
+          openEvalEvents.length === 1 ? 'form is' : 'forms are'
+        } currently active`,
+        onClick: () => navigate('/officers/evaluations'),
+      },
+    ],
+    [
+      kpiCounts.pendingTotal,
+      kpiCounts.pendingEventsCount,
+      kpiCounts.pendingFacilityCount,
+      readyToPublishEvents.length,
+      openEvalEvents.length,
+      jumpToBucket,
+      navigate,
+    ]
+  );
+
+  const scheduleMonths = useMemo(() => {
+    const monthsMap = new Map();
+    upcomingEvents.forEach((ev) => {
+      const dt = parseLocalDate(ev.eventDate);
+      if (!dt) return;
+      const key = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`;
+      if (!monthsMap.has(key)) {
+        monthsMap.set(key, {
+          key,
+          label: dt.toLocaleDateString('en-US', {
+            month: 'long',
+            year: 'numeric',
+          }),
+        });
+      }
+    });
+    return Array.from(monthsMap.values());
+  }, [upcomingEvents]);
+
+  const effectiveScheduleMonth = useMemo(() => {
+    if (
+      selectedScheduleMonth &&
+      scheduleMonths.some((m) => m.key === selectedScheduleMonth)
+    ) {
+      return selectedScheduleMonth;
+    }
+    return scheduleMonths[0]?.key || '';
+  }, [selectedScheduleMonth, scheduleMonths]);
+
+  const visibleUpcomingEvents = useMemo(() => {
+    if (!effectiveScheduleMonth) return upcomingEvents;
+    return upcomingEvents.filter((ev) => {
+      const dt = parseLocalDate(ev.eventDate);
+      if (!dt) return false;
+      const key = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`;
+      return key === effectiveScheduleMonth;
+    });
+  }, [upcomingEvents, effectiveScheduleMonth]);
+
+  const scheduleMonthHeading = useMemo(() => {
+    const matched = scheduleMonths.find(
+      (m) => m.key === effectiveScheduleMonth
+    );
+    if (matched) return matched.label;
+    return new Date().toLocaleDateString('en-US', {
+      month: 'long',
+      year: 'numeric',
+    });
+  }, [scheduleMonths, effectiveScheduleMonth]);
 
   const formatDate = (isoDate) => {
     if (!isoDate) return 'Date TBA';
-    const [y, m, d] = String(isoDate).split('-').map(Number);
-    if (!y || !m || !d) return isoDate;
-    return new Date(y, m - 1, d).toLocaleDateString('en-US', {
+    const dt = parseLocalDate(isoDate);
+    if (!dt) return String(isoDate);
+    return dt.toLocaleDateString('en-US', {
       month: 'short',
       day: 'numeric',
       year: 'numeric',
@@ -696,9 +1138,8 @@ export default function Overview() {
   };
 
   const getMonthDayBadge = (isoDate) => {
-    if (!isoDate) return { month: 'TBA', day: '--' };
-    const [y, m, d] = String(isoDate).split('-').map(Number);
-    const dt = y && m && d ? new Date(y, m - 1, d) : new Date(isoDate);
+    const dt = parseLocalDate(isoDate);
+    if (!dt) return { month: 'TBA', day: '--' };
     return {
       month: dt.toLocaleDateString('en-US', { month: 'short' }).toUpperCase(),
       day: String(dt.getDate()).padStart(2, '0'),
@@ -707,51 +1148,76 @@ export default function Overview() {
 
   const getStatusBadgeStyle = (status) => {
     switch (status) {
-      case 'Pending Queue':
-      case 'Pending Review':
+      case 'Unpublished':
       case 'Pending':
       case 'Facility Pending':
-        return 'bg-amber-50 text-amber-800 border border-amber-200/80';
-      case 'Approved':
+        return 'bg-amber-50 text-amber-800 border border-amber-200/90';
+      case 'Completed':
         return 'bg-[#E1EFE6] text-[#1D4B2C] border border-[#C6DFCF]';
       case 'Published':
-        return 'bg-sky-50 text-sky-800 border border-sky-200/80';
-      case 'Declined':
+        return 'bg-sky-50 text-sky-800 border border-sky-200/90';
       case 'Rejected':
+      case 'Clearance Rejected':
+        return 'bg-rose-50 text-rose-700 border border-rose-200/90';
       case 'Cancelled':
-        return 'bg-red-50 text-red-700 border border-red-200/80';
+        return 'bg-slate-100 text-slate-700 border border-slate-200/90';
       default:
-        return 'bg-gray-100 text-gray-600 border border-gray-200/80';
+        return 'bg-gray-100 text-gray-600 border border-gray-200/90';
     }
   };
 
   const headerSelectors = (
-    <div className="flex items-center gap-6">
+    <div className="flex items-center gap-5 rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] px-3.5 py-1.5">
       <div>
-        <p className="text-[10px] font-medium text-gray-400 leading-none">
-          School Year
-        </p>
-        <select
-          value={normalizeSchoolYear(schoolYear)}
-          onChange={(e) => handleSchoolYearChange(e.target.value)}
-          className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+        <label
+          htmlFor="overview-sy-select"
+          className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
         >
-          <option value="">All School Years</option>
-          {combinedSchoolYearOptions.map((sy) => (
-            <option key={sy} value={sy}>
-              {formatDisplaySY(sy)}
-            </option>
-          ))}
-        </select>
+          ACADEMIC YEAR
+        </label>
+        {combinedSchoolYearOptions.length > 1 ? (
+          <select
+            id="overview-sy-select"
+            value={displayedSY}
+            onChange={(e) => handleSchoolYearChange(e.target.value)}
+            className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+          >
+            {combinedSchoolYearOptions.map((sy) => (
+              <option key={sy} value={sy}>
+                {formatDisplaySY(sy)}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <div
+            id="overview-sy-display"
+            className="text-xs font-bold text-gray-900 mt-1 pr-2 flex items-center gap-1.5"
+          >
+            <span>
+              {displayedSY ? formatDisplaySY(displayedSY) : 'No Academic Year'}
+            </span>
+            {isCurrentSchoolYearActive &&
+              displayedSY &&
+              displayedSY === activeAcademicYear && (
+                <span className="text-[10px] font-semibold text-[#1D4B2C]">
+                  (Active)
+                </span>
+              )}
+          </div>
+        )}
       </div>
 
-      <div className="h-6 w-px bg-[#C6DFCF]/70" />
+      <div className="h-6 w-px bg-[#C6DFCF]" />
 
       <div>
-        <p className="text-[10px] font-medium text-gray-400 leading-none">
-          Semester
-        </p>
+        <label
+          htmlFor="overview-sem-select"
+          className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
+        >
+          SEMESTER
+        </label>
         <select
+          id="overview-sem-select"
           value={semester}
           onChange={(e) => handleSemesterChange(e.target.value)}
           className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
@@ -767,6 +1233,15 @@ export default function Overview() {
     </div>
   );
 
+  const visibleRows =
+    requestViewMode === 'events' ? filteredRequests : filteredFacilityRequests;
+  const activeFilterTabs =
+    requestViewMode === 'events' ? eventFilterTabs : facilityFilterTabs;
+  const activeTabValue =
+    requestViewMode === 'events' ? requestTab : facilityTab;
+  const setActiveTabValue =
+    requestViewMode === 'events' ? setRequestTab : setFacilityTab;
+
   return (
     <SidebarLayout
       portalLabel="OFFICER PORTAL"
@@ -776,11 +1251,15 @@ export default function Overview() {
     >
       <div className="space-y-6">
         {/* HERO SECTION */}
-        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 rounded-2xl border border-[#DCE8E0] bg-gradient-to-r from-[#F7FAF8] via-white to-white p-5 sm:p-6 shadow-2xs">
           <div>
-            <p className="text-[11px] font-bold tracking-wider uppercase text-[#1D4B2C]">
-              {profile?.departments?.department_name || 'DEPARTMENT WORKSPACE'}
-            </p>
+            <div className="inline-flex items-center gap-2 flex-wrap">
+              <span className="h-2 w-2 rounded-full bg-[#1D4B2C]" />
+              <p className="text-[11px] font-bold tracking-wider uppercase text-[#1D4B2C]">
+                {profile?.departments?.department_name ||
+                  'DEPARTMENT WORKSPACE'}
+              </p>
+            </div>
             <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900 mt-1">
               Your department, at a glance.
             </h1>
@@ -789,92 +1268,119 @@ export default function Overview() {
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={() => navigate('/officers/create-event')}
-            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold transition-colors shadow-2xs shrink-0 cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Create event request</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {hasTermFilter && (
+              <button
+                type="button"
+                onClick={handleResetTermScope}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl border border-gray-200 bg-white hover:bg-[#F2F7F4] hover:border-[#C6DFCF] text-xs font-semibold text-gray-700 transition-colors cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>All Semesters</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => navigate('/officers/events/create')}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold transition-colors shadow-2xs shrink-0 cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Create event request</span>
+            </button>
+          </div>
         </div>
 
         {/* 4-CARD KPI SUMMARY STRIP */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          {/* Total Students */}
-          <div className="rounded-2xl border border-gray-200/90 bg-white p-5 flex flex-col justify-between shadow-2xs">
+          <div
+            onClick={() => navigate('/officers/masterlist')}
+            className="rounded-2xl border border-gray-200/90 bg-white p-5 flex flex-col justify-between shadow-2xs hover:border-[#C6DFCF] hover:bg-[#FAFDFB] transition-all cursor-pointer"
+          >
             <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-gray-500">
+              <span className="text-xs font-semibold text-gray-500">
                 Total students
               </span>
-              <div className="w-8 h-8 rounded-lg bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center">
+              <div className="w-9 h-9 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center">
                 <Users className="w-4 h-4" />
               </div>
             </div>
-            <div className="mt-3">
-              <p className="text-2xl font-bold text-gray-900 tracking-tight">
+            <div className="mt-3.5">
+              <p className="text-2xl sm:text-[26px] font-bold text-gray-900 tracking-tight tabular-nums">
                 {loading ? '—' : totalStudents.toLocaleString()}
               </p>
               <p className="text-[11px] text-gray-400 mt-1">
-                Enrolled in active roster
+                Enrolled in {activeScopeSummary}
               </p>
             </div>
           </div>
 
-          {/* Pending Requests */}
-          <div className="rounded-2xl border border-gray-200/90 bg-white p-5 flex flex-col justify-between shadow-2xs">
+          <div
+            onClick={() => jumpToBucket('events', 'pending')}
+            className="rounded-2xl border border-gray-200/90 bg-white p-5 flex flex-col justify-between shadow-2xs hover:border-amber-200 hover:bg-amber-50/20 transition-all cursor-pointer"
+          >
             <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-gray-500">
+              <span className="text-xs font-semibold text-gray-500">
                 Pending requests
               </span>
-              <div className="w-8 h-8 rounded-lg bg-amber-50 text-amber-700 flex items-center justify-center">
+              <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-700 flex items-center justify-center">
                 <Clock className="w-4 h-4" />
               </div>
             </div>
-            <div className="mt-3">
-              <p className="text-2xl font-bold text-gray-900 tracking-tight">
-                {loading ? '—' : String(pendingEvents.length)}
+            <div className="mt-3.5">
+              <p className="text-2xl sm:text-[26px] font-bold text-gray-900 tracking-tight tabular-nums">
+                {loading ? '—' : kpiCounts.pendingTotal.toLocaleString()}
               </p>
-              <p className="text-[11px] text-gray-400 mt-1">Awaiting review</p>
+              <p className="text-[11px] text-amber-700/90 font-medium mt-1 tabular-nums">
+                {loading
+                  ? 'Events & facility clearances'
+                  : `${kpiCounts.pendingEventsCount} events · ${kpiCounts.pendingFacilityCount} facility`}
+              </p>
             </div>
           </div>
 
-          {/* Upcoming Events */}
-          <div className="rounded-2xl border border-gray-200/90 bg-white p-5 flex flex-col justify-between shadow-2xs">
+          <div
+            onClick={() => navigate('/officers/events')}
+            className="rounded-2xl border border-gray-200/90 bg-white p-5 flex flex-col justify-between shadow-2xs hover:border-sky-200 hover:bg-sky-50/20 transition-all cursor-pointer"
+          >
             <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-gray-500">
+              <span className="text-xs font-semibold text-gray-500">
                 Upcoming events
               </span>
-              <div className="w-8 h-8 rounded-lg bg-sky-50 text-sky-700 flex items-center justify-center">
+              <div className="w-9 h-9 rounded-xl bg-sky-50 text-sky-700 flex items-center justify-center">
                 <Calendar className="w-4 h-4" />
               </div>
             </div>
-            <div className="mt-3">
-              <p className="text-2xl font-bold text-gray-900 tracking-tight">
-                {loading ? '—' : String(upcomingEvents.length)}
+            <div className="mt-3.5">
+              <p className="text-2xl sm:text-[26px] font-bold text-gray-900 tracking-tight tabular-nums">
+                {loading ? '—' : upcomingEvents.length.toLocaleString()}
               </p>
-              <p className="text-[11px] text-gray-400 mt-1">
-                Scheduled in selected scope
+              <p className="text-[11px] text-sky-700/90 font-medium mt-1">
+                {readyToPublishEvents.length} ready to publish
               </p>
             </div>
           </div>
 
-          {/* Attendance Rate */}
-          <div className="rounded-2xl border border-gray-200/90 bg-white p-5 flex flex-col justify-between shadow-2xs">
+          <div
+            onClick={() => jumpToBucket('events', 'rejected')}
+            className="rounded-2xl border border-gray-200/90 bg-white p-5 flex flex-col justify-between shadow-2xs hover:border-rose-200 hover:bg-rose-50/20 transition-all cursor-pointer"
+          >
             <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-gray-500">
-                Attendance rate
+              <span className="text-xs font-semibold text-gray-500">
+                Rejected requests
               </span>
-              <div className="w-8 h-8 rounded-lg bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center">
-                <CheckCircle2 className="w-4 h-4" />
+              <div className="w-9 h-9 rounded-xl bg-rose-50 text-rose-700 flex items-center justify-center">
+                <AlertCircle className="w-4 h-4" />
               </div>
             </div>
-            <div className="mt-3">
-              <p className="text-2xl font-bold text-gray-900 tracking-tight">
-                {loading ? '—' : attendanceRate}
+            <div className="mt-3.5">
+              <p className="text-2xl sm:text-[26px] font-bold text-gray-900 tracking-tight tabular-nums">
+                {loading ? '—' : kpiCounts.rejectedTotal.toLocaleString()}
               </p>
-              <p className="text-[11px] font-semibold text-[#1D4B2C] mt-1">
-                Verified via RFID check-in
+              <p className="text-[11px] font-semibold text-rose-700/90 mt-1 tabular-nums">
+                {loading
+                  ? 'Events & facility clearances'
+                  : `${kpiCounts.rejectedEventsCount} events · ${kpiCounts.rejectedFacilityCount} facility`}
               </p>
             </div>
           </div>
@@ -882,20 +1388,27 @@ export default function Overview() {
 
         {/* BOTTOM SECTION: EVENT / FACILITY TOGGLE PANEL (8 cols) + COMING UP NEXT & NEXT STEPS (4 cols) */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          {/* Segmented Toggle Card: Event requests | Facility requests */}
-          <section className="lg:col-span-8 rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs flex flex-col justify-between">
+          <section
+            ref={requestsSectionRef}
+            className="lg:col-span-8 rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs flex flex-col justify-between"
+          >
             <div>
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
                 <div>
-                  <h2 className="text-base font-bold text-gray-900">
-                    {requestViewMode === 'events'
-                      ? 'Event requests'
-                      : 'Facility requests'}
-                  </h2>
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-base font-bold text-gray-900">
+                      {requestViewMode === 'events'
+                        ? 'Event requests'
+                        : 'Facility requests'}
+                    </h2>
+                    <span className="inline-flex items-center rounded-full bg-[#F2F7F4] border border-[#DCE8E0] px-2.5 py-0.5 text-[11px] font-bold text-[#1D4B2C] tabular-nums">
+                      {visibleRows.length}
+                    </span>
+                  </div>
                   <p className="text-xs text-gray-500 mt-0.5">
                     {requestViewMode === 'events'
-                      ? 'Track approvals and keep your activities on course.'
-                      : 'View submitted campus venue clearances and approval status.'}
+                      ? 'Unpublished, active, and clearance-flagged department events.'
+                      : 'Pending, approved, and rejected facility clearances.'}
                   </p>
                 </div>
 
@@ -935,265 +1448,324 @@ export default function Overview() {
                 </div>
               </div>
 
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 mt-4 pb-4 border-b border-gray-100">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {activeFilterTabs.map((tab) => {
+                    const active = activeTabValue === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setActiveTabValue(tab.id)}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-[#E1EFE6] text-[#1D4B2C]'
+                            : 'text-gray-500 hover:bg-gray-50 hover:text-gray-800'
+                        }`}
+                      >
+                        <span>{tab.label}</span>
+                        <span
+                          className={`text-[10px] px-1.5 py-0.5 rounded-md tabular-nums ${
+                            active
+                              ? 'bg-[#1D4B2C]/15 text-[#1D4B2C]'
+                              : 'bg-gray-100 text-gray-500'
+                          }`}
+                        >
+                          {tab.count}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <div className="relative flex-1 sm:w-44">
+                    <Search className="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={requestSearch}
+                      onChange={(e) => setRequestSearch(e.target.value)}
+                      placeholder={
+                        requestViewMode === 'events'
+                          ? 'Filter event or code...'
+                          : 'Filter venue or event...'
+                      }
+                      className="w-full h-8 pl-8 pr-2.5 rounded-lg border border-gray-200 bg-[#FAFDFB] text-xs text-gray-800 placeholder:text-gray-400 focus:outline-none focus:border-[#1D4B2C] focus:bg-white"
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      navigate(
+                        requestViewMode === 'events'
+                          ? '/officers/events'
+                          : '/officers/facilities'
+                      )
+                    }
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-[#1D4B2C] hover:underline shrink-0 cursor-pointer"
+                  >
+                    <span>View all</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
               {requestViewMode === 'events' ? (
-                <>
-                  {/* Event Filter Pills + View All */}
-                  <div className="flex items-center justify-between gap-3 mt-4 pb-4 border-b border-gray-100 flex-wrap">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      {[
-                        { id: 'all', label: 'All' },
-                        { id: 'pending', label: 'Pending' },
-                        { id: 'approved', label: 'Approved' },
-                        { id: 'rejected', label: 'Rejected' },
-                      ].map((tab) => (
-                        <button
-                          key={tab.id}
-                          type="button"
-                          onClick={() => setRequestTab(tab.id)}
-                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                            requestTab === tab.id
-                              ? 'bg-[#E1EFE6] text-[#1D4B2C]'
-                              : 'text-gray-500 hover:bg-gray-50 hover:text-gray-800'
-                          }`}
-                        >
-                          {tab.label}
-                        </button>
-                      ))}
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => navigate('/officers/events')}
-                      className="inline-flex items-center gap-1 text-xs font-semibold text-[#1D4B2C] hover:underline shrink-0 cursor-pointer"
-                    >
-                      <span>View all</span>
-                      <ArrowRight className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-
-                  {/* Event Requests Table */}
-                  <div className="overflow-x-auto mt-2">
-                    <table className="w-full text-left border-collapse">
-                      <thead>
-                        <tr className="text-[10px] font-bold uppercase tracking-wider text-gray-400 border-b border-gray-100">
-                          <th className="py-3 pr-4">EVENT NAME</th>
-                          <th className="py-3 px-3">EVENT DATE</th>
-                          <th className="py-3 px-3">VENUE</th>
-                          <th className="py-3 pl-3 text-right">STATUS</th>
+                <div className="overflow-x-auto mt-2">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="bg-[#FAFDFB] text-[10px] font-bold uppercase tracking-wider text-gray-400 border-b border-gray-100">
+                        <th className="py-3 px-3">EVENT NAME</th>
+                        <th className="py-3 px-3">EVENT DATE</th>
+                        <th className="py-3 px-3">VENUE</th>
+                        <th className="py-3 px-3 text-right">STATUS</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100 text-xs">
+                      {loading ? (
+                        <tr>
+                          <td
+                            colSpan="4"
+                            className="py-10 text-center text-gray-400"
+                          >
+                            Loading department requests...
+                          </td>
                         </tr>
-                      </thead>
-                      <tbody className="divide-y divide-gray-100 text-xs">
-                        {loading ? (
-                          <tr>
-                            <td
-                              colSpan="4"
-                              className="py-8 text-center text-gray-400"
-                            >
-                              Loading department requests...
+                      ) : filteredRequests.length === 0 ? (
+                        <tr>
+                          <td colSpan="4" className="py-10 text-center">
+                            <p className="text-xs font-semibold text-gray-700">
+                              No event requests found
+                            </p>
+                            <p className="text-[11px] text-gray-400 mt-0.5">
+                              {normalizedQuery
+                                ? `No event requests match "${requestSearch.trim()}" in ${activeScopeSummary}.`
+                                : activeStatusFilter !== 'all'
+                                  ? `No ${activeStatusFilter} event requests match ${activeScopeSummary}.`
+                                  : `No event requests in ${activeScopeSummary}.`}
+                            </p>
+                            {(activeStatusFilter !== 'all' ||
+                              normalizedQuery) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRequestTab('all');
+                                  setRequestSearch('');
+                                }}
+                                className="mt-3 inline-flex items-center gap-1 rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-[11px] font-semibold text-gray-700 hover:bg-gray-50 cursor-pointer"
+                              >
+                                Reset event filters
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredRequests.map((ev, idx) => (
+                          <tr
+                            key={ev.event_id}
+                            onClick={() =>
+                              navigate(
+                                ev.isReadyToPublish
+                                  ? '/officers/events/publish'
+                                  : '/officers/events'
+                              )
+                            }
+                            className={`${
+                              idx % 2 === 1 ? 'bg-[#FAFDFB]/70' : 'bg-white'
+                            } hover:bg-[#F2F7F4]/70 cursor-pointer transition-colors group`}
+                          >
+                            <td className="py-3.5 px-3">
+                              <p className="font-bold text-gray-900 group-hover:text-[#1D4B2C] transition-colors">
+                                {ev.title}
+                              </p>
+                              <p className="text-[11px] font-mono text-gray-400 mt-0.5">
+                                {ev.displayCode}
+                              </p>
+                            </td>
+                            <td className="py-3.5 px-3 text-gray-600 whitespace-nowrap tabular-nums">
+                              {formatDate(
+                                ev.eventDate || ev.registration_deadline
+                              )}
+                            </td>
+                            <td className="py-3.5 px-3 text-gray-600">
+                              {ev.venueName}
+                            </td>
+                            <td className="py-3.5 px-3 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-2">
+                                <span
+                                  className={`px-2.5 py-1 rounded-full text-[11px] font-semibold ${getStatusBadgeStyle(
+                                    ev.displayStatus
+                                  )}`}
+                                >
+                                  {ev.displayStatus}
+                                </span>
+                                <ChevronRight className="w-3.5 h-3.5 text-gray-300 group-hover:text-[#1D4B2C] transition-colors" />
+                              </div>
                             </td>
                           </tr>
-                        ) : filteredRequests.length === 0 ? (
-                          <tr>
-                            <td
-                              colSpan="4"
-                              className="py-8 text-center text-gray-400"
-                            >
-                              No event requests.
-                            </td>
-                          </tr>
-                        ) : (
-                          filteredRequests.map((ev) => (
-                            <tr
-                              key={ev.event_id}
-                              onClick={() => navigate('/officers/publish-event')}
-                              className="hover:bg-[#F7FAF8] cursor-pointer transition-colors group"
-                            >
-                              <td className="py-3.5 pr-4">
-                                <p className="font-bold text-gray-900 group-hover:text-[#1D4B2C] transition-colors">
-                                  {ev.title}
-                                </p>
-                                <p className="text-[11px] font-mono text-gray-400 mt-0.5">
-                                  {ev.displayCode}
-                                </p>
-                              </td>
-                              <td className="py-3.5 px-3 text-gray-600 whitespace-nowrap">
-                                {formatDate(ev.eventDate)}
-                              </td>
-                              <td className="py-3.5 px-3 text-gray-600">
-                                {ev.venueName}
-                              </td>
-                              <td className="py-3.5 pl-3 text-right whitespace-nowrap">
-                                <div className="inline-flex items-center gap-2">
-                                  <span
-                                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold ${getStatusBadgeStyle(
-                                      ev.displayStatus
-                                    )}`}
-                                  >
-                                    {ev.displayStatus}
-                                  </span>
-                                  <ChevronRight className="w-3.5 h-3.5 text-gray-300 group-hover:text-gray-600" />
-                                </div>
-                              </td>
-                            </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                </>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
               ) : (
-                <>
-                  {/* Facility Filter Pills + View All */}
-                  <div className="flex items-center justify-between gap-3 mt-4 pb-4 border-b border-gray-100 flex-wrap">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      {[
-                        { id: 'all', label: 'All' },
-                        { id: 'pending', label: 'Pending' },
-                        { id: 'approved', label: 'Approved' },
-                        { id: 'rejected', label: 'Rejected' },
-                      ].map((tab) => (
-                        <button
-                          key={tab.id}
-                          type="button"
-                          onClick={() => setFacilityTab(tab.id)}
-                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                            facilityTab === tab.id
-                              ? 'bg-[#E1EFE6] text-[#1D4B2C]'
-                              : 'text-gray-500 hover:bg-gray-50 hover:text-gray-800'
-                          }`}
-                        >
-                          {tab.label}
-                        </button>
-                      ))}
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => navigate('/officers/facilities')}
-                      className="inline-flex items-center gap-1 text-xs font-semibold text-[#1D4B2C] hover:underline shrink-0 cursor-pointer"
-                    >
-                      <span>View all</span>
-                      <ArrowRight className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-
-                  {/* Facility Requests Table */}
-                  <div className="overflow-x-auto mt-2">
-                    <table className="w-full text-left border-collapse">
-                      <thead>
-                        <tr className="text-[10px] font-bold uppercase tracking-wider text-gray-400 border-b border-gray-100">
-                          <th className="py-3 pr-4">FACILITY / VENUE</th>
-                          <th className="py-3 px-3">EVENT</th>
-                          <th className="py-3 px-3">DATE &amp; TIME</th>
-                          <th className="py-3 pl-3 text-right">STATUS</th>
+                <div className="overflow-x-auto mt-2">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="bg-[#FAFDFB] text-[10px] font-bold uppercase tracking-wider text-gray-400 border-b border-gray-100">
+                        <th className="py-3 px-3">FACILITY / VENUE</th>
+                        <th className="py-3 px-3">EVENT</th>
+                        <th className="py-3 px-3">DATE &amp; TIME</th>
+                        <th className="py-3 px-3 text-right">STATUS</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100 text-xs">
+                      {loading ? (
+                        <tr>
+                          <td
+                            colSpan="4"
+                            className="py-10 text-center text-gray-400"
+                          >
+                            Loading facility requests...
+                          </td>
                         </tr>
-                      </thead>
-                      <tbody className="divide-y divide-gray-100 text-xs">
-                        {loading ? (
-                          <tr>
-                            <td
-                              colSpan="4"
-                              className="py-8 text-center text-gray-400"
-                            >
-                              Loading facility requests...
+                      ) : filteredFacilityRequests.length === 0 ? (
+                        <tr>
+                          <td colSpan="4" className="py-10 text-center">
+                            <p className="text-xs font-semibold text-gray-700">
+                              No facility requests found
+                            </p>
+                            <p className="text-[11px] text-gray-400 mt-0.5">
+                              {normalizedQuery
+                                ? `No facility clearances match "${requestSearch.trim()}" in ${activeScopeSummary}.`
+                                : activeStatusFilter !== 'all'
+                                  ? `No ${activeStatusFilter} facility clearances match ${activeScopeSummary}.`
+                                  : `No facility clearances in ${activeScopeSummary}.`}
+                            </p>
+                            {(activeStatusFilter !== 'all' ||
+                              normalizedQuery) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setFacilityTab('all');
+                                  setRequestSearch('');
+                                }}
+                                className="mt-3 inline-flex items-center gap-1 rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-[11px] font-semibold text-gray-700 hover:bg-gray-50 cursor-pointer"
+                              >
+                                Reset facility filters
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredFacilityRequests.map((fc, idx) => (
+                          <tr
+                            key={fc.clearanceKey}
+                            onClick={() => navigate('/officers/facilities')}
+                            className={`${
+                              idx % 2 === 1 ? 'bg-[#FAFDFB]/70' : 'bg-white'
+                            } hover:bg-[#F2F7F4]/70 cursor-pointer transition-colors group`}
+                          >
+                            <td className="py-3.5 px-3">
+                              <p className="font-bold text-gray-900 group-hover:text-[#1D4B2C] transition-colors">
+                                {fc.venueName}
+                              </p>
+                              <p className="text-[11px] font-mono text-gray-400 mt-0.5">
+                                {fc.eventCode}
+                              </p>
+                            </td>
+                            <td className="py-3.5 px-3 text-gray-700 font-medium">
+                              {fc.eventTitle}
+                            </td>
+                            <td className="py-3.5 px-3 text-gray-600 whitespace-nowrap tabular-nums">
+                              <div>{formatDate(fc.event_date)}</div>
+                              <div className="text-[11px] text-gray-400">
+                                {formatTimeRange(fc.start_time, fc.end_time)}
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-3 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-2">
+                                <span
+                                  className={`px-2.5 py-1 rounded-full text-[11px] font-semibold ${getStatusBadgeStyle(
+                                    fc.clearance_status || 'Pending'
+                                  )}`}
+                                >
+                                  {fc.clearance_status || 'Pending'}
+                                </span>
+                                <ChevronRight className="w-3.5 h-3.5 text-gray-300 group-hover:text-[#1D4B2C] transition-colors" />
+                              </div>
                             </td>
                           </tr>
-                        ) : filteredFacilityRequests.length === 0 ? (
-                          <tr>
-                            <td
-                              colSpan="4"
-                              className="py-8 text-center text-gray-400"
-                            >
-                              No facility requests.
-                            </td>
-                          </tr>
-                        ) : (
-                          filteredFacilityRequests.map((fc) => (
-                            <tr
-                              key={fc.clearanceKey}
-                              onClick={() => navigate('/officers/facilities')}
-                              className="hover:bg-[#F7FAF8] cursor-pointer transition-colors group"
-                            >
-                              <td className="py-3.5 pr-4">
-                                <p className="font-bold text-gray-900 group-hover:text-[#1D4B2C] transition-colors">
-                                  {fc.venueName}
-                                </p>
-                                <p className="text-[11px] font-mono text-gray-400 mt-0.5">
-                                  {fc.eventCode}
-                                </p>
-                              </td>
-                              <td className="py-3.5 px-3 text-gray-700 font-medium">
-                                {fc.eventTitle}
-                              </td>
-                              <td className="py-3.5 px-3 text-gray-600 whitespace-nowrap">
-                                <div>{formatDate(fc.event_date)}</div>
-                                <div className="text-[11px] text-gray-400">
-                                  {formatTimeRange(fc.start_time, fc.end_time)}
-                                </div>
-                              </td>
-                              <td className="py-3.5 pl-3 text-right whitespace-nowrap">
-                                <div className="inline-flex items-center gap-2">
-                                  <span
-                                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold ${getStatusBadgeStyle(
-                                      fc.clearance_status || 'Pending Queue'
-                                    )}`}
-                                  >
-                                    {fc.clearance_status || 'Pending Queue'}
-                                  </span>
-                                  <ChevronRight className="w-3.5 h-3.5 text-gray-300 group-hover:text-gray-600" />
-                                </div>
-                              </td>
-                            </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                </>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
               )}
             </div>
           </section>
 
-          {/* RIGHT COLUMN: COMING UP NEXT + YOUR NEXT STEPS */}
           <div className="lg:col-span-4 space-y-5">
-            {/* Coming Up Next Card */}
-            <section className="rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs flex flex-col justify-between">
+            <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs flex flex-col justify-between">
               <div>
-                <div className="flex items-start justify-between">
+                <div className="flex items-start justify-between gap-2">
                   <div>
                     <h2 className="text-base font-bold text-gray-900">
                       Coming up next
                     </h2>
                     <p className="text-xs text-gray-400 mt-0.5">
-                      {new Date().toLocaleDateString('en-US', {
-                        month: 'long',
-                        year: 'numeric',
-                      })}
+                      {scheduleMonthHeading}
                     </p>
                   </div>
-                  <div className="w-8 h-8 rounded-lg bg-[#F2F7F4] text-gray-500 flex items-center justify-center">
+                  <div className="w-9 h-9 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center shrink-0">
                     <Calendar className="w-4 h-4" />
                   </div>
                 </div>
 
-                <div className="mt-5 space-y-4">
-                  {upcomingEvents.length === 0 ? (
-                    <p className="text-xs text-gray-400 py-6 text-center">
-                      No upcoming approved or published events yet.
-                    </p>
+                {scheduleMonths.length > 1 && (
+                  <div className="flex items-center gap-1.5 flex-wrap mt-3">
+                    {scheduleMonths.map((m) => {
+                      const active = m.key === effectiveScheduleMonth;
+                      return (
+                        <button
+                          key={m.key}
+                          type="button"
+                          onClick={() => setSelectedScheduleMonth(m.key)}
+                          className={`px-2.5 py-1 rounded-lg text-[10px] font-semibold transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-[#1D4B2C] text-white'
+                              : 'bg-[#F2F7F4] text-gray-600 hover:text-[#1D4B2C]'
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="mt-4 space-y-3.5">
+                  {visibleUpcomingEvents.length === 0 ? (
+                    <div className="rounded-xl border border-gray-100 bg-[#FAFDFB] py-7 px-4 text-center">
+                      <p className="text-xs font-medium text-gray-500">
+                        No upcoming published events in {activeScopeSummary}.
+                      </p>
+                    </div>
                   ) : (
-                    upcomingEvents.slice(0, 3).map((ev) => {
+                    visibleUpcomingEvents.slice(0, 3).map((ev) => {
                       const badge = getMonthDayBadge(ev.eventDate);
                       return (
                         <div
                           key={ev.event_id}
-                          className="flex items-start gap-3.5 pb-3.5 border-b border-gray-100 last:border-b-0 last:pb-0"
+                          onClick={() => navigate('/officers/events')}
+                          className="flex items-start gap-3.5 p-2 rounded-xl hover:bg-[#FAFDFB] transition-colors cursor-pointer"
                         >
-                          <div className="w-11 h-12 rounded-xl bg-[#1D4B2C] text-white flex flex-col items-center justify-center shrink-0">
+                          <div className="w-11 h-12 rounded-xl bg-[#1D4B2C] text-white flex flex-col items-center justify-center shrink-0 shadow-2xs">
                             <span className="text-[9px] font-bold tracking-wider uppercase text-emerald-200">
                               {badge.month}
                             </span>
-                            <span className="text-sm font-bold leading-tight">
+                            <span className="text-sm font-bold leading-tight tabular-nums">
                               {badge.day}
                             </span>
                           </div>
@@ -1201,7 +1773,7 @@ export default function Overview() {
                             <p className="text-xs font-bold text-gray-900 truncate">
                               {ev.title}
                             </p>
-                            <p className="text-[11px] text-gray-500 mt-0.5">
+                            <p className="text-[11px] text-gray-500 mt-0.5 tabular-nums">
                               {formatTimeRange(ev.startTime, ev.endTime)}
                             </p>
                             <p className="text-[11px] text-gray-400 truncate">
@@ -1225,82 +1797,41 @@ export default function Overview() {
               </button>
             </section>
 
-            {/* Your Next Steps Card */}
-            <section className="rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs flex flex-col justify-between">
+            <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs flex flex-col justify-between">
               <div>
                 <h2 className="text-base font-bold text-gray-900">
                   Your next steps
                 </h2>
                 <p className="text-xs text-gray-500 mt-0.5">
-                  A little progress goes a long way.
+                  Live tasks for {activeScopeSummary}.
                 </p>
 
-                <div className="mt-5 space-y-3.5">
-                  {/* Step 1: Pending Requests */}
-                  <button
-                    type="button"
-                    onClick={() => navigate('/officers/facilities')}
-                    className="w-full flex items-center justify-between gap-3 p-2.5 rounded-xl hover:bg-[#F7FAF8] transition-colors text-left group cursor-pointer"
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <span className="w-8 h-8 rounded-lg bg-amber-50 text-amber-800 text-xs font-bold flex items-center justify-center shrink-0">
-                        {String(pendingEvents.length)}
-                      </span>
-                      <div className="min-w-0">
-                        <p className="text-xs font-bold text-gray-900 truncate">
-                          Review pending requests
-                        </p>
-                        <p className="text-[11px] text-gray-400 truncate">
-                          {pendingEvents.length} requests need your attention
-                        </p>
+                <div className="mt-4 space-y-2.5">
+                  {nextStepsItems.map((step) => (
+                    <button
+                      key={step.key}
+                      type="button"
+                      onClick={step.onClick}
+                      className="w-full flex items-center justify-between gap-3 p-2.5 rounded-xl border border-transparent hover:border-[#DCE8E0] hover:bg-[#FAFDFB] transition-all text-left group cursor-pointer"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span
+                          className={`w-8 h-8 rounded-xl border text-xs font-bold flex items-center justify-center shrink-0 tabular-nums ${step.badgeClass}`}
+                        >
+                          {loading ? '—' : step.count}
+                        </span>
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-gray-900 truncate group-hover:text-[#1D4B2C] transition-colors">
+                            {step.title}
+                          </p>
+                          <p className="text-[11px] text-gray-400 truncate">
+                            {loading ? 'Updating counts...' : step.description}
+                          </p>
+                        </div>
                       </div>
-                    </div>
-                    <ArrowRight className="w-3.5 h-3.5 text-gray-400 group-hover:text-[#1D4B2C] shrink-0" />
-                  </button>
-
-                  {/* Step 2: Approved Events Ready to Publish */}
-                  <button
-                    type="button"
-                    onClick={() => navigate('/officers/publish-event')}
-                    className="w-full flex items-center justify-between gap-3 p-2.5 rounded-xl hover:bg-[#F7FAF8] transition-colors text-left group cursor-pointer"
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <span className="w-8 h-8 rounded-lg bg-sky-50 text-sky-800 text-xs font-bold flex items-center justify-center shrink-0">
-                        {String(approvedEvents.length)}
-                      </span>
-                      <div className="min-w-0">
-                        <p className="text-xs font-bold text-gray-900 truncate">
-                          Publish approved events
-                        </p>
-                        <p className="text-[11px] text-gray-400 truncate">
-                          {approvedEvents.length} events are ready to go live
-                        </p>
-                      </div>
-                    </div>
-                    <ArrowRight className="w-3.5 h-3.5 text-gray-400 group-hover:text-[#1D4B2C] shrink-0" />
-                  </button>
-
-                  {/* Step 3: Open Evaluations */}
-                  <button
-                    type="button"
-                    onClick={() => navigate('/officers/evaluations')}
-                    className="w-full flex items-center justify-between gap-3 p-2.5 rounded-xl hover:bg-[#F7FAF8] transition-colors text-left group cursor-pointer"
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <span className="w-8 h-8 rounded-lg bg-[#E1EFE6] text-[#1D4B2C] text-xs font-bold flex items-center justify-center shrink-0">
-                        {String(openEvalEvents.length)}
-                      </span>
-                      <div className="min-w-0">
-                        <p className="text-xs font-bold text-gray-900 truncate">
-                          Manage event evaluations
-                        </p>
-                        <p className="text-[11px] text-gray-400 truncate">
-                          {openEvalEvents.length} evaluation forms currently active
-                        </p>
-                      </div>
-                    </div>
-                    <ArrowRight className="w-3.5 h-3.5 text-gray-400 group-hover:text-[#1D4B2C] shrink-0" />
-                  </button>
+                      <ArrowRight className="w-3.5 h-3.5 text-gray-400 group-hover:text-[#1D4B2C] shrink-0 transition-colors" />
+                    </button>
+                  ))}
                 </div>
               </div>
             </section>

@@ -360,20 +360,20 @@ export default function RegisteredParticipants() {
   ]);
 
   const headerSelectors = (
-    <div className="flex items-center gap-6">
+    <div className="flex items-center gap-5 rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] px-3.5 py-1.5">
       <div>
-        <p className="text-[10px] font-medium text-gray-400 leading-none">
-          School Year
+        <p className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none">
+          Academic Year
         </p>
         <p className="text-xs font-bold text-gray-900 mt-1">
           {schoolYearParam ? formatDisplaySY(schoolYearParam) : 'All Terms'}
         </p>
       </div>
 
-      <div className="h-6 w-px bg-gray-200" />
+      <div className="h-6 w-px bg-[#C6DFCF]" />
 
       <div>
-        <p className="text-[10px] font-medium text-gray-400 leading-none">
+        <p className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none">
           Semester
         </p>
         <p className="text-xs font-bold text-gray-900 mt-1">
@@ -392,11 +392,14 @@ export default function RegisteredParticipants() {
     >
       <div className="space-y-6">
         {/* PAGE HEADER */}
-        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+        <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 rounded-2xl border border-[#DCE8E0] bg-gradient-to-r from-[#F7FAF8] via-white to-white p-5 sm:p-6 shadow-2xs">
           <div>
-            <p className="text-[11px] font-bold tracking-wider uppercase text-[#1D4B2C]">
-              {departmentName}
-            </p>
+            <div className="inline-flex items-center gap-2">
+              <span className="h-2 w-2 rounded-full bg-[#1D4B2C]" />
+              <p className="text-[11px] font-bold tracking-wider uppercase text-[#1D4B2C]">
+                {departmentName}
+              </p>
+            </div>
             <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900 mt-1">
               Registered &amp; Pending Participants
             </h1>
@@ -414,7 +417,7 @@ export default function RegisteredParticipants() {
               type="button"
               onClick={loadParticipants}
               disabled={loading || !eventId}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-gray-200 bg-white hover:bg-[#F2F7F4] hover:border-[#C6DFCF] text-xs font-semibold text-gray-700 hover:text-[#1D4B2C] transition-colors disabled:opacity-45 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-gray-200 bg-white hover:bg-[#F7FAF8] hover:border-[#1D4B2C] text-xs font-semibold text-gray-700 hover:text-[#1D4B2C] transition-colors disabled:opacity-45 cursor-pointer"
             >
               <RefreshCw
                 className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`}
@@ -425,7 +428,7 @@ export default function RegisteredParticipants() {
             <button
               type="button"
               onClick={() => navigate(backToAttendanceUrl)}
-              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border border-gray-200 bg-white hover:bg-[#F2F7F4] hover:border-[#C6DFCF] text-xs font-semibold text-gray-700 hover:text-[#1D4B2C] transition-colors shadow-2xs cursor-pointer"
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border border-gray-200 bg-white hover:bg-[#F7FAF8] hover:border-[#1D4B2C] text-xs font-semibold text-gray-700 hover:text-[#1D4B2C] transition-colors shadow-2xs cursor-pointer"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               <span>Back to Attendance</span>
@@ -436,10 +439,10 @@ export default function RegisteredParticipants() {
         {/* SUMMARY CARDS */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div className="rounded-2xl border border-gray-200/90 bg-white p-5 shadow-2xs">
-            <p className="text-xs font-semibold text-gray-500">
+            <p className="text-xs font-semibold text-gray-600">
               Pending Verification
             </p>
-            <p className="text-3xl font-extrabold text-amber-800 mt-2">
+            <p className="text-3xl font-extrabold text-amber-800 mt-2 tabular-nums">
               {loading ? '—' : pendingRegistrations.length}
             </p>
             <p className="text-[11px] text-gray-400 mt-1">
@@ -448,10 +451,10 @@ export default function RegisteredParticipants() {
           </div>
 
           <div className="rounded-2xl border border-gray-200/90 bg-white p-5 shadow-2xs">
-            <p className="text-xs font-semibold text-gray-500">
+            <p className="text-xs font-semibold text-gray-600">
               Confirmed Registered
             </p>
-            <p className="text-3xl font-extrabold text-[#1D4B2C] mt-2">
+            <p className="text-3xl font-extrabold text-[#1D4B2C] mt-2 tabular-nums">
               {loading ? '—' : confirmedRegistrations.length}
             </p>
             <p className="text-[11px] text-gray-400 mt-1">
@@ -460,13 +463,13 @@ export default function RegisteredParticipants() {
           </div>
 
           <div className="rounded-2xl border border-gray-200/90 bg-white p-5 shadow-2xs">
-            <p className="text-xs font-semibold text-gray-500">
+            <p className="text-xs font-semibold text-gray-600">
               Total Submissions
             </p>
-            <p className="text-3xl font-extrabold text-gray-900 mt-2">
+            <p className="text-3xl font-extrabold text-gray-900 mt-2 tabular-nums">
               {loading ? '—' : registrations.length}
             </p>
-            <p className="text-[11px] text-gray-400 mt-1">
+            <p className="text-[11px] text-gray-400 mt-1 tabular-nums">
               {rejectedRegistrations.length} rejected
             </p>
           </div>
@@ -474,10 +477,10 @@ export default function RegisteredParticipants() {
 
         {banner && (
           <div
-            className={`p-3.5 rounded-2xl border text-xs font-medium flex items-center gap-2.5 ${
+            className={`p-3.5 rounded-xl border text-xs font-medium flex items-center gap-2.5 ${
               banner.type === 'error'
                 ? 'bg-red-50 border-red-200 text-red-700'
-                : 'bg-[#E1EFE6]/80 border-[#C6DFCF] text-[#1D4B2C]'
+                : 'bg-[#F2F7F4] border-[#C6DFCF] text-[#1D4B2C]'
             }`}
           >
             {banner.type === 'error' ? (
@@ -490,8 +493,8 @@ export default function RegisteredParticipants() {
         )}
 
         {/* PARTICIPANTS TABLE SECTION */}
-        <section className="rounded-2xl border border-gray-200/90 bg-white p-6 shadow-2xs space-y-5">
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-5">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-gray-100">
             <div className="flex items-center gap-2 flex-wrap">
               {[
                 { id: 'all', label: `All (${registrations.length})` },
@@ -512,7 +515,7 @@ export default function RegisteredParticipants() {
                   key={tab.id}
                   type="button"
                   onClick={() => setStatusTab(tab.id)}
-                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer tabular-nums ${
                     statusTab === tab.id
                       ? 'bg-[#1D4B2C] text-white'
                       : 'bg-[#F2F7F4] text-gray-700 hover:bg-[#E1EFE6]'
@@ -524,51 +527,51 @@ export default function RegisteredParticipants() {
             </div>
 
             <div className="relative w-full md:w-72">
-              <Search className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <Search className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search name, DWCC ID, or ref #"
-                className="w-full pl-8 pr-3 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 placeholder:text-gray-400 focus:outline-none focus:border-[#1D4B2C]"
+                className="w-full pl-8 pr-3 py-2 rounded-xl border border-gray-200 bg-[#FAFDFB] focus:bg-white text-xs text-gray-900 placeholder:text-gray-400 focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
               />
             </div>
           </div>
 
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto border border-gray-200/90 rounded-xl">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="bg-[#FAFDFB] text-[11px] font-semibold text-gray-500 border-y border-gray-100">
-                  <th className="py-3 px-4">Student Name</th>
-                  <th className="py-3 px-3">DWCC ID</th>
-                  <th className="py-3 px-3">Payment / Receipt</th>
-                  <th className="py-3 px-3">Submitted (PHT)</th>
-                  <th className="py-3 px-3">Status</th>
-                  <th className="py-3 px-4 text-right">Officer Action</th>
+                <tr className="bg-[#FAFDFB] text-[10px] font-bold uppercase tracking-wider text-gray-400 border-b border-gray-100">
+                  <th className="py-3.5 px-4">Student Name</th>
+                  <th className="py-3.5 px-3">DWCC ID</th>
+                  <th className="py-3.5 px-3">Payment / Receipt</th>
+                  <th className="py-3.5 px-3">Submitted (PHT)</th>
+                  <th className="py-3.5 px-3">Status</th>
+                  <th className="py-3.5 px-4 text-right">Officer Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100 text-xs">
                 {!eventId ? (
                   <tr>
-                    <td colSpan="6" className="py-8 text-center text-gray-400">
+                    <td colSpan="6" className="py-10 text-center text-gray-400">
                       Missing eventId parameter. Return to Attendance &amp;
                       Evaluation Control to pick an event.
                     </td>
                   </tr>
                 ) : loading ? (
                   <tr>
-                    <td colSpan="6" className="py-8 text-center text-gray-400">
+                    <td colSpan="6" className="py-10 text-center text-gray-400">
                       Loading participants...
                     </td>
                   </tr>
                 ) : filteredRegistrations.length === 0 ? (
                   <tr>
-                    <td colSpan="6" className="py-8 text-center text-gray-400">
+                    <td colSpan="6" className="py-10 text-center text-gray-400">
                       No participant records match this filter.
                     </td>
                   </tr>
                 ) : (
-                  filteredRegistrations.map((row) => {
+                  filteredRegistrations.map((row, idx) => {
                     const u = getStudentUser(row);
                     const fullName = formatStudentName(row, u);
                     const dwccId = u?.dwcc_id_number || row?.dwcc_id_number || '—';
@@ -587,8 +590,8 @@ export default function RegisteredParticipants() {
                         key={rowId}
                         className={
                           pending
-                            ? 'bg-amber-50/35 hover:bg-amber-50/60 transition-colors'
-                            : 'hover:bg-[#F7FAF8] transition-colors'
+                            ? 'bg-amber-50/40 hover:bg-amber-50/70 transition-colors'
+                            : `${idx % 2 === 1 ? 'bg-[#FAFDFB]/60' : 'bg-white'} hover:bg-[#F7FAF8] transition-colors`
                         }
                       >
                         <td className="py-3.5 px-4 font-bold text-gray-900">
@@ -615,7 +618,7 @@ export default function RegisteredParticipants() {
                                     onClick={() =>
                                       handleViewReceipt(row, fullName, refNo)
                                     }
-                                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[#C6DFCF] bg-[#F2F7F4] hover:bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-bold transition-colors cursor-pointer"
+                                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[#DCE8E0] bg-[#F2F7F4] hover:bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-bold transition-colors cursor-pointer"
                                   >
                                     <Receipt className="w-3 h-3 shrink-0" />
                                     <span>View Receipt</span>
@@ -629,24 +632,24 @@ export default function RegisteredParticipants() {
                             </span>
                           )}
                         </td>
-                        <td className="py-3.5 px-3 font-mono text-gray-600 whitespace-nowrap">
+                        <td className="py-3.5 px-3 font-mono text-gray-600 whitespace-nowrap tabular-nums">
                           {formatDateTimePHT(
                             row.registration_timestamp || row.created_at
                           )}
                         </td>
                         <td className="py-3.5 px-3 whitespace-nowrap">
                           {pending ? (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-50 text-amber-800 border border-amber-200/80 text-[11px] font-semibold">
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#FBF4E4] text-[#8A5D10] border border-[#F1E1BE] text-[11px] font-semibold">
                               <Clock className="w-3 h-3" />
                               <span>{statusLabel}</span>
                             </span>
                           ) : rejected ? (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-red-50 text-red-700 border border-red-200/80 text-[11px] font-semibold">
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-red-50 text-red-700 border border-red-200/80 text-[11px] font-semibold">
                               <XCircle className="w-3 h-3" />
                               <span>{statusLabel}</span>
                             </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-semibold">
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#F2F7F4] text-[#1D4B2C] border border-[#DCE8E0] text-[11px] font-semibold">
                               <Users className="w-3 h-3" />
                               <span>{statusLabel}</span>
                             </span>
@@ -661,7 +664,7 @@ export default function RegisteredParticipants() {
                                 onClick={() =>
                                   handleDecision(row, 'Registered')
                                 }
-                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#1D4B2C] hover:bg-[#153921] text-white text-[11px] font-bold transition-colors disabled:opacity-45 cursor-pointer"
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-[11px] font-bold transition-colors disabled:opacity-45 cursor-pointer"
                               >
                                 <CheckCircle2 className="w-3 h-3" />
                                 <span>Approve</span>
@@ -672,7 +675,7 @@ export default function RegisteredParticipants() {
                                 onClick={() =>
                                   handleDecision(row, 'Payment Rejected')
                                 }
-                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-[11px] font-bold transition-colors disabled:opacity-45 cursor-pointer"
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-[11px] font-bold transition-colors disabled:opacity-45 cursor-pointer"
                               >
                                 <XCircle className="w-3 h-3" />
                                 <span>Reject</span>
@@ -698,7 +701,7 @@ export default function RegisteredParticipants() {
       {receiptModal.open && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
           <div className="w-full max-w-2xl rounded-2xl border border-gray-200 bg-white p-6 shadow-xl space-y-4">
-            <div className="flex items-start justify-between gap-4">
+            <div className="flex items-start justify-between gap-4 pb-3 border-b border-gray-100">
               <div>
                 <p className="text-[11px] font-bold uppercase tracking-wider text-[#1D4B2C]">
                   Proof of Payment Receipt
@@ -717,13 +720,13 @@ export default function RegisteredParticipants() {
                 onClick={() =>
                   setReceiptModal((prev) => ({ ...prev, open: false }))
                 }
-                className="px-3 py-1.5 rounded-lg border border-gray-200 text-xs font-semibold text-gray-600 hover:bg-gray-50 cursor-pointer"
+                className="px-3 py-1.5 rounded-xl border border-gray-200 bg-white hover:bg-[#F7FAF8] hover:border-[#1D4B2C] text-xs font-semibold text-gray-600 hover:text-[#1D4B2C] transition-colors cursor-pointer"
               >
                 Close
               </button>
             </div>
 
-            <div className="rounded-xl border border-gray-200 bg-[#FAFDFB] p-4 min-h-64 flex items-center justify-center overflow-auto">
+            <div className="rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] p-4 min-h-64 flex items-center justify-center overflow-auto">
               {receiptModal.loading ? (
                 <p className="text-xs text-gray-400">
                   Loading receipt preview...
