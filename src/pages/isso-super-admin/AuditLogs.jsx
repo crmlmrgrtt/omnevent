@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   LayoutGrid,
   Users,
-  FileCheck2,
   Database,
   ShieldAlert,
   Search,
@@ -25,11 +24,12 @@ import {
 import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
+import { exportSystemReportPdf, ROLE_IDS} from '../../utils/ExportReportsPdf';
+import { exportSystemReportCsv } from '../../utils/ExportReportsCsv';
 
 export const ISSO_NAV_ITEMS = [
   { label: 'Overview', to: '/isso/overview', icon: LayoutGrid },
   { label: 'Account Management', to: '/isso/accounts', icon: Users },
-  { label: 'Alumni Petitions', to: '/isso/petitions', icon: FileCheck2 },
   { label: '5-Yr Data Retention', to: '/isso/retention', icon: Database },
   { label: 'Audit Logs', to: '/isso/audit-logs', icon: ShieldAlert },
 ];
@@ -107,324 +107,6 @@ function formatPhtTimestamp(dateInput) {
   }).format(d);
 
   return `${datePart} · ${timePart}`;
-}
-
-function escapeCsvCell(value) {
-  const str =
-    value === null || value === undefined
-      ? ''
-      : String(value).replace(/\r\n|\r|\n/g, ' ');
-  if (/[",\n]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
-}
-
-function escapeHtml(value) {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function downloadCsvFile(filename, headers, rows) {
-  const csvLines = [
-    headers.map(escapeCsvCell).join(','),
-    ...rows.map((row) => row.map(escapeCsvCell).join(',')),
-  ];
-  const blob = new Blob([`\uFEFF${csvLines.join('\r\n')}`], {
-    type: 'text/csv;charset=utf-8;',
-  });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.setAttribute('download', filename);
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-function openPrintableAuditPdf({
-  scopeLabel,
-  moduleLabel,
-  roleLabel,
-  generatedBy,
-  headers,
-  rows,
-}) {
-  const printWindow = window.open('', '_blank', 'width=1100,height=800');
-  if (!printWindow) {
-    throw new Error(
-      'Pop-up blocked by browser. Please allow pop-ups to export as PDF.'
-    );
-  }
-
-  const generatedAt = new Date().toLocaleString('en-US', {
-    timeZone: PHT_TIMEZONE,
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-
-  const theadHtml = headers
-    .map((h) => `<th>${escapeHtml(h)}</th>`)
-    .join('');
-
-  const tbodyHtml = rows
-    .map(
-      (row) =>
-        `<tr>${row
-          .map((cell) => `<td>${escapeHtml(cell)}</td>`)
-          .join('')}</tr>`
-    )
-    .join('');
-
-  const html = `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <title>ISSO System Audit Logs</title>
-  <style>
-    @page {
-      size: A4 landscape;
-      margin: 14mm;
-    }
-    *, *::before, *::after {
-      box-sizing: border-box;
-    }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
-      color: #111827;
-      margin: 0;
-      padding: 0;
-      font-size: 10px;
-      line-height: 1.4;
-    }
-    .header {
-      border-bottom: 2px solid #1D4B2C;
-      padding-bottom: 10px;
-      margin-bottom: 12px;
-      display: flex;
-      justify-content: space-between;
-      align-items: flex-end;
-      gap: 16px;
-    }
-    .eyebrow {
-      font-size: 9px;
-      font-weight: 700;
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
-      color: #1D4B2C;
-      margin: 0 0 3px 0;
-    }
-    h1 {
-      font-size: 17px;
-      margin: 0;
-      color: #111827;
-    }
-    .subtitle {
-      margin: 3px 0 0 0;
-      color: #4B5563;
-      font-size: 10px;
-    }
-    .meta {
-      text-align: right;
-      font-size: 9px;
-      color: #374151;
-    }
-    .meta div {
-      margin-bottom: 2px;
-    }
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      margin-top: 4px;
-    }
-    th {
-      background: #1D4B2C;
-      color: #FFFFFF;
-      text-align: left;
-      font-size: 8.5px;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      padding: 6px 8px;
-      border: 1px solid #1D4B2C;
-    }
-    td {
-      padding: 6px 8px;
-      border: 1px solid #D1D5DB;
-      vertical-align: top;
-      word-break: break-word;
-    }
-    tr:nth-child(even) td {
-      background: #F9FAFB;
-    }
-    .footer {
-      margin-top: 12px;
-      padding-top: 8px;
-      border-top: 1px solid #E5E7EB;
-      font-size: 8.5px;
-      color: #6B7280;
-      display: flex;
-      justify-content: space-between;
-    }
-  </style>
-</head>
-<body>
-  <div class="header">
-    <div>
-      <p class="eyebrow">Divine Word College of Calapan · Information Systems &amp; Security Office</p>
-      <h1>System Audit Logs</h1>
-      <p class="subtitle">Date Scope: <strong>${escapeHtml(scopeLabel)}</strong> · Module: <strong>${escapeHtml(moduleLabel)}</strong> · Role: <strong>${escapeHtml(roleLabel)}</strong></p>
-    </div>
-    <div class="meta">
-      <div><strong>Generated (PHT):</strong> ${escapeHtml(generatedAt)}</div>
-      <div><strong>Generated By:</strong> ${escapeHtml(generatedBy)}</div>
-      <div><strong>Total Entries:</strong> ${rows.length.toLocaleString()}</div>
-    </div>
-  </div>
-
-  <table>
-    <thead>
-      <tr>${theadHtml}</tr>
-    </thead>
-    <tbody>
-      ${tbodyHtml}
-    </tbody>
-  </table>
-
-  <div class="footer">
-    <span>OmnEvent DWCC · Immutable Audit Trail (UTC+08:00)</span>
-    <span>Confidential — For Authorized ISSO Audit Use Only</span>
-  </div>
-
-  <script>
-    window.onload = function () {
-      setTimeout(function () {
-        window.focus();
-        window.print();
-      }, 250);
-    };
-  </script>
-</body>
-</html>`;
-
-  printWindow.document.open();
-  printWindow.document.write(html);
-  printWindow.document.close();
-}
-
-async function exportAuditPdf({
-  filename,
-  scopeLabel,
-  moduleLabel,
-  roleLabel,
-  generatedBy,
-  headers,
-  rows,
-}) {
-  try {
-    const [{ jsPDF }, { default: autoTable }] = await Promise.all([
-      import('jspdf'),
-      import('jspdf-autotable'),
-    ]);
-
-    const doc = new jsPDF({
-      orientation: 'landscape',
-      unit: 'pt',
-      format: 'a4',
-    });
-
-    const generatedAt = new Date().toLocaleString('en-US', {
-      timeZone: PHT_TIMEZONE,
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-
-    doc.setFontSize(8.5);
-    doc.setTextColor(29, 75, 44);
-    doc.text(
-      'DIVINE WORD COLLEGE OF CALAPAN · INFORMATION SYSTEMS & SECURITY OFFICE',
-      40,
-      34
-    );
-
-    doc.setFontSize(15);
-    doc.setTextColor(17, 24, 39);
-    doc.text('System Audit Logs', 40, 54);
-
-    doc.setFontSize(9.5);
-    doc.setTextColor(75, 85, 99);
-    doc.text(
-      `Date Scope: ${scopeLabel}   |   Module: ${moduleLabel}   |   Role: ${roleLabel}`,
-      40,
-      70
-    );
-    doc.text(
-      `Generated (PHT): ${generatedAt}   |   By: ${generatedBy}   |   Entries: ${rows.length.toLocaleString()}`,
-      40,
-      84
-    );
-
-    autoTable(doc, {
-      startY: 96,
-      head: [headers],
-      body: rows.map((r) => r.map((c) => (c == null ? '' : String(c)))),
-      styles: {
-        fontSize: 8,
-        cellPadding: 5,
-        textColor: [17, 24, 39],
-        overflow: 'linebreak',
-      },
-      headStyles: {
-        fillColor: [29, 75, 44],
-        textColor: [255, 255, 255],
-        fontStyle: 'bold',
-      },
-      alternateRowStyles: {
-        fillColor: [249, 250, 251],
-      },
-      margin: { left: 40, right: 40, bottom: 32 },
-      didDrawPage: (data) => {
-        const pageCount = doc.internal.getNumberOfPages();
-        const pageHeight = doc.internal.pageSize.getHeight();
-        doc.setFontSize(8);
-        doc.setTextColor(107, 114, 128);
-        doc.text(
-          'OmnEvent DWCC · Immutable Audit Trail (UTC+08:00) — Confidential',
-          40,
-          pageHeight - 16
-        );
-        doc.text(
-          `Page ${data.pageNumber} of ${pageCount}`,
-          doc.internal.pageSize.getWidth() - 40,
-          pageHeight - 16,
-          { align: 'right' }
-        );
-      },
-    });
-
-    doc.save(filename);
-    return { mode: 'download' };
-  } catch {
-    openPrintableAuditPdf({
-      scopeLabel,
-      moduleLabel,
-      roleLabel,
-      generatedBy,
-      headers,
-      rows,
-    });
-    return { mode: 'print' };
-  }
 }
 
 function resolveRoleName(row = {}, rawAction = '', actorName = 'System') {
@@ -902,6 +584,34 @@ export default function AuditLogs() {
     return `${modPart}${rolePart}${rangePart}_${base}`;
   };
 
+  const getExportMetadata = () => {
+    const moduleLabel =
+      selectedModule === 'all' ? 'All Modules' : selectedModule;
+    const roleLabel = selectedRole === 'all' ? 'All Roles' : selectedRole;
+    const generatedAtPht = `${new Date().toLocaleString('en-US', {
+      timeZone: PHT_TIMEZONE,
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    })} PHT`;
+    const preparerName =
+      profile?.fullname ||
+      profile?.full_name ||
+      profile?.email ||
+      'ISSO System Admin';
+
+    return {
+      reportTitle: 'System Audit Logs',
+      reportSubtitle:
+        'Immutable administrative actions and system activity stamped in Philippine Standard Time (UTC+08:00)',
+      scopeLabel: `${activeScopeLabel} · ${moduleLabel} · ${roleLabel} (${filteredLogs.length.toLocaleString()} entries)`,
+      generatedAt: generatedAtPht,
+      generatedBy: preparerName,
+    };
+  };
+
   const handleExportCsv = async () => {
     if (exportingFormat || filteredLogs.length === 0) return;
     setExportingFormat('CSV');
@@ -910,7 +620,16 @@ export default function AuditLogs() {
     try {
       const { headers, rows } = buildExportTableData();
       const filename = `ISSO_Audit_Logs_${buildFileStamp()}.csv`;
-      downloadCsvFile(filename, headers, rows);
+      const meta = getExportMetadata();
+
+      exportSystemReportCsv({
+        profile,
+        role: ROLE_IDS.ISSO_SYSTEM_ADMIN,
+        filename,
+        ...meta,
+        headers,
+        rows,
+      });
 
       await callProxy('exportIssoRetentionArchive', {
         tab: 'audit_logs',
@@ -945,14 +664,16 @@ export default function AuditLogs() {
     try {
       const { headers, rows } = buildExportTableData();
       const filename = `ISSO_Audit_Logs_${buildFileStamp()}.pdf`;
-      const result = await exportAuditPdf({
+      const meta = getExportMetadata();
+
+      exportSystemReportPdf({
+        profile,
+        role: ROLE_IDS.ISSO_SYSTEM_ADMIN,
         filename,
-        scopeLabel: activeScopeLabel,
-        moduleLabel: selectedModule === 'all' ? 'All Modules' : selectedModule,
-        roleLabel: selectedRole === 'all' ? 'All Roles' : selectedRole,
-        generatedBy: profile?.fullname || profile?.email || 'ISSO System Admin',
+        ...meta,
         headers,
         rows,
+        orientation: 'landscape',
       });
 
       await callProxy('exportIssoRetentionArchive', {
@@ -968,10 +689,7 @@ export default function AuditLogs() {
 
       setBanner({
         type: 'success',
-        text:
-          result?.mode === 'download'
-            ? `Downloaded PDF with ${filteredLogs.length.toLocaleString()} filtered audit log entry(ies).`
-            : `Prepared PDF report for ${filteredLogs.length.toLocaleString()} filtered audit log entry(ies) (choose "Save as PDF" in the print dialog).`,
+        text: `Downloaded PDF with ${filteredLogs.length.toLocaleString()} filtered audit log entry(ies).`,
       });
     } catch (err) {
       setBanner({
@@ -1263,7 +981,7 @@ export default function AuditLogs() {
               <div className="flex items-center justify-between mb-1.5">
                 <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-gray-500">
                   <Calendar className="h-3.5 w-3.5 text-[#1D4B2C]" />
-                  <span>Date Range</span>
+                  <span>Date Range (PHT)</span>
                 </span>
                 {(dateFrom || dateTo) && (
                   <button
@@ -1281,11 +999,11 @@ export default function AuditLogs() {
                 )}
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label htmlFor="audit-date-from" className="sr-only">
-                    From date
-                  </label>
+              <div className="flex items-center gap-2 rounded-xl border border-gray-200 bg-[#FAFDFB] px-3 py-1.5 focus-within:border-[#1D4B2C] focus-within:ring-2 focus-within:ring-[#1D4B2C]/15 focus-within:bg-white transition-all">
+                <label className="flex items-center gap-1.5 flex-1 min-w-0">
+                  <span className="text-[11px] font-semibold text-gray-500 shrink-0">
+                    From
+                  </span>
                   <input
                     id="audit-date-from"
                     type="date"
@@ -1296,14 +1014,16 @@ export default function AuditLogs() {
                       setCurrentPage(1);
                     }}
                     aria-label="From date"
-                    className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs text-gray-800 focus:border-[#1D4B2C] focus:outline-none"
+                    className="w-full min-w-0 bg-transparent text-xs font-medium text-gray-900 focus:outline-none tabular-nums"
                   />
-                </div>
+                </label>
 
-                <div>
-                  <label htmlFor="audit-date-to" className="sr-only">
-                    To date
-                  </label>
+                <span className="text-gray-300 select-none">–</span>
+
+                <label className="flex items-center gap-1.5 flex-1 min-w-0">
+                  <span className="text-[11px] font-semibold text-gray-500 shrink-0">
+                    To
+                  </span>
                   <input
                     id="audit-date-to"
                     type="date"
@@ -1314,9 +1034,9 @@ export default function AuditLogs() {
                       setCurrentPage(1);
                     }}
                     aria-label="To date"
-                    className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs text-gray-800 focus:border-[#1D4B2C] focus:outline-none"
+                    className="w-full min-w-0 bg-transparent text-xs font-medium text-gray-900 focus:outline-none tabular-nums"
                   />
-                </div>
+                </label>
               </div>
             </div>
           </div>

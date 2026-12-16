@@ -6,7 +6,9 @@ import {
   Award,
   BarChart3,
   CalendarDays,
+  Check,
   CheckCircle2,
+  ClipboardCheck,
   Clock,
   Download,
   Eye,
@@ -15,7 +17,6 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
-  Star,
   UserCheck,
   Users,
   X,
@@ -40,21 +41,21 @@ const OFFICER_REPORT_TABS = [
     label: 'Events & Attendance',
     title: 'Department Events & Student Participation Summary',
     description:
-      'Monitors departmental events for your term Academic Year & Semester, comparing pre-registrations against pre-registered and walk-in attendance logs and attendance rates (over active masterlist counts for required events and pre-registrations for optional events). Click Attendees to view who checked in, or click a row to inspect evaluation means.',
+      'Monitors departmental events for your term Academic Year & Semester, comparing pre-registrations against pre-registered and walk-in attendance logs and attendance rates. Click Attendees to view who checked in, or click a row to inspect evaluation results.',
   },
   {
     id: 'evaluations',
     label: 'Evaluations & Certificates',
     title: 'Post-Event Evaluation Gate & Certificate Issuance Summary',
     description:
-      'Tracks evaluation unlock status, unique survey respondents, response rates, overall Likert feedback (average of question means), and certificate dispatch counts. Click any row to inspect evaluation details.',
+      'Tracks evaluation unlock status, unique survey respondents, response rates, leading question choices, and certificate dispatch counts. Click any row to inspect evaluation details.',
   },
   {
     id: 'question_breakdown',
     label: 'Evaluation Questions & Student Data',
-    title: 'Event Evaluation Question Means & Individual Student Responses',
+    title: 'Event Evaluation Choice Breakdown & Individual Student Responses',
     description:
-      'Switch between aggregated question-level mean scores and individual student evaluation submissions for department events in your term.',
+      'Switch between aggregated question-level choice distributions and individual student evaluation submissions for department events in your term.',
   },
 ];
 
@@ -236,47 +237,78 @@ function normalizeCertificateStatus(cert) {
   return 'Pending';
 }
 
-function parseLikertScore(answerText = '') {
-  const match = String(answerText).trim().match(/^([1-5])(?:\b|\s|-|$)/);
-  if (match) return Number(match[1]);
+const isChoiceQuestionType = (type = '', choiceMode = '') => {
+  const lower = String(type || '').toLowerCase();
+  const mode = String(choiceMode || '').toLowerCase();
+  return (
+    lower.includes('multiple choice') ||
+    lower.includes('radio') ||
+    lower.includes('checkbox') ||
+    mode === 'radio' ||
+    mode === 'checkbox'
+  );
+};
 
-  const lower = String(answerText).trim().toLowerCase();
-  if (lower === 'strongly agree' || lower === 'excellent') return 5;
-  if (lower === 'agree' || lower === 'very satisfactory') return 4;
-  if (lower === 'neutral' || lower === 'satisfactory') return 3;
-  if (lower === 'disagree' || lower === 'fair') return 2;
-  if (lower === 'strongly disagree' || lower === 'poor') return 1;
-  return null;
-}
+const isCheckboxQuestionType = (type = '', choiceMode = '') =>
+  String(type || '').toLowerCase().includes('checkbox') ||
+  String(choiceMode || '').toLowerCase() === 'checkbox';
 
-function getFeedbackDescriptor(avg) {
-  if (avg >= 4.5) return 'Excellent';
-  if (avg >= 3.5) return 'Very Satisfactory';
-  if (avg >= 2.5) return 'Satisfactory';
-  if (avg >= 1.5) return 'Fair';
-  return 'Needs Improvement';
-}
-
-function formatOverallFeedback(meanScore) {
-  if (
-    meanScore == null ||
-    Number.isNaN(Number(meanScore)) ||
-    Number(meanScore) <= 0
-  ) {
-    return {
-      score: null,
-      label: 'No Ratings Yet',
-      display: 'No Ratings Yet',
-    };
+const normalizeQuestionType = (rawType = '', choiceMode = '') => {
+  const lower = String(rawType || '').trim().toLowerCase();
+  const mode = String(choiceMode || '').trim().toLowerCase();
+  if (lower.includes('checkbox') || mode === 'checkbox') {
+    return 'Multiple Choice (Checkbox)';
   }
-  const num = Number(meanScore);
-  const label = getFeedbackDescriptor(num);
-  return {
-    score: num,
-    label,
-    display: `${num.toFixed(2)} / 5.00 (${label})`,
-  };
-}
+  if (lower.includes('radio') || lower.includes('multiple choice') || mode === 'radio') {
+    return 'Multiple Choice (Radio Button)';
+  }
+  if (lower.includes('open') || lower.includes('text')) return 'Open Text';
+  return rawType || 'Multiple Choice (Radio Button)';
+};
+
+const parseQuestionOptions = (q, fallback = []) => {
+  const raw = q?.options ?? q?.choices ?? q?.question_options;
+  if (Array.isArray(raw)) {
+    const cleaned = raw.map((opt) => String(opt ?? '').trim()).filter(Boolean);
+    return cleaned.length > 0 ? cleaned : fallback;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const cleaned = parsed.map((opt) => String(opt ?? '').trim()).filter(Boolean);
+        return cleaned.length > 0 ? cleaned : fallback;
+      }
+    } catch {
+      const split = raw
+        .split(/\r?\n|,/)
+        .map((opt) => opt.trim())
+        .filter(Boolean);
+      return split.length > 0 ? split : fallback;
+    }
+  }
+  return fallback;
+};
+
+const parseSelectedChoices = (answerText = '', isCheckbox = false) => {
+  const raw = String(answerText ?? '').trim();
+  if (!raw || raw === '—') return [];
+  if (raw.startsWith('[') && raw.endsWith(']')) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.map((item) => String(item).trim()).filter(Boolean);
+      }
+    } catch {
+      // Fallback below
+    }
+  }
+  if (!isCheckbox) return [raw];
+  return raw
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+};
 
 function getStatusBadgeClass(status = '') {
   const s = String(status || '').trim().toLowerCase();
@@ -302,11 +334,9 @@ function extractYearLevelNumber(courseAndYear = '') {
   const raw = String(courseAndYear || '').trim();
   if (!raw) return null;
 
-  // Matches "1st Year", "2nd Yr", "3rd year", "4th", etc.
   const ordinalMatch = raw.match(/\b([1-6])(?:st|nd|rd|th)\b/i);
   if (ordinalMatch) return Number(ordinalMatch[1]);
 
-  // Matches "BSIT 3", "BSIT-3A", "BSCS-3-B", "3A", "3-B"
   const programYearMatch = raw.match(
     /(?:^|[A-Za-z\s\-_/])([1-6])(?=[A-Za-z\s\-_/]*$)/
   );
@@ -657,9 +687,6 @@ function extractEventCounts(
         )
     : 0;
 
-  // Required events: total attended vs required students in active masterlist
-  // (falls back to regCount if no masterlist entries exist yet so it never divides by 0)
-  // Optional (not required) events: total attended vs total registered students
   const hasValidRequiredCohort = isRequiredEvent && requiredStudentsCount > 0;
   const attendanceDenominator = hasValidRequiredCohort
     ? requiredStudentsCount
@@ -675,9 +702,7 @@ function extractEventCounts(
   const attendanceRateDisplay = `${attendanceRatePct.toFixed(1)}%`;
   const attendanceRateBasis = hasValidRequiredCohort
     ? `${totalAttended}/${attendanceDenominator} required`
-    : isRequiredEvent
-      ? `${totalAttended}/${attendanceDenominator} reg.`
-      : `${totalAttended}/${attendanceDenominator} reg.`;
+    : `${totalAttended}/${attendanceDenominator} reg.`;
 
   const isOnline = String(ev?.modality || '').trim().toLowerCase() === 'online';
   const venueObj = Array.isArray(primaryFc?.venues)
@@ -783,11 +808,6 @@ export default function OfficerReports() {
       4
   );
 
-  // Calls dedicated Officer-only backend actions:
-  // - getOfficerTermEvents
-  // - getOfficerTermEvaluations
-  // - getOfficerTermCertificates
-  // + resolves active masterlist entries for required-event attendance rates
   const loadTermDepartmentData = useCallback(
     async (isManualRefresh = false) => {
       if (!departmentId) {
@@ -1041,7 +1061,6 @@ export default function OfficerReports() {
       );
       setAttendeeList(initialAttendees);
 
-      // If aggregate count is greater than embedded logs (or logs weren't expanded), fetch full roster
       const expectedTotal = Number(evSummary.totalAttended || 0);
       if (
         initialAttendees.length < expectedTotal ||
@@ -1234,54 +1253,9 @@ export default function OfficerReports() {
           ? ev.questions
           : [];
 
-      const likertMeans = questions
-        .filter((q) => {
-          const qType = String(q?.question_type || 'Likert Scale');
-          return qType === 'Likert Scale';
-        })
-        .map((q) => Number(q?.average_score ?? q?.mean_score ?? 0))
-        .filter((score) => score > 0);
-
-      let computedOverallMean =
-        likertMeans.length > 0
-          ? likertMeans.reduce((acc, v) => acc + v, 0) / likertMeans.length
-          : Number(
-              evalInfo.average_rating ??
-                ev.average_rating ??
-                ev.avg_rating ??
-                ev.evaluation_average ??
-                0
-            );
-
-      if (
-        (!computedOverallMean || computedOverallMean <= 0) &&
-        Array.isArray(ev.evaluation_responses) &&
-        ev.evaluation_responses.length > 0
-      ) {
-        const byQ = new Map();
-        ev.evaluation_responses.forEach((r) => {
-          const qType =
-            r?.evaluation_questions?.question_type || r?.question_type || '';
-          if (qType && qType !== 'Likert Scale') return;
-          const sc = parseLikertScore(r?.answer_text);
-          if (sc == null) return;
-          const qId = r.question_id ?? 'default';
-          const bucket = byQ.get(qId) || { sum: 0, count: 0 };
-          bucket.sum += sc;
-          bucket.count += 1;
-          byQ.set(qId, bucket);
-        });
-        const qMeans = [];
-        byQ.forEach((b) => {
-          if (b.count > 0) qMeans.push(b.sum / b.count);
-        });
-        if (qMeans.length > 0) {
-          computedOverallMean =
-            qMeans.reduce((acc, v) => acc + v, 0) / qMeans.length;
-        }
-      }
-
-      const feedback = formatOverallFeedback(computedOverallMean);
+      const rawEvalResponses = Array.isArray(ev.evaluation_responses)
+        ? ev.evaluation_responses
+        : [];
 
       let respondentsCount = Number(
         evalInfo.respondents_count ??
@@ -1291,15 +1265,122 @@ export default function OfficerReports() {
           m.unique_evaluators_count ??
           0
       );
-      if (
-        respondentsCount === 0 &&
-        Array.isArray(ev.evaluation_responses) &&
-        ev.evaluation_responses.length > 0
-      ) {
+      if (respondentsCount === 0 && rawEvalResponses.length > 0) {
         respondentsCount = new Set(
-          ev.evaluation_responses.map((r) => r.student_id)
+          rawEvalResponses.map((r) => r.student_id)
         ).size;
       }
+
+      // Compute option breakdowns for choice questions (Radio Button & Checkbox)
+      const enrichedQuestions = questions.map((ques, idx) => {
+        const normalizedType = normalizeQuestionType(
+          ques?.question_type,
+          ques?.choice_mode
+        );
+        const isChoice = isChoiceQuestionType(
+          ques?.question_type,
+          ques?.choice_mode
+        );
+        const isCheckbox = isCheckboxQuestionType(
+          ques?.question_type,
+          ques?.choice_mode
+        );
+        const qIdNum = Number(ques?.question_id);
+
+        const qResps = rawEvalResponses.filter(
+          (r) => Number(r?.question_id) === qIdNum
+        );
+
+        const respCount = Number(
+          ques?.responses_count ??
+            ques?.response_count ??
+            (qResps.length > 0 ? qResps.length : respondentsCount)
+        );
+
+        if (isChoice) {
+          const configuredOptions = parseQuestionOptions(ques, []);
+          const optionCounts = new Map(
+            configuredOptions.map((opt) => [opt, 0])
+          );
+
+          if (Array.isArray(ques?.option_breakdown) && ques.option_breakdown.length > 0) {
+            ques.option_breakdown.forEach((item) => {
+              const lbl = String(item?.label || item?.option || '').trim();
+              if (lbl) optionCounts.set(lbl, Number(item?.count || 0));
+            });
+          } else {
+            qResps.forEach((r) => {
+              const picked = parseSelectedChoices(r?.answer_text, isCheckbox);
+              picked.forEach((choice) => {
+                optionCounts.set(choice, (optionCounts.get(choice) || 0) + 1);
+              });
+            });
+          }
+
+          const totalBase =
+            qResps.length > 0 ? qResps.length : Math.max(0, respCount);
+
+          const sortedBreakdown = Array.from(optionCounts.entries())
+            .map(([label, count]) => ({
+              label,
+              count,
+              pct:
+                totalBase > 0
+                  ? Math.min(100, Math.round((count / totalBase) * 100))
+                  : 0,
+            }))
+            .sort((a, b) => b.count - a.count);
+
+          const topOption =
+            sortedBreakdown[0] && sortedBreakdown[0].count > 0
+              ? sortedBreakdown[0]
+              : null;
+
+          return {
+            ...ques,
+            index: idx,
+            normalizedType,
+            isChoice: true,
+            isCheckbox,
+            responseCount: respCount,
+            optionBreakdown: sortedBreakdown,
+            topOption,
+          };
+        }
+
+        const openSamples = qResps
+          .map((r) => String(r?.answer_text || '').trim())
+          .filter(Boolean);
+
+        return {
+          ...ques,
+          index: idx,
+          normalizedType,
+          isChoice: false,
+          isCheckbox: false,
+          responseCount: respCount,
+          optionBreakdown: [],
+          topOption: null,
+          sampleResponse:
+            ques?.top_response ||
+            ques?.sample_response ||
+            openSamples[0] ||
+            '',
+        };
+      });
+
+      const firstChoiceWithLeader = enrichedQuestions.find(
+        (q) => q.isChoice && q.topOption
+      );
+
+      const topChoiceSummary = firstChoiceWithLeader
+        ? {
+            label: firstChoiceWithLeader.topOption.label,
+            pct: firstChoiceWithLeader.topOption.pct,
+            count: firstChoiceWithLeader.topOption.count,
+            questionText: firstChoiceWithLeader.question_text,
+          }
+        : null;
 
       const responseRatePct =
         totalAttended > 0
@@ -1350,11 +1431,11 @@ export default function OfficerReports() {
         attendanceRateDisplay,
         attendanceRateBasis,
         respondentsCount,
+        responseRatePct,
         responseRateLabel: `${responseRatePct.toFixed(1)}%`,
         certificatesSent,
-        overallFeedbackScore: feedback.score,
-        overallFeedbackDisplay: feedback.display,
-        questions,
+        topChoiceSummary,
+        questions: enrichedQuestions,
       };
     });
   }, [
@@ -1364,7 +1445,7 @@ export default function OfficerReports() {
     activeMasterlistEntries,
   ]);
 
-  // Term & Drill-down KPIs (Overall Mean Rating + Participation & Certificates)
+  // Term & Drill-down KPIs
   const reportKpis = useMemo(() => {
     const totalEvents = enrichedTermEvents.length;
     const completedEvents = enrichedTermEvents.filter(
@@ -1395,34 +1476,32 @@ export default function OfficerReports() {
           )
         : 0;
 
-    const ratingScopeEvents =
+    const scopeEvents =
       activeTab === 'question_breakdown' && selectedEventId !== 'all'
         ? enrichedTermEvents.filter(
             (ev) => String(ev.event_id) === String(selectedEventId)
           )
         : enrichedTermEvents;
 
-    const ratedEvents = ratingScopeEvents.filter(
-      (ev) =>
-        ev.overallFeedbackScore != null && Number(ev.overallFeedbackScore) > 0
+    const scopeAttended = scopeEvents.reduce(
+      (sum, ev) => sum + Number(ev.totalAttended || 0),
+      0
     );
+    const scopeRespondents = scopeEvents.reduce(
+      (sum, ev) => sum + Number(ev.respondentsCount || 0),
+      0
+    );
+    const evaluatedEventsCount = scopeEvents.filter(
+      (ev) => Number(ev.respondentsCount || 0) > 0
+    ).length;
 
-    const overallMeanScore =
-      ratedEvents.length > 0
-        ? Number(
-            (
-              ratedEvents.reduce(
-                (sum, ev) => sum + Number(ev.overallFeedbackScore),
-                0
-              ) / ratedEvents.length
-            ).toFixed(2)
+    const overallResponseRatePct =
+      scopeAttended > 0
+        ? Math.min(
+            100,
+            Number(((scopeRespondents / scopeAttended) * 100).toFixed(1))
           )
-        : null;
-
-    const overallMeanDescriptor =
-      overallMeanScore != null
-        ? getFeedbackDescriptor(overallMeanScore)
-        : 'No ratings yet';
+        : 0;
 
     const totalRespondents = enrichedTermEvents.reduce(
       (sum, ev) => sum + Number(ev.respondentsCount || 0),
@@ -1438,9 +1517,9 @@ export default function OfficerReports() {
       completedEvents,
       totalAttended,
       avgAttendanceRate,
-      overallMeanScore,
-      overallMeanDescriptor,
-      ratedEventsCount: ratedEvents.length,
+      overallResponseRatePct,
+      scopeRespondents,
+      evaluatedEventsCount,
       totalRespondents,
       totalCertificatesSent,
     };
@@ -1575,7 +1654,7 @@ export default function OfficerReports() {
         String(ev.event_id).toLowerCase().includes(q) ||
         String(ev.title).toLowerCase().includes(q) ||
         String(ev.templateName).toLowerCase().includes(q) ||
-        String(ev.overallFeedbackDisplay).toLowerCase().includes(q)
+        String(ev.topChoiceSummary?.label || '').toLowerCase().includes(q)
       );
     });
   }, [
@@ -1588,7 +1667,7 @@ export default function OfficerReports() {
     searchQuery,
   ]);
 
-  // TAB 3A ROWS: Event Evaluation Question & Mean Score Breakdown
+  // TAB 3A ROWS: Event Evaluation Question & Choice Distribution Breakdown
   const questionBreakdownRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const allRows = [];
@@ -1602,7 +1681,7 @@ export default function OfficerReports() {
       }
 
       ev.questions.forEach((ques, idx) => {
-        const qType = ques.question_type || 'Likert Scale';
+        const qType = ques.normalizedType;
         if (questionTypeFilter !== 'all' && qType !== questionTypeFilter) {
           return;
         }
@@ -1612,23 +1691,24 @@ export default function OfficerReports() {
           return;
         }
 
-        const meanVal = Number(ques.average_score ?? ques.mean_score ?? 0);
-        const respCount = Number(
-          ques.responses_count ?? ques.response_count ?? ev.respondentsCount ?? 0
-        );
+        const respCount = Number(ques.responseCount || 0);
+        let topSummary = 'No responses yet';
+        let breakdownSummary = '—';
 
-        let meanOrSummary = ques.summary_result || 'No responses yet';
-        let verbalInterpretation = '—';
-
-        if (qType === 'Likert Scale') {
-          if (meanVal > 0) {
-            meanOrSummary = `${meanVal.toFixed(2)} / 5.00`;
-            verbalInterpretation = getFeedbackDescriptor(meanVal);
-          } else {
-            meanOrSummary = 'No ratings yet';
+        if (ques.isChoice) {
+          if (ques.topOption) {
+            topSummary = `${ques.topOption.label} (${ques.topOption.pct}%)`;
           }
-        } else if (ques.top_response || ques.sample_response) {
-          meanOrSummary = ques.top_response || ques.sample_response;
+          if (ques.optionBreakdown.length > 0) {
+            breakdownSummary = ques.optionBreakdown
+              .map((opt) => `${opt.label}: ${opt.count} (${opt.pct}%)`)
+              .join(' · ');
+          }
+        } else if (ques.sampleResponse) {
+          topSummary = `"${ques.sampleResponse}"`;
+          breakdownSummary = `${respCount} ${
+            respCount === 1 ? 'text entry' : 'text entries'
+          }`;
         }
 
         const rowObj = {
@@ -1638,14 +1718,18 @@ export default function OfficerReports() {
           questionNumber: `Q${idx + 1}`,
           questionText: ques.question_text || '—',
           questionType: qType,
+          isChoice: ques.isChoice,
+          isCheckbox: ques.isCheckbox,
+          optionBreakdown: ques.optionBreakdown,
+          topOption: ques.topOption,
           isRequired: isReqLabel,
           responseCount: respCount,
-          meanOrSummary,
-          verbalInterpretation,
+          topSummary,
+          breakdownSummary,
         };
 
         if (q) {
-          const hay = `${rowObj.event_id} ${rowObj.eventTitle} ${rowObj.questionText} ${rowObj.meanOrSummary} ${rowObj.verbalInterpretation}`.toLowerCase();
+          const hay = `${rowObj.event_id} ${rowObj.eventTitle} ${rowObj.questionText} ${rowObj.topSummary} ${rowObj.breakdownSummary}`.toLowerCase();
           if (!hay.includes(q)) return;
         }
 
@@ -1682,7 +1766,9 @@ export default function OfficerReports() {
           question_id: qId,
           code: `Q${cols.length + 1}`,
           question_text: ques.question_text || `Question ${cols.length + 1}`,
-          question_type: ques.question_type || 'Likert Scale',
+          question_type: ques.normalizedType,
+          isChoice: ques.isChoice,
+          isCheckbox: ques.isCheckbox,
         });
       });
     });
@@ -1750,7 +1836,6 @@ export default function OfficerReports() {
       .map((sub, idx) => {
         const evMeta = eventMap.get(String(sub.event_id));
         const answersObj = sub.answers || {};
-        const likertScores = [];
 
         const eventQuestions =
           evMeta?.questions?.length > 0
@@ -1758,26 +1843,30 @@ export default function OfficerReports() {
                 question_id: String(ques.question_id),
                 code: `Q${qIdx + 1}`,
                 question_text: ques.question_text || `Question ${qIdx + 1}`,
-                question_type: ques.question_type || 'Likert Scale',
+                question_type: ques.normalizedType,
+                isChoice: ques.isChoice,
+                isCheckbox: ques.isCheckbox,
               }))
             : activeStudentQuestions;
 
+        const formattedAnswersMap = {};
         const questionAnswers = eventQuestions.map((col) => {
-          const ans = answersObj[col.question_id] ?? '—';
-          if (col.question_type === 'Likert Scale') {
-            const sc = parseLikertScore(ans);
-            if (sc != null) likertScores.push(sc);
-          }
+          const rawAns = answersObj[col.question_id] ?? '—';
+          const picks =
+            col.isChoice && rawAns !== '—'
+              ? parseSelectedChoices(rawAns, col.isCheckbox)
+              : [];
+          const displayAnswer =
+            picks.length > 0 ? picks.join(', ') : String(rawAns);
+
+          formattedAnswersMap[col.question_id] = displayAnswer;
+
           return {
             ...col,
-            answer: ans,
+            answer: displayAnswer,
+            picks,
           };
         });
-
-        const studentMean =
-          likertScores.length > 0
-            ? likertScores.reduce((acc, v) => acc + v, 0) / likertScores.length
-            : null;
 
         return {
           rowKey: `${sub.event_id}_${sub.student_id || idx}`,
@@ -1787,9 +1876,7 @@ export default function OfficerReports() {
           studentName: sub.student_name || 'Unknown Student',
           submittedAtRaw: sub.submitted_at || '',
           submittedAt: formatDateTimeDisplay(sub.submitted_at),
-          studentMeanLabel:
-            studentMean != null ? `${studentMean.toFixed(2)} / 5.00` : '—',
-          answers: answersObj,
+          answers: formattedAnswersMap,
           questionAnswers,
         };
       })
@@ -2042,7 +2129,7 @@ export default function OfficerReports() {
           'Survey Respondents',
           'Response Rate',
           'Certificates Sent',
-          'Overall Feedback',
+          'Leading Choice / Summary',
         ],
         rows: evaluationSummaryRows.map((ev) => [
           ev.event_id,
@@ -2053,7 +2140,9 @@ export default function OfficerReports() {
           ev.respondentsCount,
           ev.responseRateLabel,
           ev.certificatesSent,
-          ev.overallFeedbackDisplay,
+          ev.topChoiceSummary
+            ? `${ev.topChoiceSummary.label} (${ev.topChoiceSummary.pct}%)`
+            : 'No Responses Yet',
         ]),
         columnStyles: {
           0: { cellWidth: 22 },
@@ -2079,7 +2168,6 @@ export default function OfficerReports() {
           'DWCC ID',
           'Student Name',
           'Submitted At',
-          'Likert Mean',
           ...activeStudentQuestions.map(
             (col) => `${col.code}: ${col.question_text}`
           ),
@@ -2089,7 +2177,6 @@ export default function OfficerReports() {
           row.dwccIdNumber,
           row.studentName,
           row.submittedAt,
-          row.studentMeanLabel,
           ...activeStudentQuestions.map(
             (col) => row.answers[col.question_id] ?? '—'
           ),
@@ -2098,14 +2185,13 @@ export default function OfficerReports() {
           0: { cellWidth: 22 },
           1: { cellWidth: 18 },
           2: { cellWidth: 34 },
-          4: { halign: 'right' },
         },
       };
     }
 
     return {
       ...baseMeta,
-      baseFilename: `DWCC_${departmentCode}_Officer_Evaluation_Question_Means${eventSuffix}_${sySlug}_${semSlug}`,
+      baseFilename: `DWCC_${departmentCode}_Officer_Evaluation_Choice_Breakdown${eventSuffix}_${sySlug}_${semSlug}`,
       headers: [
         'Event ID',
         'Event Title',
@@ -2114,8 +2200,8 @@ export default function OfficerReports() {
         'Question Type',
         'Required',
         'Responses',
-        'Mean Score / Summary',
-        'Verbal Interpretation',
+        'Top Option / Summary',
+        'Option Breakdown',
       ],
       rows: questionBreakdownRows.map((q) => [
         q.event_id,
@@ -2125,14 +2211,14 @@ export default function OfficerReports() {
         q.questionType,
         q.isRequired,
         q.responseCount,
-        q.meanOrSummary,
-        q.verbalInterpretation,
+        q.topSummary,
+        q.breakdownSummary,
       ]),
       columnStyles: {
         0: { cellWidth: 22 },
-        1: { cellWidth: 38 },
+        1: { cellWidth: 36 },
         2: { cellWidth: 10 },
-        3: { cellWidth: 62 },
+        3: { cellWidth: 56 },
         6: { halign: 'right' },
       },
     };
@@ -2184,7 +2270,7 @@ export default function OfficerReports() {
           }}
           className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-3 leading-none"
         >
-          <option value="">All Terms</option>
+          <option value="">All Semesters</option>
           {SEMESTER_OPTIONS.map((sem) => (
             <option key={sem} value={sem}>
               {sem}
@@ -2340,46 +2426,43 @@ export default function OfficerReports() {
             </span>
           </div>
 
-          {/* KPI 3: Overall Mean Rating */}
+          {/* KPI 3: Survey Response Rate */}
           <div
             onClick={() => {
               setActiveTab('question_breakdown');
               setEvalSubView('questions');
               setSelectedStudentSubmission(null);
             }}
-            title="Click to inspect question-level mean scores"
+            title="Click to inspect question-level choice breakdown"
             className="rounded-2xl border border-[#C5D9CE] bg-[#FAFDFB] p-5 shadow-2xs flex items-start justify-between gap-3 cursor-pointer hover:border-[#1D4B2C] transition-colors"
           >
             <div>
               <p className="text-xs font-semibold text-[#1D4B2C]">
-                Overall Mean Rating
+                Survey Response Rate
               </p>
               <div className="mt-2.5 flex items-baseline gap-1.5">
                 <span className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900 tabular-nums">
                   {loading
                     ? '—'
-                    : reportKpis.overallMeanScore != null
-                      ? reportKpis.overallMeanScore.toFixed(2)
-                      : '0.00'}
-                </span>
-                <span className="text-xs font-semibold text-gray-400">
-                  / 5.00
+                    : `${reportKpis.overallResponseRatePct.toFixed(1)}%`}
                 </span>
               </div>
               <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
-                <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10.5px] font-semibold bg-[#E1EFE6] text-[#1D4B2C] border border-[#C5D9CE]">
-                  {loading ? 'Loading...' : reportKpis.overallMeanDescriptor}
+                <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10.5px] font-semibold bg-[#E1EFE6] text-[#1D4B2C] border border-[#C5D9CE] tabular-nums">
+                  {loading
+                    ? 'Loading...'
+                    : `${reportKpis.scopeRespondents.toLocaleString()} respondents`}
                 </span>
-                {!loading && reportKpis.ratedEventsCount > 0 && (
+                {!loading && reportKpis.evaluatedEventsCount > 0 && (
                   <span className="text-[11px] text-gray-500 tabular-nums">
-                    ({reportKpis.ratedEventsCount}{' '}
-                    {reportKpis.ratedEventsCount === 1 ? 'event' : 'events'})
+                    ({reportKpis.evaluatedEventsCount}{' '}
+                    {reportKpis.evaluatedEventsCount === 1 ? 'event' : 'events'})
                   </span>
                 )}
               </div>
             </div>
             <span className="w-9 h-9 rounded-xl bg-[#1D4B2C] text-white inline-flex items-center justify-center shrink-0">
-              <Star className="w-4 h-4 fill-amber-300 text-amber-300" />
+              <ClipboardCheck className="w-4 h-4" />
             </span>
           </div>
 
@@ -2397,7 +2480,7 @@ export default function OfficerReports() {
               <p className="mt-1 text-[11px] text-gray-500 tabular-nums">
                 {loading
                   ? 'Checking respondents...'
-                  : `${reportKpis.totalRespondents.toLocaleString()} survey respondents`}
+                  : `${reportKpis.totalRespondents.toLocaleString()} total survey respondents`}
               </p>
             </div>
             <span className="w-9 h-9 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] inline-flex items-center justify-center shrink-0">
@@ -2474,7 +2557,7 @@ export default function OfficerReports() {
                     }`}
                   >
                     <BarChart3 className="w-3.5 h-3.5" />
-                    <span>Question Means</span>
+                    <span>Choice Breakdown</span>
                   </button>
                   <button
                     type="button"
@@ -2511,7 +2594,7 @@ export default function OfficerReports() {
                 <p className="text-[10px] font-bold uppercase tracking-wider text-[#1D4B2C]">
                   {evalSubView === 'students'
                     ? 'Inspecting Individual Student Evaluation Submissions'
-                    : 'Inspecting Event Evaluation Question Means'}
+                    : 'Inspecting Event Evaluation Choice Breakdown'}
                 </p>
                 <p className="font-bold text-gray-900">
                   {selectedEventMeta.event_id} — {selectedEventMeta.title}
@@ -2521,11 +2604,11 @@ export default function OfficerReports() {
                   <span className="font-semibold text-gray-800">
                     {selectedEventMeta.templateName}
                   </span>{' '}
-                  · Overall Feedback:{' '}
+                  · Response Rate:{' '}
                   <span className="font-bold text-[#1D4B2C]">
-                    {selectedEventMeta.overallFeedbackDisplay}
+                    {selectedEventMeta.responseRateLabel}
                   </span>{' '}
-                  · {selectedEventMeta.respondentsCount} Respondents
+                  ({selectedEventMeta.respondentsCount} Respondents)
                 </p>
               </div>
 
@@ -2555,7 +2638,7 @@ export default function OfficerReports() {
             </div>
           )}
 
-          {/* CONTEXTUAL FILTER TOOLBAR PER TAB (Hidden when viewing individual student answer sheet) */}
+          {/* CONTEXTUAL FILTER TOOLBAR PER TAB */}
           {!(
             activeTab === 'question_breakdown' &&
             evalSubView === 'students' &&
@@ -2573,7 +2656,7 @@ export default function OfficerReports() {
                     activeTab === 'question_breakdown'
                       ? evalSubView === 'students'
                         ? 'Search student name, DWCC ID, answer...'
-                        : 'Search event, question text...'
+                        : 'Search event, question text, option...'
                       : 'Search Event ID, title, venue, requirement...'
                   }
                   className="w-full h-9 pl-8 pr-3 rounded-xl border border-gray-200 bg-white text-xs text-gray-800 placeholder:text-gray-400 hover:border-[#C5D9CE] focus:border-[#1D4B2C] focus:outline-none transition-colors"
@@ -2732,9 +2815,11 @@ export default function OfficerReports() {
                           className="h-9 px-3 rounded-xl border border-gray-200 bg-white text-xs font-medium text-gray-700 hover:border-[#C5D9CE] focus:border-[#1D4B2C] focus:outline-none cursor-pointer transition-colors"
                         >
                           <option value="all">All Question Types</option>
-                          <option value="Likert Scale">Likert Scale</option>
-                          <option value="Multiple Choice">
-                            Multiple Choice
+                          <option value="Multiple Choice (Radio Button)">
+                            Multiple Choice (Radio Button)
+                          </option>
+                          <option value="Multiple Choice (Checkbox)">
+                            Multiple Choice (Checkbox)
                           </option>
                           <option value="Open Text">Open Text</option>
                         </select>
@@ -2744,7 +2829,7 @@ export default function OfficerReports() {
                           onChange={(e) => setRequiredFilter(e.target.value)}
                           className="h-9 px-3 rounded-xl border border-gray-200 bg-white text-xs font-medium text-gray-700 hover:border-[#C5D9CE] focus:border-[#1D4B2C] focus:outline-none cursor-pointer transition-colors"
                         >
-                          <option value="all">Required & Optional</option>
+                          <option value="all">Required &amp; Optional</option>
                           <option value="Yes">Required Only (Yes)</option>
                           <option value="No">Optional Only (No)</option>
                         </select>
@@ -2838,7 +2923,7 @@ export default function OfficerReports() {
                         onClick={() =>
                           handleDrillDownToQuestions(ev.event_id, 'questions')
                         }
-                        title="Click to inspect evaluation question means and student responses"
+                        title="Click to inspect evaluation choice breakdown and student responses"
                         className={`group cursor-pointer transition-colors hover:bg-[#EDF5F0] align-top ${
                           idx % 2 === 1 ? 'bg-[#FAFDFB]' : 'bg-white'
                         }`}
@@ -2959,7 +3044,7 @@ export default function OfficerReports() {
                     <th className="py-3 px-2 text-right">Respondents</th>
                     <th className="py-3 px-2 text-right">Rate</th>
                     <th className="py-3 px-2 text-right">Certs Sent</th>
-                    <th className="py-3 px-2.5">Overall Feedback</th>
+                    <th className="py-3 px-2.5">Top Choice / Summary</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100 bg-white">
@@ -2982,7 +3067,7 @@ export default function OfficerReports() {
                         onClick={() =>
                           handleDrillDownToQuestions(ev.event_id, 'students')
                         }
-                        title="Click to inspect student evaluation responses and question means"
+                        title="Click to inspect student evaluation responses and choice breakdown"
                         className={`group cursor-pointer transition-colors hover:bg-[#EDF5F0] align-top ${
                           idx % 2 === 1 ? 'bg-[#FAFDFB]' : 'bg-white'
                         }`}
@@ -3032,19 +3117,14 @@ export default function OfficerReports() {
                           {ev.certificatesSent}
                         </td>
                         <td className="py-3 px-2.5">
-                          {ev.overallFeedbackScore != null ? (
+                          {ev.topChoiceSummary ? (
                             <div className="space-y-1">
                               <div className="flex items-center justify-between gap-2 text-xs">
-                                <span className="font-bold text-gray-900 tabular-nums">
-                                  {ev.overallFeedbackScore.toFixed(2)}{' '}
-                                  <span className="text-[10.5px] font-normal text-gray-400">
-                                    / 5.00
-                                  </span>
+                                <span className="font-bold text-gray-900 truncate">
+                                  {ev.topChoiceSummary.label}
                                 </span>
-                                <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#E1EFE6] text-[#1D4B2C] border border-[#C5D9CE]">
-                                  {getFeedbackDescriptor(
-                                    ev.overallFeedbackScore
-                                  )}
+                                <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-[#E1EFE6] text-[#1D4B2C] border border-[#C5D9CE] tabular-nums shrink-0">
+                                  {ev.topChoiceSummary.pct}%
                                 </span>
                               </div>
                               <div className="h-1.5 w-full rounded-full bg-[#EAF2ED] overflow-hidden">
@@ -3053,18 +3133,19 @@ export default function OfficerReports() {
                                   style={{
                                     width: `${Math.min(
                                       100,
-                                      Math.max(
-                                        0,
-                                        (ev.overallFeedbackScore / 5) * 100
-                                      )
+                                      Math.max(0, ev.topChoiceSummary.pct)
                                     )}%`,
                                   }}
                                 />
                               </div>
                             </div>
+                          ) : ev.respondentsCount > 0 ? (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded text-[10.5px] font-semibold bg-[#F2F7F4] text-[#1D4B2C] border border-[#DCE8E0]">
+                              {ev.respondentsCount} submitted
+                            </span>
                           ) : (
                             <span className="text-xs font-medium text-gray-400">
-                              No Ratings Yet
+                              No Responses Yet
                             </span>
                           )}
                         </td>
@@ -3075,19 +3156,18 @@ export default function OfficerReports() {
               </table>
             )}
 
-            {/* 3A. EVALUATION QUESTION & MEAN SCORE BREAKDOWN */}
+            {/* 3A. EVALUATION QUESTION & CHOICE BREAKDOWN */}
             {activeTab === 'question_breakdown' && evalSubView === 'questions' && (
               <table className="w-full table-fixed text-left border-collapse text-xs">
                 <colgroup>
-                  <col className="w-[12%]" />
-                  <col className="w-[17%]" />
+                  <col className="w-[11%]" />
+                  <col className="w-[15%]" />
                   <col className="w-[4.5%]" />
-                  <col className="w-[26%]" />
-                  <col className="w-[9.5%]" />
-                  <col className="w-[5.5%]" />
+                  <col className="w-[23.5%]" />
+                  <col className="w-[12%]" />
+                  <col className="w-[5%]" />
                   <col className="w-[6%]" />
-                  <col className="w-[11.5%]" />
-                  <col className="w-[8%]" />
+                  <col className="w-[23%]" />
                 </colgroup>
                 <thead>
                   <tr className="bg-[#EEF5F0] text-[10px] font-bold uppercase tracking-wider text-[#1D4B2C] border-b border-[#D5E4DA]">
@@ -3098,20 +3178,19 @@ export default function OfficerReports() {
                     <th className="py-3 px-2">Type</th>
                     <th className="py-3 px-2">Req.</th>
                     <th className="py-3 px-2 text-right">Resp.</th>
-                    <th className="py-3 px-2.5">Mean / Summary</th>
-                    <th className="py-3 px-2.5">Rating</th>
+                    <th className="py-3 px-2.5">Choice Distribution / Summary</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100 bg-white">
                   {loading ? (
                     <tr>
-                      <td colSpan={9} className="py-10 text-center text-gray-400">
-                        Loading evaluation question means...
+                      <td colSpan={8} className="py-10 text-center text-gray-400">
+                        Loading evaluation choice breakdown...
                       </td>
                     </tr>
                   ) : questionBreakdownRows.length === 0 ? (
                     <tr>
-                      <td colSpan={9} className="py-10 text-center text-gray-400">
+                      <td colSpan={8} className="py-10 text-center text-gray-400">
                         No evaluation questions matched the selected filters.
                       </td>
                     </tr>
@@ -3148,42 +3227,54 @@ export default function OfficerReports() {
                         <td className="py-3 px-2 text-right tabular-nums font-bold text-gray-900">
                           {item.responseCount}
                         </td>
-                        <td className="py-3 px-2.5 font-bold text-[#1D4B2C] leading-snug">
-                          {item.meanOrSummary}
-                        </td>
-                        <td className="py-3 px-2.5 font-semibold text-gray-700">
-                          {item.verbalInterpretation}
+                        <td className="py-3 px-2.5">
+                          {item.isChoice && item.optionBreakdown.length > 0 ? (
+                            <div className="space-y-1.5 tabular-nums">
+                              {item.optionBreakdown.map((opt) => {
+                                const isLeader =
+                                  item.topOption &&
+                                  opt.label === item.topOption.label &&
+                                  opt.count > 0;
+                                return (
+                                  <div key={opt.label} className="space-y-0.5">
+                                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                                      <span
+                                        className={`truncate ${
+                                          isLeader
+                                            ? 'font-bold text-[#1D4B2C]'
+                                            : 'text-gray-700'
+                                        }`}
+                                      >
+                                        {opt.label}
+                                      </span>
+                                      <span className="font-semibold text-gray-800 shrink-0">
+                                        {opt.count} ({opt.pct}%)
+                                      </span>
+                                    </div>
+                                    <div className="w-full h-1.5 rounded-full bg-gray-100 overflow-hidden">
+                                      <div
+                                        className={`h-full rounded-full ${
+                                          isLeader
+                                            ? 'bg-[#1D4B2C]'
+                                            : 'bg-[#1D4B2C]/45'
+                                        }`}
+                                        style={{ width: `${opt.pct}%` }}
+                                      />
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <span className="text-gray-700 leading-snug">
+                              {item.topSummary}
+                            </span>
+                          )}
                         </td>
                       </tr>
                     ))
                   )}
                 </tbody>
-                {!loading && questionBreakdownRows.length > 0 && (
-                  <tfoot>
-                    <tr className="bg-[#EEF5F0] border-t-2 border-[#C5D9CE] text-xs font-bold text-[#1D4B2C]">
-                      <td
-                        colSpan={7}
-                        className="py-3 px-2.5 text-right uppercase tracking-wider text-[10.5px]"
-                      >
-                        Overall Likert Mean{' '}
-                        {selectedEventMeta
-                          ? `(${selectedEventMeta.event_id})`
-                          : '(Across Displayed Events)'}
-                        :
-                      </td>
-                      <td className="py-3 px-2.5 tabular-nums text-gray-900">
-                        {reportKpis.overallMeanScore != null
-                          ? `${reportKpis.overallMeanScore.toFixed(2)} / 5.00`
-                          : 'No ratings yet'}
-                      </td>
-                      <td className="py-3 px-2.5">
-                        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#E1EFE6] text-[#1D4B2C] border border-[#C5D9CE]">
-                          {reportKpis.overallMeanDescriptor}
-                        </span>
-                      </td>
-                    </tr>
-                  </tfoot>
-                )}
               </table>
             )}
 
@@ -3208,11 +3299,7 @@ export default function OfficerReports() {
                           </h3>
                           <p className="text-xs text-gray-500 mt-0.5">
                             {selectedStudentSubmission.eventTitle} · Submitted{' '}
-                            {selectedStudentSubmission.submittedAt} · Likert
-                            Mean:{' '}
-                            <span className="font-bold text-[#1D4B2C]">
-                              {selectedStudentSubmission.studentMeanLabel}
-                            </span>
+                            {selectedStudentSubmission.submittedAt}
                           </p>
                         </div>
                       </div>
@@ -3231,7 +3318,7 @@ export default function OfficerReports() {
                       {selectedStudentSubmission.questionAnswers.map((qa) => (
                         <div
                           key={qa.question_id}
-                          className="rounded-xl border border-gray-200/80 bg-white p-3.5 text-xs space-y-1.5 shadow-2xs"
+                          className="rounded-xl border border-gray-200/80 bg-white p-3.5 text-xs space-y-2 shadow-2xs"
                         >
                           <p className="font-semibold text-gray-800 leading-snug">
                             <span className="font-mono text-[#1D4B2C] mr-1.5">
@@ -3240,11 +3327,18 @@ export default function OfficerReports() {
                             {qa.question_text}
                           </p>
                           <div className="text-gray-700">
-                            {qa.question_type === 'Likert Scale' &&
-                            qa.answer !== '—' ? (
-                              <span className="inline-flex items-center px-2.5 py-0.5 rounded-md bg-[#E1EFE6] text-[#1D4B2C] font-bold tabular-nums">
-                                {qa.answer} / 5
-                              </span>
+                            {qa.isChoice && qa.picks.length > 0 ? (
+                              <div className="flex flex-wrap gap-1.5">
+                                {qa.picks.map((choice, cIdx) => (
+                                  <span
+                                    key={cIdx}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#E1EFE6] text-[#1D4B2C] border border-[#C5D9CE] font-semibold"
+                                  >
+                                    <Check className="w-3 h-3" />
+                                    <span>{choice}</span>
+                                  </span>
+                                ))}
+                              </div>
                             ) : (
                               <p className="text-gray-800 leading-relaxed whitespace-pre-wrap">
                                 {qa.answer}
@@ -3271,14 +3365,11 @@ export default function OfficerReports() {
                         <th className="py-3 px-2.5 w-[125px] whitespace-nowrap">
                           Submitted At
                         </th>
-                        <th className="py-3 px-2.5 w-[88px] text-right whitespace-nowrap">
-                          Likert Mean
-                        </th>
                         {activeStudentQuestions.map((col) => (
                           <th
                             key={col.question_id}
                             title={col.question_text}
-                            className="py-3 px-2.5 min-w-[140px]"
+                            className="py-3 px-2.5 min-w-[150px]"
                           >
                             <div className="font-mono text-[#1D4B2C]">
                               {col.code}
@@ -3294,7 +3385,7 @@ export default function OfficerReports() {
                       {loading ? (
                         <tr>
                           <td
-                            colSpan={5 + activeStudentQuestions.length}
+                            colSpan={4 + activeStudentQuestions.length}
                             className="py-10 text-center text-gray-400"
                           >
                             Loading individual student evaluation responses...
@@ -3303,7 +3394,7 @@ export default function OfficerReports() {
                       ) : studentEvaluationRows.length === 0 ? (
                         <tr>
                           <td
-                            colSpan={5 + activeStudentQuestions.length}
+                            colSpan={4 + activeStudentQuestions.length}
                             className="py-10 text-center text-gray-400"
                           >
                             No individual student responses matched the selected
@@ -3334,21 +3425,28 @@ export default function OfficerReports() {
                             <td className="py-3 px-2.5 text-gray-600 whitespace-nowrap">
                               {row.submittedAt}
                             </td>
-                            <td className="py-3 px-2.5 text-right tabular-nums font-bold text-[#1D4B2C] whitespace-nowrap">
-                              {row.studentMeanLabel}
-                            </td>
                             {activeStudentQuestions.map((col) => {
                               const ans = row.answers[col.question_id] ?? '—';
+                              const picks =
+                                col.isChoice && ans !== '—'
+                                  ? parseSelectedChoices(ans, col.isCheckbox)
+                                  : [];
                               return (
                                 <td
                                   key={col.question_id}
                                   className="py-3 px-2.5 text-gray-700 leading-snug"
                                 >
-                                  {col.question_type === 'Likert Scale' &&
-                                  ans !== '—' ? (
-                                    <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#E1EFE6] text-[#1D4B2C] font-bold tabular-nums">
-                                      {ans} / 5
-                                    </span>
+                                  {picks.length > 0 ? (
+                                    <div className="flex flex-wrap gap-1">
+                                      {picks.map((p, pIdx) => (
+                                        <span
+                                          key={pIdx}
+                                          className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-semibold"
+                                        >
+                                          {p}
+                                        </span>
+                                      ))}
+                                    </div>
                                   ) : (
                                     <span>{ans}</span>
                                   )}

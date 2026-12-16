@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ChevronDown,
   Download,
   RefreshCw,
   Search,
@@ -61,6 +62,57 @@ function normalizeSchoolYear(sy = '') {
 function formatDisplaySY(sy = '') {
   const clean = normalizeSchoolYear(sy);
   return clean.includes('-') ? clean.replace('-', ' – ') : clean;
+}
+
+function getNumericAcademicYearId(row) {
+  if (!row || typeof row !== 'object') return -Infinity;
+  const rawId = row.academic_year_id ?? row.id ?? row.academicYearId;
+  const num = Number(rawId);
+  return Number.isFinite(num) ? num : -Infinity;
+}
+
+function pickLastAcademicYearTerm(rawList = [], fallbackYears = []) {
+  if (Array.isArray(rawList) && rawList.length > 0) {
+    const objectRows = rawList.filter((row) => row && typeof row === 'object');
+    if (objectRows.length > 0) {
+      const hasNumericIds = objectRows.some(
+        (row) => getNumericAcademicYearId(row) !== -Infinity
+      );
+      const highestRow = hasNumericIds
+        ? objectRows.reduce((best, current) =>
+            getNumericAcademicYearId(current) >= getNumericAcademicYearId(best)
+              ? current
+              : best
+          )
+        : objectRows[objectRows.length - 1];
+
+      return {
+        schoolYear: normalizeSchoolYear(
+          highestRow?.school_year || highestRow?.schoolYear || ''
+        ),
+        semester: sanitizeSemester(
+          highestRow?.active_semester || highestRow?.semester || ''
+        ),
+      };
+    }
+
+    const lastString = rawList[rawList.length - 1];
+    if (typeof lastString === 'string') {
+      return {
+        schoolYear: normalizeSchoolYear(lastString),
+        semester: '',
+      };
+    }
+  }
+
+  if (Array.isArray(fallbackYears) && fallbackYears.length > 0) {
+    return {
+      schoolYear: normalizeSchoolYear(fallbackYears[fallbackYears.length - 1]),
+      semester: '',
+    };
+  }
+
+  return { schoolYear: '', semester: '' };
 }
 
 function readSharedSchoolYears() {
@@ -310,52 +362,59 @@ export default function AdminReports() {
       try {
         const res = await callProxy('getAcademicTerms', {
           departmentId: profile?.department_id ?? 0,
+          includeAllAcademicYears: true,
         });
         const termData = res?.data || res || {};
-        const years = Array.isArray(termData.schoolYears)
-          ? termData.schoolYears.map(normalizeSchoolYear).filter(Boolean)
+
+        const rawAyList = Array.isArray(termData.academicYears)
+          ? termData.academicYears
           : [];
+
+        const yearsFromRows =
+          rawAyList.length > 0
+            ? rawAyList
+                .map((row) =>
+                  typeof row === 'string'
+                    ? row
+                    : row?.school_year || row?.schoolYear
+                )
+                .filter(Boolean)
+            : Array.isArray(termData.schoolYears)
+              ? termData.schoolYears.filter(Boolean)
+              : [];
+
+        const years = Array.from(new Set(yearsFromRows.map(normalizeSchoolYear)));
+
         const sems = Array.isArray(termData.semesters)
           ? termData.semesters.map(sanitizeSemester).filter(Boolean)
           : [];
 
+        const lastTerm = pickLastAcademicYearTerm(rawAyList, years);
+
         if (!active) return;
 
         setSchoolYearOptions((prev) =>
-          Array.from(
-            new Set([...years, ...prev, ...readSharedSchoolYears()])
-          ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+          Array.from(new Set([...years, ...prev, ...readSharedSchoolYears()]))
         );
         setSemesterOptions(
           Array.from(new Set([...DEFAULT_SEMESTERS, ...sems]))
         );
 
-        if (!userSelectedSYRef.current) {
-          const activeSY = normalizeSchoolYear(
-            termData.activeSchoolYear ||
-              localStorage.getItem(SHARED_ACTIVE_SY_KEY) ||
-              years[0] ||
-              ''
-          );
-          if (activeSY) setSchoolYear(activeSY);
+        if (!userSelectedSYRef.current && lastTerm.schoolYear) {
+          setSchoolYear(lastTerm.schoolYear);
         }
 
         if (!userSelectedSemRef.current) {
-          const activeSem =
-            sanitizeSemester(termData.activeSemester) ||
-            sems[0] ||
-            '1st Semester';
-          if (activeSem) setSemester(activeSem);
+          setSemester(lastTerm.semester || sems[sems.length - 1] || '');
         }
       } catch {
         if (!active) return;
         const fallbackYears = readSharedSchoolYears();
         setSchoolYearOptions(fallbackYears);
-        if (!userSelectedSYRef.current && fallbackYears[0]) {
-          setSchoolYear(fallbackYears[0]);
-        }
-        if (!userSelectedSemRef.current) {
-          setSemester((prev) => sanitizeSemester(prev) || '1st Semester');
+        if (!userSelectedSYRef.current && fallbackYears.length > 0) {
+          setSchoolYear(
+            normalizeSchoolYear(fallbackYears[fallbackYears.length - 1])
+          );
         }
       }
     }
@@ -382,6 +441,33 @@ export default function AdminReports() {
       });
 
       const data = res?.data ?? res ?? {};
+      const rawAyRows = Array.isArray(data?.academicYears)
+        ? data.academicYears
+        : [];
+
+      if (rawAyRows.length > 0) {
+        const ayFromRows = rawAyRows
+          .map((row) =>
+            typeof row === 'string' ? row : row?.school_year || row?.schoolYear
+          )
+          .filter(Boolean)
+          .map(normalizeSchoolYear);
+
+        if (ayFromRows.length > 0) {
+          setSchoolYearOptions((prev) =>
+            Array.from(new Set([...ayFromRows, ...prev]))
+          );
+        }
+
+        const lastTerm = pickLastAcademicYearTerm(rawAyRows, ayFromRows);
+        if (!userSelectedSYRef.current && lastTerm.schoolYear) {
+          setSchoolYear(lastTerm.schoolYear);
+        }
+        if (!userSelectedSemRef.current && lastTerm.semester) {
+          setSemester(lastTerm.semester);
+        }
+      }
+
       setRawData({
         events: Array.isArray(data?.events) ? data.events : [],
         clearances: Array.isArray(data?.clearances) ? data.clearances : [],
@@ -418,7 +504,7 @@ export default function AdminReports() {
 
     return Array.from(
       new Set([...schoolYearOptions, ...fromEvents, ...readSharedSchoolYears()])
-    ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+    );
   }, [schoolYearOptions, rawData.events]);
 
   const matchesTerm = useCallback(
@@ -898,11 +984,11 @@ export default function AdminReports() {
         : '1st_2nd_Sem';
 
     const academicTermLabel = `${
-      schoolYear ? formatDisplaySY(schoolYear) : 'All School Years'
+      schoolYear ? formatDisplaySY(schoolYear) : 'All Academic Years'
     } · ${!semester || semester === 'all' ? 'All Semesters' : semester}`;
 
     const commonPdfConfig = {
-      profile, // Automatically resolves role_id 2, 3, 4, or 5
+      profile,
       reportTitle: currentTabMeta.title,
       reportSubtitle: currentTabMeta.description,
       scopeLabel: selectedDepartmentName,
@@ -1042,11 +1128,11 @@ export default function AdminReports() {
         : '1st_2nd_Sem';
 
     const academicTermLabel = `${
-      schoolYear ? formatDisplaySY(schoolYear) : 'All School Years'
+      schoolYear ? formatDisplaySY(schoolYear) : 'All Academic Years'
     } · ${!semester || semester === 'all' ? 'All Semesters' : semester}`;
 
     const commonCsvConfig = {
-      profile, // Automatically resolves role_id 2, 3, 4, or 5
+      profile,
       reportTitle: currentTabMeta.title,
       reportSubtitle: currentTabMeta.description,
       scopeLabel: selectedDepartmentName,
@@ -1161,57 +1247,69 @@ export default function AdminReports() {
   };
 
   const headerSelectors = (
-    <div className="flex items-center gap-4 lg:gap-5 flex-wrap">
-      <div className="h-6 w-px bg-gray-200" />
-
-      <div>
-        <p className="text-[10px] font-medium text-gray-400 leading-none">
-          Academic Year
-        </p>
-        <select
-          value={schoolYear}
-          onChange={(e) => {
-            userSelectedSYRef.current = true;
-            setSchoolYear(normalizeSchoolYear(e.target.value));
-          }}
-          className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+    <div className="inline-flex items-center rounded-[18px] border border-[#DCE8E0] bg-[#F5F9F6] px-4 py-2 shadow-2xs">
+      <div className="pr-4">
+        <label
+          htmlFor="admin-reports-academic-year"
+          className="block text-[10px] font-semibold tracking-wider uppercase text-slate-400 leading-none"
         >
-          <option value="">All School Years</option>
-          {combinedSchoolYearOptions.map((sy) => (
-            <option key={sy} value={sy}>
-              {formatDisplaySY(sy)}
-            </option>
-          ))}
-        </select>
+          ACADEMIC YEAR
+        </label>
+        <div className="relative mt-1 flex items-center">
+          <select
+            id="admin-reports-academic-year"
+            value={schoolYear}
+            onChange={(e) => {
+              userSelectedSYRef.current = true;
+              setSchoolYear(normalizeSchoolYear(e.target.value));
+            }}
+            className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none"
+          >
+            <option value="">All Academic Years</option>
+            {combinedSchoolYearOptions.map((sy) => (
+              <option key={sy} value={sy}>
+                {formatDisplaySY(sy)}
+              </option>
+            ))}
+          </select>
+          <ChevronDown className="w-3.5 h-3.5 text-slate-800 pointer-events-none -ml-4 shrink-0" />
+        </div>
       </div>
 
-      <div className="h-6 w-px bg-gray-200" />
+      <div className="h-7 w-px bg-[#D7E4DC]" />
 
-      <div>
-        <p className="text-[10px] font-medium text-gray-400 leading-none">
-          Semester
-        </p>
-        <select
-          value={semester}
-          onChange={(e) => {
-            userSelectedSemRef.current = true;
-            setSemester(e.target.value);
-          }}
-          className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+      <div className="pl-4">
+        <label
+          htmlFor="admin-reports-semester"
+          className="block text-[10px] font-semibold tracking-wider uppercase text-slate-400 leading-none"
         >
-          <option value="all">All Semesters</option>
-          {semesterOptions.map((sem) => (
-            <option key={sem} value={sem}>
-              {sem}
-            </option>
-          ))}
-        </select>
+          SEMESTER
+        </label>
+        <div className="relative mt-1 flex items-center">
+          <select
+            id="admin-reports-semester"
+            value={semester}
+            onChange={(e) => {
+              userSelectedSemRef.current = true;
+              setSemester(e.target.value);
+            }}
+            className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none"
+          >
+            <option value="all">All Semesters</option>
+            {semesterOptions.map((sem) => (
+              <option key={sem} value={sem}>
+                {sem}
+              </option>
+            ))}
+          </select>
+          <ChevronDown className="w-3.5 h-3.5 text-slate-800 pointer-events-none -ml-4 shrink-0" />
+        </div>
       </div>
     </div>
   );
 
   const activeTermBadgeText = `${selectedDepartmentName} · ${
-    schoolYear ? formatDisplaySY(schoolYear) : 'All School Years'
+    schoolYear ? formatDisplaySY(schoolYear) : 'All Academic Years'
   } · ${!semester || semester === 'all' ? 'All Semesters' : semester}`;
 
   return (
@@ -1285,7 +1383,8 @@ export default function AdminReports() {
                 Academic Term
               </p>
               <p className="font-bold text-gray-900 mt-0.5">
-                {schoolYear ? formatDisplaySY(schoolYear) : 'All School Years'} ·{' '}
+                {schoolYear ? formatDisplaySY(schoolYear) : 'All Academic Years'}{' '}
+                ·{' '}
                 {!semester || semester === 'all' ? '1st & 2nd Sem' : semester}
               </p>
             </div>

@@ -5,6 +5,7 @@ import {
   Search,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
   X,
   CheckCircle2,
   Building2,
@@ -31,20 +32,10 @@ import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 import { ADMIN_NAV_ITEMS } from './Overview';
 
-const DEFAULT_SEMESTERS = ['1st Semester', '2nd Semester'];
+const DEFAULT_SEMESTERS = ['1st Semester', '2nd Semester', 'Summer'];
 
 const normalizeSchoolYear = (sy) =>
   String(sy || '').replace(/\s*[–—-]\s*/g, '-').trim();
-
-const normalizeSemester = (sem) => {
-  const clean = String(sem || '').trim();
-  if (!clean) return '';
-  const lower = clean.toLowerCase();
-  if (lower === 'summer') return '';
-  if (lower === '1st semester' || lower === '1st') return '1st Semester';
-  if (lower === '2nd semester' || lower === '2nd') return '2nd Semester';
-  return clean;
-};
 
 const formatDisplaySY = (sy = '') => {
   const clean = normalizeSchoolYear(sy);
@@ -56,30 +47,12 @@ function parseLocalDate(dateStr) {
   const parts = String(dateStr).split('T')[0].split('-');
   if (parts.length === 3 && parts[0].length === 4) {
     const [y, m, d] = parts.map(Number);
-    return new Date(y, m - 1, d);
+    if (!Number.isNaN(y) && !Number.isNaN(m) && !Number.isNaN(d)) {
+      return new Date(y, m - 1, d);
+    }
   }
   const dt = new Date(dateStr);
   return Number.isNaN(dt.getTime()) ? null : dt;
-}
-
-function getSchoolYearFromDate(dateStr) {
-  const dt = parseLocalDate(dateStr);
-  if (!dt) return '';
-  const year = dt.getFullYear();
-  const month = dt.getMonth() + 1;
-  return month >= 8 ? `${year}-${year + 1}` : `${year - 1}-${year}`;
-}
-
-function resolveSemesterFromRecord(rowSem, dateStr) {
-  const explicit = normalizeSemester(rowSem);
-  if (explicit) return explicit;
-
-  const dt = parseLocalDate(dateStr);
-  if (!dt) return '';
-  const month = dt.getMonth() + 1;
-  if (month >= 8 && month <= 12) return '1st Semester';
-  if (month >= 1 && month <= 5) return '2nd Semester';
-  return '';
 }
 
 function formatDateDisplay(dateStr) {
@@ -110,7 +83,7 @@ function formatTime12h(timeStr) {
   const [hStr, mStr] = String(timeStr).split(':');
   const h = parseInt(hStr, 10);
   const m = (mStr || '00').slice(0, 2);
-  if (Number.isNaN(h)) return timeStr;
+  if (Number.isNaN(h)) return String(timeStr);
   const suffix = h >= 12 ? 'PM' : 'AM';
   const hour12 = h % 12 === 0 ? 12 : h % 12;
   return `${hour12}:${m} ${suffix}`;
@@ -125,28 +98,59 @@ function formatCurrencyPHP(amount) {
   })}`;
 }
 
+function matchesSemesterWindow(dateStr, schoolYear, semester) {
+  const dt = parseLocalDate(dateStr);
+  if (!dt) return true;
+
+  const targetSY = normalizeSchoolYear(schoolYear);
+  const targetSem = String(semester || '').trim();
+
+  if (!targetSY && !targetSem) return true;
+
+  const [startYearStr, endYearStr] = targetSY.split('-');
+  const startYear = Number(startYearStr);
+  const endYear = Number(endYearStr);
+  if (!startYear || !endYear) return true;
+
+  const year = dt.getFullYear();
+  const month = dt.getMonth() + 1;
+  const semLower = targetSem.toLowerCase();
+
+  if (!semLower) {
+    return year === startYear || year === endYear;
+  }
+  if (semLower.includes('1st')) {
+    return year === startYear && month >= 6 && month <= 11;
+  }
+  if (semLower.includes('2nd')) {
+    return (
+      (year === startYear && month === 12) ||
+      (year === endYear && month >= 1 && month <= 3)
+    );
+  }
+  if (semLower.includes('summer')) {
+    return year === endYear && month >= 4 && month <= 6;
+  }
+  return true;
+}
+
 function matchesAcademicTerm(
   { recordSY, recordSem, dateStr },
   schoolYear,
   semester
 ) {
   const targetSY = normalizeSchoolYear(schoolYear);
-  const targetSem = normalizeSemester(semester);
+  const targetSem = String(semester || '').trim();
 
-  if (!targetSY && !targetSem) return true;
-
-  const cleanSY = normalizeSchoolYear(recordSY) || getSchoolYearFromDate(dateStr);
-  const cleanSem = resolveSemesterFromRecord(recordSem, dateStr);
-
-  if (targetSY && cleanSY && cleanSY !== targetSY) return false;
-  if (
-    targetSem &&
-    cleanSem &&
-    cleanSem.toLowerCase() !== targetSem.toLowerCase()
-  ) {
-    return false;
+  if (recordSY || recordSem) {
+    const syMatch = !targetSY || normalizeSchoolYear(recordSY) === targetSY;
+    const semMatch =
+      !targetSem ||
+      String(recordSem || '').trim().toLowerCase() === targetSem.toLowerCase();
+    return syMatch && semMatch;
   }
-  return true;
+
+  return matchesSemesterWindow(dateStr, targetSY, targetSem);
 }
 
 function deriveEventWorkflowStatus(ev, primaryFc) {
@@ -163,6 +167,97 @@ function deriveEventWorkflowStatus(ev, primaryFc) {
   if (fcLower === 'approved') return 'Approved';
   if (fcLower === 'rejected' || fcLower === 'declined') return 'Rejected';
   return 'Pending';
+}
+
+function extractProxyData(res) {
+  if (!res || typeof res !== 'object') return {};
+  if (res.data && typeof res.data === 'object' && !Array.isArray(res.data)) {
+    return res.data.data && typeof res.data.data === 'object'
+      ? res.data.data
+      : res.data;
+  }
+  return res;
+}
+
+function extractAcademicYearRows(sourceObj = {}) {
+  if (Array.isArray(sourceObj?.academicYears)) return sourceObj.academicYears;
+  if (Array.isArray(sourceObj?.academic_years)) return sourceObj.academic_years;
+  return [];
+}
+
+function getAcademicYearRowId(row) {
+  if (!row || typeof row !== 'object') return -Infinity;
+  const rawId = row.academic_year_id ?? row.id ?? row.academicYearId;
+  const num = Number(rawId);
+  return Number.isFinite(num) ? num : -Infinity;
+}
+
+function getLastAcademicYearRow(rawAcademicYears = []) {
+  if (!Array.isArray(rawAcademicYears) || rawAcademicYears.length === 0) {
+    return null;
+  }
+
+  const objectRows = rawAcademicYears.filter(
+    (row) => row && typeof row === 'object'
+  );
+
+  if (objectRows.length === 0) {
+    return rawAcademicYears[rawAcademicYears.length - 1];
+  }
+
+  const hasNumericIds = objectRows.some(
+    (row) => getAcademicYearRowId(row) !== -Infinity
+  );
+
+  if (hasNumericIds) {
+    return objectRows.reduce((best, current) =>
+      getAcademicYearRowId(current) >= getAcademicYearRowId(best)
+        ? current
+        : best
+    );
+  }
+
+  return objectRows[objectRows.length - 1];
+}
+
+function extractSchoolYearOptionsFromRows(rawAcademicYears = []) {
+  if (!Array.isArray(rawAcademicYears) || rawAcademicYears.length === 0) {
+    return [];
+  }
+
+  const years = rawAcademicYears
+    .map((row) =>
+      typeof row === 'string'
+        ? row
+        : row?.school_year || row?.schoolYear || ''
+    )
+    .map(normalizeSchoolYear)
+    .filter(Boolean);
+
+  return Array.from(new Set(years));
+}
+
+function pickLastAcademicYearTermFromRows(rawAcademicYears = []) {
+  const lastRow = getLastAcademicYearRow(rawAcademicYears);
+  if (!lastRow) {
+    return { schoolYear: '', semester: '' };
+  }
+
+  if (typeof lastRow === 'string') {
+    return {
+      schoolYear: normalizeSchoolYear(lastRow),
+      semester: '',
+    };
+  }
+
+  return {
+    schoolYear: normalizeSchoolYear(
+      lastRow?.school_year || lastRow?.schoolYear || ''
+    ),
+    semester: String(
+      lastRow?.active_semester ?? lastRow?.semester ?? lastRow?.activeSemester ?? ''
+    ).trim(),
+  };
 }
 
 const STAGE_PRIORITY = {
@@ -218,65 +313,105 @@ export default function EventProposals() {
   useEffect(() => {
     let active = true;
 
-    async function loadAcademicTerms() {
+    async function loadAcademicYearsOnly() {
       try {
         const res = await callProxy('getAcademicTerms', {
           departmentId: profile?.department_id ?? 0,
+          includeAllAcademicYears: true,
+          sourceTable: 'academic_years',
         });
-        const termData = res?.data || res || {};
-        const years = Array.isArray(termData.schoolYears)
-          ? termData.schoolYears.map(normalizeSchoolYear).filter(Boolean)
-          : [];
-        const sems = Array.isArray(termData.semesters)
-          ? termData.semesters.map(normalizeSemester).filter(Boolean)
-          : [];
+        const termData = extractProxyData(res);
+        const rawAyList = extractAcademicYearRows(termData);
+        const years = extractSchoolYearOptionsFromRows(rawAyList);
+        const lastTerm = pickLastAcademicYearTermFromRows(rawAyList);
+
+        const sems =
+          Array.isArray(termData?.semesters) && termData.semesters.length > 0
+            ? termData.semesters
+            : DEFAULT_SEMESTERS;
 
         if (!active) return;
         setSchoolYearOptions(years);
-        setSemesterOptions(
-          Array.from(new Set([...DEFAULT_SEMESTERS, ...sems]))
-        );
-        setSchoolYear(
-          normalizeSchoolYear(termData.activeSchoolYear || years[0] || '')
-        );
-        setSemester(normalizeSemester(termData.activeSemester || ''));
-      } catch {
-        if (!active) return;
-        setSchoolYearOptions([]);
-        setSemesterOptions(DEFAULT_SEMESTERS);
+        setSemesterOptions(sems);
+        setSchoolYear(lastTerm.schoolYear);
+        setSemester(lastTerm.semester);
+      } catch (err) {
+        console.warn('Failed to load academic_years:', err);
+        if (active) {
+          setSchoolYearOptions([]);
+          setSchoolYear('');
+          setSemester('');
+        }
       } finally {
         if (active) setTermsLoaded(true);
       }
     }
 
-    loadAcademicTerms();
+    loadAcademicYearsOnly();
     return () => {
       active = false;
     };
   }, [profile?.department_id]);
 
   const fetchProposalsData = useCallback(
-    async (isManualRefresh = false) => {
+    async (isManualRefresh = false, shouldApplyLastRowTerm = false) => {
       if (isManualRefresh) setRefreshing(true);
       else setLoading(true);
 
       try {
         const res = await callProxy('getAdminEventProposals', {
           schoolYear: normalizeSchoolYear(schoolYear),
-          semester: normalizeSemester(semester),
+          semester,
+          departmentId: profile?.department_id ?? 0,
         });
-        const payload = res?.data || res || {};
 
-        const eventsData = Array.isArray(payload?.events) ? payload.events : [];
+        if (res?.error) {
+          throw new Error(
+            typeof res.error === 'string'
+              ? res.error
+              : res.error.message || 'Failed to load events & facility requests.'
+          );
+        }
+
+        const payload = extractProxyData(res);
+
+        const eventsData = Array.isArray(payload?.events)
+          ? payload.events
+          : Array.isArray(payload?.eventsData)
+            ? payload.eventsData
+            : [];
         const deptsData = Array.isArray(payload?.departments)
           ? payload.departments
           : [];
         const clearancesData = Array.isArray(payload?.clearances)
           ? payload.clearances
-          : [];
+          : Array.isArray(payload?.clearancesData)
+            ? payload.clearancesData
+            : [];
         const auditLogsData = Array.isArray(payload?.auditLogs)
           ? payload.auditLogs
-          : [];
+          : Array.isArray(payload?.auditLogsData)
+            ? payload.auditLogsData
+            : [];
+
+        const rawAyRows = extractAcademicYearRows(payload);
+        if (rawAyRows.length > 0) {
+          const normalizedYears = extractSchoolYearOptionsFromRows(rawAyRows);
+          setSchoolYearOptions(normalizedYears);
+
+          if (shouldApplyLastRowTerm) {
+            const lastTerm = pickLastAcademicYearTermFromRows(rawAyRows);
+            setSchoolYear(lastTerm.schoolYear);
+            setSemester(lastTerm.semester);
+          }
+        }
+
+        if (
+          Array.isArray(payload?.availableSemesters) &&
+          payload.availableSemesters.length > 0
+        ) {
+          setSemesterOptions(payload.availableSemesters);
+        }
 
         const rejectionReasonByEventId = new Map();
 
@@ -366,7 +501,7 @@ export default function EventProposals() {
           return {
             ...ev,
             school_year: normalizeSchoolYear(ev.school_year),
-            semester: resolveSemesterFromRecord(ev.semester, anchorDate),
+            semester: String(ev.semester || '').trim(),
             isOnlineEvent,
             departmentName: deptObj?.department_name || 'Campus Organization',
             departmentCode: deptObj?.department_code || '',
@@ -394,8 +529,8 @@ export default function EventProposals() {
           const evObj = Array.isArray(fc.events) ? fc.events[0] : fc.events;
           return matchesAcademicTerm(
             {
-              recordSY: evObj?.school_year || '',
-              recordSem: evObj?.semester || '',
+              recordSY: evObj?.school_year || fc?.school_year || '',
+              recordSem: evObj?.semester || fc?.semester || '',
               dateStr: fc.event_date,
             },
             schoolYear,
@@ -417,12 +552,12 @@ export default function EventProposals() {
         setRefreshing(false);
       }
     },
-    [schoolYear, semester]
+    [schoolYear, semester, profile?.department_id]
   );
 
   useEffect(() => {
     if (!termsLoaded) return;
-    fetchProposalsData(false);
+    fetchProposalsData(false, true);
   }, [termsLoaded, fetchProposalsData]);
 
   useEffect(() => {
@@ -528,7 +663,9 @@ export default function EventProposals() {
   );
 
   const activeTermLabel = useMemo(() => {
-    const syLabel = schoolYear ? formatDisplaySY(schoolYear) : 'All School Years';
+    const syLabel = schoolYear
+      ? formatDisplaySY(schoolYear)
+      : 'All Academic Years';
     const semLabel = semester || 'All Semesters';
     return `${syLabel} · ${semLabel}`;
   }, [schoolYear, semester]);
@@ -622,7 +759,7 @@ export default function EventProposals() {
       setSelectedEvent(null);
       setActiveModalTab('details');
       setConfirmingDecision(false);
-      await fetchProposalsData(true);
+      await fetchProposalsData(true, false);
     } catch (err) {
       setConfirmingDecision(false);
       setModalError(
@@ -653,43 +790,57 @@ export default function EventProposals() {
   };
 
   const headerSelectors = (
-    <div className="flex items-center gap-4 lg:gap-5 flex-wrap">
-      <div>
-        <p className="text-[10px] font-medium text-gray-400 leading-none">
-          School Year
-        </p>
-        <select
-          value={schoolYear}
-          onChange={(e) => setSchoolYear(e.target.value)}
-          className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+    <div className="inline-flex items-center rounded-[18px] border border-[#DCE8E0] bg-[#F5F9F6] px-4 py-2 shadow-2xs">
+      <div className="pr-4">
+        <label
+          htmlFor="admin-proposals-academic-year"
+          className="block text-[10px] font-semibold tracking-wider uppercase text-slate-400 leading-none"
         >
-          <option value="">All School Years</option>
-          {schoolYearOptions.map((sy) => (
-            <option key={sy} value={sy}>
-              {formatDisplaySY(sy)}
-            </option>
-          ))}
-        </select>
+          ACADEMIC YEAR
+        </label>
+        <div className="relative mt-1 flex items-center">
+          <select
+            id="admin-proposals-academic-year"
+            value={schoolYear}
+            onChange={(e) => setSchoolYear(e.target.value)}
+            className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none"
+          >
+            <option value="">All Academic Years</option>
+            {schoolYearOptions.map((sy) => (
+              <option key={sy} value={sy}>
+                {formatDisplaySY(sy)}
+              </option>
+            ))}
+          </select>
+          <ChevronDown className="w-3.5 h-3.5 text-slate-800 pointer-events-none -ml-4 shrink-0" />
+        </div>
       </div>
 
-      <div className="h-6 w-px bg-gray-200" />
+      <div className="h-7 w-px bg-[#D7E4DC]" />
 
-      <div>
-        <p className="text-[10px] font-medium text-gray-400 leading-none">
-          Semester
-        </p>
-        <select
-          value={semester}
-          onChange={(e) => setSemester(e.target.value)}
-          className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+      <div className="pl-4">
+        <label
+          htmlFor="admin-proposals-semester"
+          className="block text-[10px] font-semibold tracking-wider uppercase text-slate-400 leading-none"
         >
-          <option value="">All Semesters</option>
-          {semesterOptions.map((sem) => (
-            <option key={sem} value={sem}>
-              {sem}
-            </option>
-          ))}
-        </select>
+          SEMESTER
+        </label>
+        <div className="relative mt-1 flex items-center">
+          <select
+            id="admin-proposals-semester"
+            value={semester}
+            onChange={(e) => setSemester(e.target.value)}
+            className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none"
+          >
+            <option value="">All Semesters</option>
+            {semesterOptions.map((sem) => (
+              <option key={sem} value={sem}>
+                {sem}
+              </option>
+            ))}
+          </select>
+          <ChevronDown className="w-3.5 h-3.5 text-slate-800 pointer-events-none -ml-4 shrink-0" />
+        </div>
       </div>
     </div>
   );
@@ -731,7 +882,7 @@ export default function EventProposals() {
             <div className="flex flex-wrap items-center gap-2.5 shrink-0">
               <button
                 type="button"
-                onClick={() => fetchProposalsData(true)}
+                onClick={() => fetchProposalsData(true, false)}
                 disabled={loading || refreshing}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-gray-200 bg-white hover:bg-[#F2F7F4] hover:border-[#C6DFCF] hover:text-[#1D4B2C] text-xs font-semibold text-gray-700 transition-colors disabled:opacity-50 cursor-pointer"
               >
@@ -853,7 +1004,7 @@ export default function EventProposals() {
           >
             <div>
               <p className="text-xs font-medium text-gray-500">
-                Approved 
+                Approved
               </p>
               <p className="text-2xl sm:text-[28px] font-bold text-gray-900 mt-1.5 tabular-nums">
                 {loading ? '—' : approvedActiveCount}
@@ -1195,7 +1346,6 @@ export default function EventProposals() {
         </section>
       </div>
 
-      {/* VIEW-ONLY EVENT DETAILS MODAL (WITH CLEARANCE REVIEW TAB FOR PENDING ITEMS) */}
       {selectedEvent && (
         <div
           className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[1px] flex items-center justify-center p-4"
@@ -1277,22 +1427,28 @@ export default function EventProposals() {
             <div className="p-6 overflow-y-auto space-y-4 text-xs">
               {activeModalTab === 'details' ? (
                 <div className="space-y-4">
-                  {/* Description & Overview */}
                   <div className="rounded-xl border border-gray-200/80 bg-[#FAFDFB] p-4 space-y-2.5">
                     <div className="flex items-center justify-between gap-2 flex-wrap">
                       <span className="text-[10px] font-bold uppercase tracking-wider text-[#1D4B2C]">
                         Event Overview &amp; Description
                       </span>
                       <span className="text-[11px] font-medium text-gray-500">
-                        Event Status: <strong className="text-gray-800">{selectedEvent.event_status || 'Unpublished'}</strong> · Clearance: <strong className="text-gray-800">{selectedEvent.clearanceStatus}</strong>
+                        Event Status:{' '}
+                        <strong className="text-gray-800">
+                          {selectedEvent.event_status || 'Unpublished'}
+                        </strong>{' '}
+                        · Clearance:{' '}
+                        <strong className="text-gray-800">
+                          {selectedEvent.clearanceStatus}
+                        </strong>
                       </span>
                     </div>
                     <p className="text-gray-700 leading-relaxed whitespace-pre-line">
-                      {selectedEvent.description || 'No event description provided.'}
+                      {selectedEvent.description ||
+                        'No event description provided.'}
                     </p>
                   </div>
 
-                  {/* Organizer, Term & Audience Grid */}
                   <div className="rounded-xl border border-gray-200/80 bg-white p-4 space-y-3">
                     <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
                       Organization, Term &amp; Eligibility
@@ -1366,7 +1522,6 @@ export default function EventProposals() {
                     </div>
                   </div>
 
-                  {/* Schedule, Venue & Registration Details */}
                   <div className="rounded-xl border border-gray-200/80 bg-white p-4 space-y-3">
                     <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
                       Venue, Schedule &amp; Registration Settings
@@ -1451,7 +1606,6 @@ export default function EventProposals() {
                     </div>
                   </div>
 
-                  {/* Letter of Intent, Clearance Remarks & Audit Timestamps */}
                   <div className="rounded-xl border border-gray-200/80 bg-[#FAFDFB] p-4 space-y-3">
                     <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
                       Documentation, Clearance Audit &amp; Timestamps

@@ -37,7 +37,6 @@ import SidebarLayout from '../../shared/SidebarLayout';
 export const ISSO_NAV_ITEMS = [
   { label: 'Overview', to: '/isso/overview', icon: LayoutGrid },
   { label: 'Account Management', to: '/isso/accounts', icon: Users },
-  { label: 'Alumni Petitions', to: '/isso/petitions', icon: FileCheck2 },
   { label: '5-Yr Data Retention', to: '/isso/retention', icon: Database },
   { label: 'Audit Logs', to: '/isso/audit-logs', icon: ShieldAlert },
 ];

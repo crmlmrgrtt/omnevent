@@ -13,6 +13,7 @@ import {
   CheckCircle2,
   AlertCircle,
   Sparkles,
+  ChevronDown,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
@@ -42,7 +43,9 @@ function parseLocalDate(dateStr) {
   const parts = String(dateStr).split('T')[0].split('-');
   if (parts.length === 3 && parts[0].length === 4) {
     const [y, m, d] = parts.map(Number);
-    return new Date(y, m - 1, d);
+    if (!Number.isNaN(y) && !Number.isNaN(m) && !Number.isNaN(d)) {
+      return new Date(y, m - 1, d);
+    }
   }
   const dt = new Date(dateStr);
   return Number.isNaN(dt.getTime()) ? null : dt;
@@ -63,7 +66,7 @@ function formatTime12h(timeStr) {
   const [hStr, mStr] = String(timeStr).split(':');
   const h = parseInt(hStr, 10);
   const m = (mStr || '00').slice(0, 2);
-  if (Number.isNaN(h)) return timeStr;
+  if (Number.isNaN(h)) return String(timeStr);
   const suffix = h >= 12 ? 'PM' : 'AM';
   const hour12 = h % 12 === 0 ? 12 : h % 12;
   return `${hour12}:${m} ${suffix}`;
@@ -131,7 +134,11 @@ function matchesSemesterWindow(dateStr, schoolYear, semester) {
   return true;
 }
 
-function matchesAcademicTerm({ recordSY, recordSem, dateStr }, schoolYear, semester) {
+function matchesAcademicTerm(
+  { recordSY, recordSem, dateStr },
+  schoolYear,
+  semester
+) {
   const targetSY = normalizeSchoolYear(schoolYear);
   const targetSem = String(semester || '').trim();
 
@@ -149,9 +156,13 @@ function matchesAcademicTerm({ recordSY, recordSem, dateStr }, schoolYear, semes
 function getStatusBadgeClass(status = '') {
   const s = String(status || '').trim().toLowerCase();
   if (
-    ['approved', 'published', 'completed', 'active', 'no approval required'].includes(
-      s
-    )
+    [
+      'approved',
+      'published',
+      'completed',
+      'active',
+      'no approval required',
+    ].includes(s)
   ) {
     return 'bg-[#E1EFE6] text-[#1D4B2C] border border-[#C5D9CE]';
   }
@@ -163,23 +174,89 @@ function getStatusBadgeClass(status = '') {
   return 'bg-amber-50 text-amber-800 border border-amber-200';
 }
 
+function extractProxyData(res) {
+  if (!res || typeof res !== 'object') return {};
+  if (res.data && typeof res.data === 'object' && !Array.isArray(res.data)) {
+    return res.data.data && typeof res.data.data === 'object'
+      ? res.data.data
+      : res.data;
+  }
+  return res;
+}
+
+function getNumericId(row) {
+  if (!row || typeof row !== 'object') return -Infinity;
+  const rawId = row.academic_year_id ?? row.id ?? row.academicYearId;
+  const num = Number(rawId);
+  return Number.isFinite(num) ? num : -Infinity;
+}
+
+function pickLastAcademicYearTerm(rawList = [], fallbackYears = []) {
+  if (Array.isArray(rawList) && rawList.length > 0) {
+    const objectRows = rawList.filter(
+      (row) => row && typeof row === 'object'
+    );
+
+    if (objectRows.length > 0) {
+      const hasNumericIds = objectRows.some(
+        (row) => getNumericId(row) !== -Infinity
+      );
+
+      const highestRow = hasNumericIds
+        ? objectRows.reduce((best, current) =>
+            getNumericId(current) >= getNumericId(best) ? current : best
+          )
+        : objectRows[objectRows.length - 1];
+
+      return {
+        schoolYear: normalizeSchoolYear(
+          highestRow?.school_year || highestRow?.schoolYear || ''
+        ),
+        semester: String(
+          highestRow?.active_semester || highestRow?.semester || ''
+        ).trim(),
+      };
+    }
+
+    const lastString = rawList[rawList.length - 1];
+    if (typeof lastString === 'string') {
+      return {
+        schoolYear: normalizeSchoolYear(lastString),
+        semester: '',
+      };
+    }
+  }
+
+  if (Array.isArray(fallbackYears) && fallbackYears.length > 0) {
+    return {
+      schoolYear: normalizeSchoolYear(fallbackYears[fallbackYears.length - 1]),
+      semester: '',
+    };
+  }
+
+  return { schoolYear: '', semester: '' };
+}
+
 export default function AdminOverview() {
   const { profile } = useAuth();
   const navigate = useNavigate();
 
-  // Academic term options and active top selection loaded from masterlists via getAcademicTerms
   const [schoolYear, setSchoolYear] = useState('');
   const [semester, setSemester] = useState('');
   const [schoolYearOptions, setSchoolYearOptions] = useState([]);
-  const [semesterOptions, setSemesterOptions] = useState([]);
+  const [semesterOptions, setSemesterOptions] = useState([
+    '1st Semester',
+    '2nd Semester',
+    'Summer',
+  ]);
   const [termsLoaded, setTermsLoaded] = useState(false);
 
-  // Live Data States via Worker Proxy
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [allEvents, setAllEvents] = useState([]);
   const [allClearances, setAllClearances] = useState([]);
   const [lastUpdatedAt, setLastUpdatedAt] = useState(null);
+  const [syncError, setSyncError] = useState('');
 
   useEffect(() => {
     let active = true;
@@ -188,26 +265,43 @@ export default function AdminOverview() {
       try {
         const res = await callProxy('getAcademicTerms', {
           departmentId: profile?.department_id ?? 0,
+          includeAllAcademicYears: true,
         });
-        const termData = res?.data || res || {};
-        const years = Array.isArray(termData.schoolYears)
-          ? termData.schoolYears
+        const termData = extractProxyData(res);
+
+        const rawAyList = Array.isArray(termData.academicYears)
+          ? termData.academicYears
           : [];
-        const sems = Array.isArray(termData.semesters)
-          ? termData.semesters
-          : [];
+
+        const yearsFromRows =
+          rawAyList.length > 0
+            ? rawAyList
+                .map((row) =>
+                  typeof row === 'string'
+                    ? row
+                    : row?.school_year || row?.schoolYear
+                )
+                .filter(Boolean)
+            : Array.isArray(termData.schoolYears)
+              ? termData.schoolYears.filter(Boolean)
+              : [];
+
+        const years = Array.from(new Set(yearsFromRows.map(normalizeSchoolYear)));
+
+        const sems =
+          Array.isArray(termData.semesters) && termData.semesters.length > 0
+            ? termData.semesters
+            : ['1st Semester', '2nd Semester', 'Summer'];
+
+        const lastTerm = pickLastAcademicYearTerm(rawAyList, years);
 
         if (!active) return;
         setSchoolYearOptions(years);
         setSemesterOptions(sems);
-        setSchoolYear(
-          normalizeSchoolYear(termData.activeSchoolYear || years[0] || '')
-        );
-        setSemester(String(termData.activeSemester || sems[0] || '').trim());
-      } catch {
-        if (!active) return;
-        setSchoolYearOptions([]);
-        setSemesterOptions([]);
+        setSchoolYear(lastTerm.schoolYear);
+        setSemester(lastTerm.semester);
+      } catch (err) {
+        console.warn('Academic terms fallback:', err);
       } finally {
         if (active) setTermsLoaded(true);
       }
@@ -220,58 +314,117 @@ export default function AdminOverview() {
   }, [profile?.department_id]);
 
   const fetchAdminOverview = useCallback(
-    async (isManualRefresh = false) => {
+    async (isManualRefresh = false, shouldApplyLastRowTerm = false) => {
       if (isManualRefresh) setRefreshing(true);
       else setLoading(true);
+      setSyncError('');
 
       try {
         const res = await callProxy('getAdminOverview', {
           schoolYear: normalizeSchoolYear(schoolYear),
           semester,
+          departmentId: profile?.department_id ?? 0,
         });
-        const payload = res?.data || res || {};
 
-        const eventsData = Array.isArray(payload?.events) ? payload.events : [];
-        const clearancesData = Array.isArray(payload?.clearances)
+        if (res?.error) {
+          throw new Error(
+            typeof res.error === 'string'
+              ? res.error
+              : res.error.message || 'Failed to load admin overview.'
+          );
+        }
+
+        const payload = extractProxyData(res);
+
+        const rawEvents = Array.isArray(payload?.events)
+          ? payload.events
+          : Array.isArray(payload?.eventsData)
+            ? payload.eventsData
+            : [];
+        const rawClearances = Array.isArray(payload?.clearances)
           ? payload.clearances
-          : [];
-        const auditLogsData = Array.isArray(payload?.auditLogs)
+          : Array.isArray(payload?.clearancesData)
+            ? payload.clearancesData
+            : [];
+        const rawAuditLogs = Array.isArray(payload?.auditLogs)
           ? payload.auditLogs
+          : Array.isArray(payload?.auditLogsData)
+            ? payload.auditLogsData
+            : [];
+
+        const rawAyRows = Array.isArray(payload?.academicYears)
+          ? payload.academicYears
           : [];
+
+        const ayList =
+          rawAyRows.length > 0
+            ? rawAyRows
+                .map((row) =>
+                  typeof row === 'string'
+                    ? row
+                    : row?.school_year || row?.schoolYear
+                )
+                .filter(Boolean)
+            : Array.isArray(payload?.availableSchoolYears)
+              ? payload.availableSchoolYears
+              : [];
+
+        if (ayList.length > 0) {
+          const normalizedList = Array.from(
+            new Set(ayList.map(normalizeSchoolYear).filter(Boolean))
+          );
+          setSchoolYearOptions(normalizedList);
+
+          if (shouldApplyLastRowTerm) {
+            const lastTerm = pickLastAcademicYearTerm(rawAyRows, normalizedList);
+            if (lastTerm.schoolYear) setSchoolYear(lastTerm.schoolYear);
+            if (lastTerm.semester) setSemester(lastTerm.semester);
+          }
+        }
+
+        if (
+          Array.isArray(payload?.availableSemesters) &&
+          payload.availableSemesters.length > 0
+        ) {
+          setSemesterOptions(payload.availableSemesters);
+        }
 
         const publishedIds = new Set();
-        auditLogsData.forEach((log) => {
-          const parts = String(log.action_performed || '').split('|');
+        rawAuditLogs.forEach((log) => {
+          const parts = String(log?.action_performed || '').split('|');
           if (parts[0] === 'EVENT_PUBLISHED' && parts[1]) {
-            publishedIds.add(String(parts[1]));
+            publishedIds.add(String(parts[1]).trim());
           }
         });
 
         const today = new Date();
         today.setHours(0, 0, 0, 0);
 
-        const normalizedEvents = eventsData.map((ev) => {
-          const deptObj = Array.isArray(ev.departments)
+        const normalizedEvents = rawEvents.map((ev, index) => {
+          const deptObj = Array.isArray(ev?.departments)
             ? ev.departments[0]
-            : ev.departments;
-          const clearances = (
-            Array.isArray(ev.facility_clearances)
+            : ev?.departments;
+          const clearancesList = (
+            Array.isArray(ev?.facility_clearances)
               ? ev.facility_clearances
-              : ev.facility_clearances
-              ? [ev.facility_clearances]
-              : []
-          ).filter((c) => c.clearance_status !== 'Superseded');
+              : ev?.facility_clearances
+                ? [ev.facility_clearances]
+                : []
+          ).filter((c) => c?.clearance_status !== 'Superseded');
 
           const primaryFc =
-            clearances.find((c) =>
-              ['Approved', 'No Approval Required'].includes(c.clearance_status)
+            clearancesList.find((c) =>
+              ['Approved', 'No Approval Required'].includes(c?.clearance_status)
             ) ||
-            clearances[0] ||
+            clearancesList[0] ||
             null;
 
-          const rawStatus = String(ev.approval_status || 'Pending').trim();
+          const rawStatus = String(
+            ev?.approval_status || ev?.event_status || 'Pending'
+          ).trim();
+          const eventIdKey = String(ev?.event_id ?? index);
           const isPublished =
-            rawStatus === 'Published' || publishedIds.has(String(ev.event_id));
+            rawStatus === 'Published' || publishedIds.has(eventIdKey);
           const proposedEventDate =
             ev?.proposed_event_date ||
             ev?.event_date ||
@@ -279,13 +432,12 @@ export default function AdminOverview() {
             null;
           const resolvedEventDate =
             primaryFc?.event_date || proposedEventDate || null;
-          const anchorDate = resolvedEventDate || ev.created_at;
+          const anchorDate = resolvedEventDate || ev?.created_at || null;
 
           const eventDt = parseLocalDate(resolvedEventDate);
           const isPastEvent =
             isPublished && eventDt && eventDt.getTime() < today.getTime();
 
-          // Enforce 6-status lifecycle: Pending, Approved, Published, Completed, Rejected, Cancelled
           let displayStatus = rawStatus;
           if (rawStatus === 'Completed' || isPastEvent) {
             displayStatus = 'Completed';
@@ -298,7 +450,13 @@ export default function AdminOverview() {
 
           return {
             ...ev,
-            departmentName: deptObj?.department_name || 'Campus Organization',
+            event_id: ev?.event_id ?? eventIdKey,
+            title: ev?.title || 'Untitled Event',
+            approval_status: rawStatus,
+            departmentName:
+              deptObj?.department_name ||
+              deptObj?.department_code ||
+              'Campus Organization',
             proposedEventDate,
             eventDate: resolvedEventDate,
             anchorDate,
@@ -307,22 +465,28 @@ export default function AdminOverview() {
           };
         });
 
-        const normalizedClearances = clearancesData.map((fc) => {
-          const venueObj = Array.isArray(fc.venues) ? fc.venues[0] : fc.venues;
-          const evObj = Array.isArray(fc.events) ? fc.events[0] : fc.events;
+        const normalizedClearances = rawClearances.map((fc, index) => {
+          const venueObj = Array.isArray(fc?.venues)
+            ? fc.venues[0]
+            : fc?.venues;
+          const evObj = Array.isArray(fc?.events) ? fc.events[0] : fc?.events;
           const deptObj = Array.isArray(evObj?.departments)
             ? evObj.departments[0]
             : evObj?.departments;
 
           return {
             ...fc,
+            clearance_id: fc?.clearance_id ?? `fc-${index}`,
             venueName: venueObj?.venue_name || 'Campus Venue',
             eventTitle: evObj?.title || 'Department Event',
-            eventSchoolYear: evObj?.school_year || '',
-            eventSemester: evObj?.semester || '',
-            departmentName: deptObj?.department_name || 'Department',
-            timeRange: formatTimeRange(fc.start_time, fc.end_time),
-            displayStatus: String(fc.clearance_status || 'Pending').trim(),
+            eventSchoolYear: evObj?.school_year || fc?.school_year || '',
+            eventSemester: evObj?.semester || fc?.semester || '',
+            departmentName:
+              deptObj?.department_name ||
+              deptObj?.department_code ||
+              'Department',
+            timeRange: formatTimeRange(fc?.start_time, fc?.end_time),
+            displayStatus: String(fc?.clearance_status || 'Pending').trim(),
           };
         });
 
@@ -331,20 +495,22 @@ export default function AdminOverview() {
         setLastUpdatedAt(new Date());
       } catch (err) {
         console.error('Failed to load admin overview:', err);
+        setSyncError(
+          err instanceof Error ? err.message : 'Unable to sync overview data.'
+        );
       } finally {
         setLoading(false);
         setRefreshing(false);
       }
     },
-    [schoolYear, semester]
+    [schoolYear, semester, profile?.department_id]
   );
 
   useEffect(() => {
     if (!termsLoaded) return;
-    fetchAdminOverview(false);
+    fetchAdminOverview(false, true);
   }, [termsLoaded, fetchAdminOverview]);
 
-  // Semester-scoped Events & Facility Clearances
   const semesterEvents = useMemo(
     () =>
       allEvents.filter((ev) =>
@@ -379,18 +545,24 @@ export default function AdminOverview() {
     [allClearances, schoolYear, semester]
   );
 
-  // Derived KPI & Queue Counts aligned with clean status sets
   const pendingEventsList = useMemo(
-    () => semesterEvents.filter((ev) => ev.approval_status === 'Pending'),
+    () =>
+      semesterEvents.filter(
+        (ev) =>
+          String(ev.approval_status || '').trim().toLowerCase() === 'pending'
+      ),
     [semesterEvents]
   );
 
   const pendingFacilitiesList = useMemo(
-    () => semesterClearances.filter((fc) => fc.clearance_status === 'Pending'),
+    () =>
+      semesterClearances.filter(
+        (fc) =>
+          String(fc.clearance_status || '').trim().toLowerCase() === 'pending'
+      ),
     [semesterClearances]
   );
 
-  // Approved physical facility bookings scheduled over the next 7 days
   const upcomingApprovedBookings = useMemo(() => {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
@@ -399,7 +571,9 @@ export default function AdminOverview() {
 
     return allClearances
       .filter((fc) => {
-        if (fc.clearance_status !== 'Approved') return false;
+        if (String(fc.clearance_status || '').trim() !== 'Approved') {
+          return false;
+        }
         const dt = parseLocalDate(fc.event_date);
         if (!dt) return false;
         dt.setHours(0, 0, 0, 0);
@@ -418,7 +592,6 @@ export default function AdminOverview() {
   const totalPendingApprovals =
     pendingEventsList.length + pendingFacilitiesList.length;
 
-  // Dynamic Sidebar Navigation with Live Count Badges
   const navItemsWithCounts = useMemo(
     () =>
       ADMIN_NAV_ITEMS.map((item) => {
@@ -436,60 +609,77 @@ export default function AdminOverview() {
   const activeTermLabel = useMemo(() => {
     const syLabel = schoolYear
       ? formatDisplaySY(schoolYear)
-      : 'All School Years';
+      : 'All Academic Years';
     const semLabel = semester || 'All Semesters';
     return `${syLabel} · ${semLabel}`;
   }, [schoolYear, semester]);
 
   const syncedTimestampText = useMemo(() => {
-    if (!lastUpdatedAt) return 'Syncing...';
-    return lastUpdatedAt.toLocaleString('en-US', {
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-  }, [lastUpdatedAt]);
+    if (lastUpdatedAt) {
+      return lastUpdatedAt.toLocaleString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+    }
+    if (syncError) return 'Sync failed';
+    return loading || refreshing || !termsLoaded ? 'Syncing...' : 'Pending sync';
+  }, [lastUpdatedAt, syncError, loading, refreshing, termsLoaded]);
 
   const headerSelectors = (
-    <div className="flex items-center gap-4 lg:gap-5 flex-wrap">
-      <div>
-        <p className="text-[10px] font-medium text-gray-400 leading-none">
-          School Year
-        </p>
-        <select
-          value={schoolYear}
-          onChange={(e) => setSchoolYear(e.target.value)}
-          className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+    <div className="inline-flex items-center rounded-[18px] border border-[#DCE8E0] bg-[#F5F9F6] px-4 py-2 shadow-2xs">
+      <div className="pr-4">
+        <label
+          htmlFor="admin-overview-academic-year"
+          className="block text-[10px] font-semibold tracking-wider uppercase text-slate-400 leading-none"
         >
-          <option value="">All School Years</option>
-          {schoolYearOptions.map((sy) => (
-            <option key={sy} value={sy}>
-              {formatDisplaySY(sy)}
-            </option>
-          ))}
-        </select>
+          ACADEMIC YEAR
+        </label>
+        <div className="relative mt-1 flex items-center">
+          <select
+            id="admin-overview-academic-year"
+            value={schoolYear}
+            onChange={(e) => setSchoolYear(e.target.value)}
+            className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none"
+          >
+            <option value="">All Academic Years</option>
+            {schoolYearOptions.map((sy) => (
+              <option key={sy} value={sy}>
+                {formatDisplaySY(sy)}
+              </option>
+            ))}
+          </select>
+          <ChevronDown className="w-3.5 h-3.5 text-slate-800 pointer-events-none -ml-4 shrink-0" />
+        </div>
       </div>
 
-      <div className="h-6 w-px bg-gray-200" />
+      <div className="h-7 w-px bg-[#D7E4DC]" />
 
-      <div>
-        <p className="text-[10px] font-medium text-gray-400 leading-none">
-          Semester
-        </p>
-        <select
-          value={semester}
-          onChange={(e) => setSemester(e.target.value)}
-          className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+      <div className="pl-4">
+        <label
+          htmlFor="admin-overview-semester"
+          className="block text-[10px] font-semibold tracking-wider uppercase text-slate-400 leading-none"
         >
-          <option value="">All Semesters</option>
-          {semesterOptions.map((sem) => (
-            <option key={sem} value={sem}>
-              {sem}
-            </option>
-          ))}
-        </select>
+          SEMESTER
+        </label>
+        <div className="relative mt-1 flex items-center">
+          <select
+            id="admin-overview-semester"
+            value={semester}
+            onChange={(e) => setSemester(e.target.value)}
+            className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none"
+          >
+            <option value="">All Semesters</option>
+            {semesterOptions.map((sem) => (
+              <option key={sem} value={sem}>
+                {sem}
+              </option>
+            ))}
+          </select>
+          <ChevronDown className="w-3.5 h-3.5 text-slate-800 pointer-events-none -ml-4 shrink-0" />
+        </div>
       </div>
     </div>
   );
@@ -510,7 +700,26 @@ export default function AdminOverview() {
       }}
     >
       <div className="space-y-6">
-        {/* INSTITUTIONAL BANNER HEADER (Aligned with AdminReports) */}
+        {syncError && (
+          <div
+            role="alert"
+            className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-700 flex items-center justify-between gap-3"
+          >
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 text-red-600" />
+              <span>{syncError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => fetchAdminOverview(true, false)}
+              className="underline font-semibold hover:text-red-900 shrink-0 cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
+        {/* INSTITUTIONAL BANNER HEADER */}
         <div className="rounded-2xl border border-[#C5D9CE] bg-[#F7FAF8] p-5 sm:p-6 shadow-2xs">
           <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4 border-b border-[#DCE8E0] pb-4">
             <div>
@@ -532,7 +741,7 @@ export default function AdminOverview() {
             <div className="flex flex-wrap items-center gap-2.5 shrink-0">
               <button
                 type="button"
-                onClick={() => fetchAdminOverview(true)}
+                onClick={() => fetchAdminOverview(true, false)}
                 disabled={loading || refreshing}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-gray-200 bg-white hover:bg-[#F2F7F4] hover:border-[#C6DFCF] hover:text-[#1D4B2C] text-xs font-semibold text-gray-700 transition-colors disabled:opacity-50 cursor-pointer"
               >
@@ -592,14 +801,18 @@ export default function AdminOverview() {
               <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
                 Last Synced
               </p>
-              <p className="font-semibold text-gray-700 mt-0.5 tabular-nums">
+              <p
+                className={`font-semibold mt-0.5 tabular-nums ${
+                  syncError ? 'text-red-700' : 'text-gray-700'
+                }`}
+              >
                 {syncedTimestampText}
               </p>
             </div>
           </div>
         </div>
 
-        {/* 4-CARD KPI SUMMARY STRIP (Aligned with AdminReports) */}
+        {/* 4-CARD KPI SUMMARY STRIP */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <button
             type="button"
@@ -686,7 +899,7 @@ export default function AdminOverview() {
           </button>
         </div>
 
-        {/* MIDDLE ROW: EVENTS NEEDING REVIEW (Card & Sage Table aligned with AdminReports) */}
+        {/* MIDDLE ROW: EVENTS NEEDING REVIEW */}
         <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-5">
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-gray-100 pb-4">
             <div>
@@ -811,7 +1024,6 @@ export default function AdminOverview() {
 
         {/* BOTTOM ROW: FACILITY REQUESTS REVIEW (8 cols) + APPROVED SCHEDULE (4 cols) */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          {/* Left: Facility Requests Review */}
           <section className="lg:col-span-8 rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-5 flex flex-col justify-between">
             <div className="space-y-5">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-gray-100 pb-4">
@@ -932,7 +1144,6 @@ export default function AdminOverview() {
             </div>
           </section>
 
-          {/* Right: Approved Facility Schedule (Next 7 Days) */}
           <section className="lg:col-span-4 rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs flex flex-col justify-between">
             <div>
               <div className="flex items-start justify-between gap-2 pb-4 border-b border-gray-100">

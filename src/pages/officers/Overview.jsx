@@ -93,48 +93,55 @@ function deriveSchoolYearFromDate(dateInput) {
   return month >= 8 ? `${year}-${year + 1}` : `${year - 1}-${year}`;
 }
 
-/**
- * Extracts existing school_year strings from database academic_years rows / lists.
- */
-function extractExistingDbSchoolYears(termPayload = {}) {
-  const fromRows = Array.isArray(termPayload?.academicYears)
-    ? termPayload.academicYears
-        .map((row) => normalizeSchoolYear(row?.school_year))
-        .filter(Boolean)
-    : [];
-
-  if (fromRows.length > 0) {
-    return Array.from(new Set(fromRows)).sort((a, b) =>
-      b.localeCompare(a, undefined, { numeric: true })
-    );
-  }
-
-  const fromList = Array.isArray(termPayload?.schoolYears)
-    ? termPayload.schoolYears.map(normalizeSchoolYear).filter(Boolean)
-    : Array.isArray(termPayload?.availableSchoolYears)
-      ? termPayload.availableSchoolYears.map(normalizeSchoolYear).filter(Boolean)
-      : [];
-
-  return Array.from(new Set(fromList)).sort((a, b) =>
-    b.localeCompare(a, undefined, { numeric: true })
-  );
+function getNumericAcademicYearId(row) {
+  if (!row || typeof row !== 'object') return -Infinity;
+  const rawId = row.academic_year_id ?? row.id ?? row.academicYearId;
+  const num = Number(rawId);
+  return Number.isFinite(num) ? num : -Infinity;
 }
 
 /**
- * Resolves the assigned officer's school year from profile fields or created_at (Aug–Jul rule).
+ * Extracts only the academic_years rows from the payload.
  */
-function resolveAssignedOfficerSchoolYear(profile) {
-  if (!profile || typeof profile !== 'object') return '';
-  const explicit = normalizeSchoolYear(
-    profile.school_year ??
-      profile.schoolYear ??
-      profile.academic_year ??
-      profile.assigned_school_year ??
-      profile.officer_school_year ??
-      ''
+function extractAcademicYearRows(termPayload = {}) {
+  const rawList = Array.isArray(termPayload?.academicYears)
+    ? termPayload.academicYears
+    : Array.isArray(termPayload?.academic_years)
+      ? termPayload.academic_years
+      : [];
+
+  return rawList.filter((row) => row && typeof row === 'object');
+}
+
+/**
+ * Finds the last row in academic_years by highest numeric ID (falling back to the last array element).
+ */
+function pickLastAcademicYearRow(ayRows = []) {
+  if (!Array.isArray(ayRows) || ayRows.length === 0) return null;
+  const hasNumericIds = ayRows.some(
+    (row) => getNumericAcademicYearId(row) !== -Infinity
   );
-  if (explicit) return explicit;
-  return deriveSchoolYearFromDate(profile.created_at ?? profile.createdAt ?? '');
+  if (hasNumericIds) {
+    return ayRows.reduce((best, current) =>
+      getNumericAcademicYearId(current) >= getNumericAcademicYearId(best)
+        ? current
+        : best
+    );
+  }
+  return ayRows[ayRows.length - 1];
+}
+
+/**
+ * Extracts existing school_year strings strictly from academic_years rows.
+ */
+function extractDbSchoolYearsFromRows(ayRows = []) {
+  return Array.from(
+    new Set(
+      (Array.isArray(ayRows) ? ayRows : [])
+        .map((row) => normalizeSchoolYear(row?.school_year ?? row?.schoolYear))
+        .filter(Boolean)
+    )
+  ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
 }
 
 function resolveSemesterFromRecord(rowSem, dateStr) {
@@ -178,10 +185,6 @@ function matchesAcademicTerm(
   return true;
 }
 
-/**
- * Classifies an event row using `events.event_status` ('Unpublished' | 'Published' | 'Completed' | 'Cancelled')
- * and `facility_clearances.clearance_status` ('Pending' | 'Approved' | 'Rejected' | 'Superseded').
- */
 function classifyEventRequestBucket(ev) {
   const statusLower = String(ev?.event_status || '')
     .trim()
@@ -190,7 +193,7 @@ function classifyEventRequestBucket(ev) {
   if (statusLower === 'cancelled') {
     return null;
   }
-  if (ev?.hasRejectedClearance) {
+  if (statusLower === 'unpublished' && ev?.hasRejectedClearance) {
     return 'rejected';
   }
   if (statusLower === 'unpublished' || ev?.hasPendingClearance) {
@@ -202,9 +205,6 @@ function classifyEventRequestBucket(ev) {
   return null;
 }
 
-/**
- * Classifies `facility_clearances` rows into 'pending' | 'approved' | 'rejected' | null.
- */
 function classifyFacilityRequestBucket(fc) {
   const statusLower = String(fc?.clearance_status || '')
     .trim()
@@ -239,23 +239,13 @@ export default function Overview() {
     [profile]
   );
 
-  const assignedOfficerSY = useMemo(
-    () => resolveAssignedOfficerSchoolYear(profile),
-    [profile]
-  );
-
   const userSelectedSYRef = useRef(false);
   const userSelectedSemRef = useRef(false);
   const requestsSectionRef = useRef(null);
 
-  const [schoolYear, setSchoolYear] = useState(() =>
-    resolveAssignedOfficerSchoolYear(profile)
-  );
+  const [schoolYear, setSchoolYear] = useState('');
   const [semester, setSemester] = useState('');
-  const [activeAcademicYear, setActiveAcademicYear] = useState('');
-  const [isCurrentSchoolYearActive, setIsCurrentSchoolYearActive] =
-    useState(false);
-  const [activeTermSemester, setActiveTermSemester] = useState('');
+  const [lastAcademicYearRow, setLastAcademicYearRow] = useState(null);
   const [schoolYearOptions, setSchoolYearOptions] = useState([]);
   const [semesterOptions, setSemesterOptions] = useState(DEFAULT_SEMESTERS);
   const [termsLoaded, setTermsLoaded] = useState(false);
@@ -266,17 +256,28 @@ export default function Overview() {
   const [loading, setLoading] = useState(true);
 
   const [requestViewMode, setRequestViewMode] = useState('events');
-  const [requestTab, setRequestTab] = useState('all'); // 'all' | 'pending' | 'approved' | 'rejected'
-  const [facilityTab, setFacilityTab] = useState('all'); // 'all' | 'pending' | 'approved' | 'rejected'
+  const [requestTab, setRequestTab] = useState('all');
+  const [facilityTab, setFacilityTab] = useState('all');
   const [requestSearch, setRequestSearch] = useState('');
   const [selectedScheduleMonth, setSelectedScheduleMonth] = useState('');
 
-  // Keep initial schoolYear synced if profile hydrates after mount
-  useEffect(() => {
-    if (assignedOfficerSY && !userSelectedSYRef.current) {
-      setSchoolYear((prev) => prev || assignedOfficerSY);
-    }
-  }, [assignedOfficerSY]);
+  const lastRowSY = useMemo(
+    () =>
+      normalizeSchoolYear(
+        lastAcademicYearRow?.school_year ?? lastAcademicYearRow?.schoolYear ?? ''
+      ),
+    [lastAcademicYearRow]
+  );
+
+  const lastRowSemester = useMemo(
+    () =>
+      normalizeSemesterLabel(
+        lastAcademicYearRow?.active_semester ??
+          lastAcademicYearRow?.semester ??
+          ''
+      ),
+    [lastAcademicYearRow]
+  );
 
   const handleSchoolYearChange = useCallback((val) => {
     userSelectedSYRef.current = true;
@@ -295,20 +296,15 @@ export default function Overview() {
   }, []);
 
   const handleResetTermScope = useCallback(() => {
-    userSelectedSemRef.current = true;
-    if (assignedOfficerSY) {
-      setSchoolYear(assignedOfficerSY);
-    } else if (activeAcademicYear) {
-      setSchoolYear(activeAcademicYear);
-    } else if (schoolYearOptions[0]) {
-      setSchoolYear(schoolYearOptions[0]);
-    }
-    setSemester('');
+    userSelectedSYRef.current = false;
+    userSelectedSemRef.current = false;
+    setSchoolYear(lastRowSY || '');
+    setSemester(lastRowSemester || '');
     setRequestTab('all');
     setFacilityTab('all');
     setRequestSearch('');
     setSelectedScheduleMonth('');
-  }, [assignedOfficerSY, schoolYearOptions, activeAcademicYear]);
+  }, [lastRowSY, lastRowSemester]);
 
   useEffect(() => {
     let active = true;
@@ -318,118 +314,62 @@ export default function Overview() {
         const res = await callProxy('getAcademicTerms', {
           departmentId,
           department_id: departmentId,
-          schoolYear: assignedOfficerSY || undefined,
-          school_year: assignedOfficerSY || undefined,
+          includeAllAcademicYears: true,
         });
         const termData = res?.data || res || {};
-        const dbYears = extractExistingDbSchoolYears(termData);
+        const ayRows = extractAcademicYearRows(termData);
+        const lastRow = pickLastAcademicYearRow(ayRows);
+        const dbYears = extractDbSchoolYearsFromRows(ayRows);
 
-        const activeYearObj = Array.isArray(termData.activeAcademicYear)
-          ? termData.activeAcademicYear[0]
-          : termData.activeAcademicYear &&
-              typeof termData.activeAcademicYear === 'object'
-            ? termData.activeAcademicYear
-            : Array.isArray(termData.academicYears)
-              ? termData.academicYears.find((r) => Boolean(r?.is_active)) || null
-              : null;
-
-        const isDeactivated =
-          termData?.termDeactivated === true ||
-          termData?.hasActiveTerm === false ||
-          Boolean(activeYearObj?.closed_at);
-
-        const resolvedActiveSY = isDeactivated
-          ? ''
-          : normalizeSchoolYear(
-              termData.activeSchoolYear ||
-                termData.active_school_year ||
-                (typeof termData.activeAcademicYear === 'string'
-                  ? termData.activeAcademicYear
-                  : activeYearObj?.school_year) ||
-                ''
-            );
-
-        const verifiedActiveSY =
-          resolvedActiveSY &&
-          (dbYears.length === 0 || dbYears.includes(resolvedActiveSY))
-            ? resolvedActiveSY
-            : '';
-
-        const rowIsActive =
-          Boolean(verifiedActiveSY) &&
-          !isDeactivated &&
-          (activeYearObj?.is_active === true ||
-            termData?.isActive === true ||
-            termData?.is_active === true ||
-            termData?.hasActiveTerm === true);
-
-        const rawOfficerSY = normalizeSchoolYear(
-          assignedOfficerSY ||
-            termData.officerSchoolYear ||
-            termData.officer_school_year ||
-            ''
+        const resolvedLastSY = normalizeSchoolYear(
+          lastRow?.school_year ?? lastRow?.schoolYear ?? ''
+        );
+        const resolvedLastSem = normalizeSemesterLabel(
+          lastRow?.active_semester ?? lastRow?.semester ?? ''
         );
 
         const sems = Array.isArray(termData.semesters)
           ? termData.semesters.map(normalizeSemesterLabel).filter(Boolean)
           : [];
 
-        const resolvedActiveSem = normalizeSemesterLabel(
-          termData.activeSemester ||
-            termData.active_semester ||
-            activeYearObj?.active_semester ||
-            ''
-        );
-
         if (!active) return;
 
-        setActiveAcademicYear(verifiedActiveSY);
-        setIsCurrentSchoolYearActive(rowIsActive);
-        if (resolvedActiveSem) setActiveTermSemester(resolvedActiveSem);
-
-        const allAvailableYears = Array.from(
-          new Set([
-            ...(rawOfficerSY ? [rawOfficerSY] : []),
-            ...dbYears,
-            ...(verifiedActiveSY ? [verifiedActiveSY] : []),
-          ])
-        ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-
-        const scopedOptions = rawOfficerSY
-          ? [rawOfficerSY]
-          : allAvailableYears;
-        setSchoolYearOptions(scopedOptions);
+        setLastAcademicYearRow(lastRow);
+        setSchoolYearOptions(dbYears);
 
         if (sems.length > 0) {
           setSemesterOptions(
-            Array.from(new Set([...DEFAULT_SEMESTERS, ...sems]))
+            Array.from(
+              new Set([
+                ...DEFAULT_SEMESTERS,
+                ...sems,
+                ...(resolvedLastSem ? [resolvedLastSem] : []),
+              ])
+            )
+          );
+        } else if (resolvedLastSem) {
+          setSemesterOptions(
+            Array.from(new Set([...DEFAULT_SEMESTERS, resolvedLastSem]))
           );
         }
 
-        if (rawOfficerSY) {
-          setSchoolYear(rawOfficerSY);
-        } else if (!userSelectedSYRef.current) {
-          setSchoolYear(verifiedActiveSY || allAvailableYears[0] || '');
+        if (!userSelectedSYRef.current) {
+          setSchoolYear(resolvedLastSY || '');
         } else {
           setSchoolYear((prev) =>
-            prev && allAvailableYears.includes(prev)
-              ? prev
-              : verifiedActiveSY || allAvailableYears[0] || ''
+            prev && dbYears.includes(prev) ? prev : resolvedLastSY || ''
           );
         }
 
-        if (!userSelectedSemRef.current && resolvedActiveSem) {
-          setSemester(resolvedActiveSem);
+        if (!userSelectedSemRef.current) {
+          setSemester(resolvedLastSem || '');
         }
       } catch {
         if (!active) return;
-        setActiveAcademicYear('');
-        setIsCurrentSchoolYearActive(false);
-        const fallbackYears = assignedOfficerSY ? [assignedOfficerSY] : [];
-        setSchoolYearOptions(fallbackYears);
-        if (assignedOfficerSY && !userSelectedSYRef.current) {
-          setSchoolYear(assignedOfficerSY);
-        }
+        setLastAcademicYearRow(null);
+        setSchoolYearOptions([]);
+        if (!userSelectedSYRef.current) setSchoolYear('');
+        if (!userSelectedSemRef.current) setSemester('');
       } finally {
         if (active) setTermsLoaded(true);
       }
@@ -439,7 +379,7 @@ export default function Overview() {
     return () => {
       active = false;
     };
-  }, [departmentId, assignedOfficerSY]);
+  }, [departmentId]);
 
   const fetchDashboardData = useCallback(async () => {
     if (!departmentId) {
@@ -449,7 +389,7 @@ export default function Overview() {
     setLoading(true);
 
     try {
-      const targetSY = normalizeSchoolYear(schoolYear || assignedOfficerSY);
+      const targetSY = normalizeSchoolYear(schoolYear);
       const targetSem = normalizeSemesterLabel(semester);
 
       const payload = await callProxy('getOfficerOverviewDashboard', {
@@ -461,68 +401,26 @@ export default function Overview() {
       });
 
       const data = payload?.data || payload || {};
-      const dbYears = extractExistingDbSchoolYears(data);
+      const ayRows = extractAcademicYearRows(data);
 
-      const serverActiveYearObj = Array.isArray(data?.activeAcademicYear)
-        ? data.activeAcademicYear[0]
-        : data?.activeAcademicYear &&
-            typeof data?.activeAcademicYear === 'object'
-          ? data.activeAcademicYear
-          : Array.isArray(data?.academicYears)
-            ? data.academicYears.find((r) => Boolean(r?.is_active)) || null
-            : null;
+      if (ayRows.length > 0) {
+        const lastRow = pickLastAcademicYearRow(ayRows);
+        const dbYears = extractDbSchoolYearsFromRows(ayRows);
+        const resolvedLastSY = normalizeSchoolYear(
+          lastRow?.school_year ?? lastRow?.schoolYear ?? ''
+        );
+        const resolvedLastSem = normalizeSemesterLabel(
+          lastRow?.active_semester ?? lastRow?.semester ?? ''
+        );
 
-      const serverDeactivated =
-        data?.termDeactivated === true ||
-        data?.hasActiveTerm === false ||
-        Boolean(serverActiveYearObj?.closed_at);
-
-      const serverActiveSY = normalizeSchoolYear(
-        data?.activeSchoolYear ||
-          data?.active_school_year ||
-          (typeof data?.activeAcademicYear === 'string'
-            ? data.activeAcademicYear
-            : serverActiveYearObj?.school_year) ||
-          ''
-      );
-
-      if (serverDeactivated) {
-        setActiveAcademicYear('');
-        setIsCurrentSchoolYearActive(false);
-      } else if (serverActiveSY) {
-        const confirmedActive =
-          serverActiveYearObj?.is_active === true ||
-          data?.isActive === true ||
-          data?.is_active === true ||
-          data?.hasActiveTerm === true;
-        setActiveAcademicYear(serverActiveSY);
-        setIsCurrentSchoolYearActive(Boolean(confirmedActive));
-      }
-
-      const serverActiveSem = normalizeSemesterLabel(
-        data?.activeSemester ||
-          data?.active_semester ||
-          serverActiveYearObj?.active_semester ||
-          ''
-      );
-      if (serverActiveSem) setActiveTermSemester(serverActiveSem);
-
-      const rawOfficerSY = normalizeSchoolYear(
-        assignedOfficerSY ||
-          data?.officerSchoolYear ||
-          data?.officer_school_year ||
-          ''
-      );
-
-      if (rawOfficerSY) {
-        setSchoolYearOptions([rawOfficerSY]);
-        if (schoolYear !== rawOfficerSY) {
-          setSchoolYear(rawOfficerSY);
-        }
-      } else if (dbYears.length > 0) {
+        setLastAcademicYearRow(lastRow);
         setSchoolYearOptions(dbYears);
-        if (targetSY && !dbYears.includes(targetSY)) {
-          setSchoolYear(serverActiveSY || dbYears[0] || '');
+
+        if (!userSelectedSYRef.current && resolvedLastSY) {
+          setSchoolYear(resolvedLastSY);
+        }
+        if (!userSelectedSemRef.current && resolvedLastSem) {
+          setSemester(resolvedLastSem);
         }
       }
 
@@ -575,17 +473,20 @@ export default function Overview() {
         );
       });
 
-      const validCount = termEntries.filter((entry) => {
+      const uniqueStudentIds = new Set();
+      termEntries.forEach((entry) => {
         const idNorm = String(entry?.dwcc_id_number || '')
           .trim()
           .toLowerCase();
-        return (
+        if (
           idNorm &&
           !excludedIds.has(idNorm) &&
           String(entry?.verification_status || '').toLowerCase() !== 'inactive'
-        );
-      }).length;
-      setTotalStudents(validCount);
+        ) {
+          uniqueStudentIds.add(idNorm);
+        }
+      });
+      setTotalStudents(uniqueStudentIds.size);
 
       const rawEvents = Array.isArray(data?.events) ? data.events : [];
       const collectedClearances = [];
@@ -616,7 +517,7 @@ export default function Overview() {
             (c) =>
               String(c?.clearance_status || '').toLowerCase() === 'approved'
           ) ||
-          clearances[0] ||
+          clearances[clearances.length - 1] ||
           null;
         const venueObj = Array.isArray(primaryFc?.venues)
           ? primaryFc.venues[0]
@@ -638,6 +539,7 @@ export default function Overview() {
             eventId: ev.event_id,
             eventTitle: ev.title,
             eventCode: displayCode,
+            eventStatus: ev.event_status,
             venueName: fcVenueObj?.venue_name || 'Facility TBA',
             schoolYear: ev.school_year ?? '',
             semester: ev.semester ?? '',
@@ -686,7 +588,7 @@ export default function Overview() {
           String(ev?.event_status || '').trim() === 'Unpublished' &&
           !hasPendingClearance &&
           !hasRejectedClearance &&
-          (hasApprovedClearance || modalityLower === 'online');
+          hasApprovedClearance;
 
         const rawStatus = String(ev?.event_status || 'Unpublished').trim();
         const displayStatus =
@@ -731,16 +633,18 @@ export default function Overview() {
         new Map(
           collectedClearances.map((item) => [String(item.clearanceKey), item])
         ).values()
-      ).filter((fc) =>
-        matchesAcademicTerm(
-          {
-            schoolYear: fc.schoolYear,
-            semester: fc.semester,
-            dateStr: fc.effectiveDate,
-          },
-          targetSY,
-          targetSem
-        )
+      ).filter(
+        (fc) =>
+          String(fc?.eventStatus || '').trim().toLowerCase() !== 'cancelled' &&
+          matchesAcademicTerm(
+            {
+              schoolYear: fc.schoolYear,
+              semester: fc.semester,
+              dateStr: fc.effectiveDate,
+            },
+            targetSY,
+            targetSem
+          )
       );
 
       setEvents(termEvents);
@@ -752,7 +656,7 @@ export default function Overview() {
     } finally {
       setLoading(false);
     }
-  }, [departmentId, assignedOfficerSY, schoolYear, semester]);
+  }, [departmentId, schoolYear, semester]);
 
   useEffect(() => {
     if (!termsLoaded) return;
@@ -774,12 +678,12 @@ export default function Overview() {
     return Array.from(
       new Set([
         ...DEFAULT_SEMESTERS,
-        ...(activeTermSemester ? [activeTermSemester] : []),
+        ...(lastRowSemester ? [lastRowSemester] : []),
         ...semesterOptions,
         ...derivedFromEvents,
       ])
     );
-  }, [semesterOptions, events, activeTermSemester]);
+  }, [semesterOptions, events, lastRowSemester]);
 
   const eventRequestBuckets = useMemo(() => {
     const pending = [];
@@ -832,24 +736,35 @@ export default function Overview() {
   const storedFacilityRequests = facilityRequestBuckets.storedRequests;
 
   const kpiCounts = useMemo(() => {
-    const pendingTotal =
-      pendingEvents.length + pendingFacilityRequests.length;
-    const rejectedTotal =
-      rejectedEventRequests.length + rejectedFacilityRequests.length;
+    const pendingFacilityEventIds = new Set(
+      pendingFacilityRequests.map((fc) => String(fc.eventId))
+    );
+    const standalonePendingEvents = pendingEvents.filter(
+      (ev) => !pendingFacilityEventIds.has(String(ev.event_id))
+    );
+
+    const rejectedFacilityEventIds = new Set(
+      rejectedFacilityRequests.map((fc) => String(fc.eventId))
+    );
+    const standaloneRejectedEvents = rejectedEventRequests.filter(
+      (ev) => !rejectedFacilityEventIds.has(String(ev.event_id))
+    );
 
     return {
-      pendingTotal,
+      pendingTotal:
+        standalonePendingEvents.length + pendingFacilityRequests.length,
       pendingEventsCount: pendingEvents.length,
       pendingFacilityCount: pendingFacilityRequests.length,
-      rejectedTotal,
+      rejectedTotal:
+        standaloneRejectedEvents.length + rejectedFacilityRequests.length,
       rejectedEventsCount: rejectedEventRequests.length,
       rejectedFacilityCount: rejectedFacilityRequests.length,
     };
   }, [
-    pendingEvents.length,
-    pendingFacilityRequests.length,
-    rejectedEventRequests.length,
-    rejectedFacilityRequests.length,
+    pendingEvents,
+    pendingFacilityRequests,
+    rejectedEventRequests,
+    rejectedFacilityRequests,
   ]);
 
   const readyToPublishEvents = useMemo(
@@ -859,11 +774,17 @@ export default function Overview() {
 
   const upcomingEvents = useMemo(
     () =>
-      events.filter((e) =>
-        ['Published', 'Completed'].includes(
-          String(e.event_status || '').trim()
-        )
+      events.filter(
+        (e) => String(e.event_status || '').trim() === 'Published'
       ),
+    [events]
+  );
+
+  const completedEventsCount = useMemo(
+    () =>
+      events.filter(
+        (e) => String(e.event_status || '').trim() === 'Completed'
+      ).length,
     [events]
   );
 
@@ -935,16 +856,14 @@ export default function Overview() {
 
   const displayedSY = useMemo(() => {
     const cleanSelected = normalizeSchoolYear(schoolYear);
-    if (cleanSelected && combinedSchoolYearOptions.includes(cleanSelected)) {
-      return cleanSelected;
-    }
-    return (
-      assignedOfficerSY ||
-      combinedSchoolYearOptions[0] ||
-      cleanSelected ||
-      ''
-    );
-  }, [schoolYear, assignedOfficerSY, combinedSchoolYearOptions]);
+    if (cleanSelected) return cleanSelected;
+    if (lastRowSY) return lastRowSY;
+    return combinedSchoolYearOptions[0] || '';
+  }, [schoolYear, lastRowSY, combinedSchoolYearOptions]);
+
+  const isLastRowActive = Boolean(
+    lastAcademicYearRow && lastAcademicYearRow.is_active === true
+  );
 
   const activeScopeSummary = useMemo(() => {
     const parts = [];
@@ -957,7 +876,7 @@ export default function Overview() {
       parts.push('Full Academic Year');
     }
     if (parts.length > 0) return parts.join(' · ');
-    return 'Assigned Academic Year';
+    return 'No Academic Year';
   }, [displayedSY, semester]);
 
   const eventFilterTabs = useMemo(
@@ -1196,13 +1115,11 @@ export default function Overview() {
             <span>
               {displayedSY ? formatDisplaySY(displayedSY) : 'No Academic Year'}
             </span>
-            {isCurrentSchoolYearActive &&
-              displayedSY &&
-              displayedSY === activeAcademicYear && (
-                <span className="text-[10px] font-semibold text-[#1D4B2C]">
-                  (Active)
-                </span>
-              )}
+            {isLastRowActive && displayedSY && displayedSY === lastRowSY && (
+              <span className="text-[10px] font-semibold text-[#1D4B2C]">
+                (Active)
+              </span>
+            )}
           </div>
         )}
       </div>
@@ -1355,8 +1272,10 @@ export default function Overview() {
               <p className="text-2xl sm:text-[26px] font-bold text-gray-900 tracking-tight tabular-nums">
                 {loading ? '—' : upcomingEvents.length.toLocaleString()}
               </p>
-              <p className="text-[11px] text-sky-700/90 font-medium mt-1">
-                {readyToPublishEvents.length} ready to publish
+              <p className="text-[11px] text-sky-700/90 font-medium mt-1 tabular-nums">
+                {loading
+                  ? 'Published & completed'
+                  : `${readyToPublishEvents.length} ready to publish · ${completedEventsCount} completed`}
               </p>
             </div>
           </div>

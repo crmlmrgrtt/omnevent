@@ -20,8 +20,6 @@ import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 import { ADVISER_NAV_ITEMS } from './Overview';
 
-const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
-const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
 const DEFAULT_SEMESTER_OPTIONS = ['1st Semester', '2nd Semester'];
 
 const EMPTY_SUMMARY = {
@@ -42,7 +40,15 @@ function isSummerSemester(sem) {
 
 function sanitizeSemester(sem) {
   const clean = String(sem || '').trim();
-  return isSummerSemester(clean) ? '' : clean;
+  if (!clean || isSummerSemester(clean)) return '';
+  const lower = clean.toLowerCase();
+  if (lower === '1st' || lower === '1st sem' || lower === '1st semester') {
+    return '1st Semester';
+  }
+  if (lower === '2nd' || lower === '2nd sem' || lower === '2nd semester') {
+    return '2nd Semester';
+  }
+  return clean;
 }
 
 const normalizeSchoolYear = (sy) =>
@@ -54,33 +60,72 @@ const normalizeSchoolYear = (sy) =>
 const formatDisplaySchoolYear = (sy) => {
   const clean = normalizeSchoolYear(sy);
   const match = clean.match(/^(\d{4})-(\d{4})$/);
-  return match ? `${match[1]} – ${match[2]}` : clean || 'All School Years';
+  return match ? `${match[1]} – ${match[2]}` : clean || 'All Academic Years';
 };
 
-function readSharedSchoolYears() {
-  try {
-    const years = new Set();
-    const rawList = localStorage.getItem(SHARED_SY_STORAGE_KEY);
-    if (rawList) {
-      const parsed = JSON.parse(rawList);
-      if (Array.isArray(parsed)) {
-        parsed.forEach((y) => {
-          const norm = normalizeSchoolYear(y);
-          if (norm) years.add(norm);
-        });
-      }
-    }
-    const activeSY = normalizeSchoolYear(
-      localStorage.getItem(SHARED_ACTIVE_SY_KEY) || ''
-    );
-    if (activeSY) years.add(activeSY);
+function compareAcademicYearsDesc(a, b) {
+  return String(b || '').localeCompare(String(a || ''), undefined, {
+    numeric: true,
+  });
+}
 
-    return Array.from(years).sort((a, b) =>
-      b.localeCompare(a, undefined, { numeric: true })
-    );
-  } catch {
-    return [];
+function extractAcademicYearRowsFromDatabase(sourceObj = {}) {
+  if (!sourceObj || typeof sourceObj !== 'object') return [];
+  const rawRows = Array.isArray(sourceObj.academic_years)
+    ? sourceObj.academic_years
+    : Array.isArray(sourceObj.academicYears)
+      ? sourceObj.academicYears
+      : [];
+
+  return rawRows.filter(
+    (row) => row && typeof row === 'object' && Boolean(row.school_year)
+  );
+}
+
+function getNumericAcademicYearId(row) {
+  if (!row || typeof row !== 'object') return null;
+  const num = Number(row.academic_year_id);
+  return Number.isFinite(num) ? num : null;
+}
+
+function sortAcademicYearRowsByInsertionOrder(rows = []) {
+  return [...rows].sort((a, b) => {
+    const idA = getNumericAcademicYearId(a);
+    const idB = getNumericAcademicYearId(b);
+    if (idA !== null && idB !== null && idA !== idB) {
+      return idA - idB;
+    }
+    const createdA = a?.created_at ? new Date(a.created_at).getTime() : 0;
+    const createdB = b?.created_at ? new Date(b.created_at).getTime() : 0;
+    return createdA - createdB;
+  });
+}
+
+function getLastAcademicYearRow(rows = []) {
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  const ordered = sortAcademicYearRowsByInsertionOrder(rows);
+  return ordered[ordered.length - 1] || null;
+}
+
+function extractSchoolYearsFromRows(rows = []) {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  const years = rows
+    .map((row) => normalizeSchoolYear(row?.school_year || ''))
+    .filter(Boolean);
+
+  return Array.from(new Set(years)).sort(compareAcademicYearsDesc);
+}
+
+function pickLastAcademicYearAndSemester(rows = []) {
+  const lastRow = getLastAcademicYearRow(rows);
+  if (!lastRow) {
+    return { schoolYear: '', semester: '' };
   }
+
+  return {
+    schoolYear: normalizeSchoolYear(lastRow.school_year || ''),
+    semester: sanitizeSemester(lastRow.active_semester || ''),
+  };
 }
 
 function getEventDateValue(ev) {
@@ -112,6 +157,14 @@ function getSchoolYearFromDate(dateStr) {
   return month >= 8 ? `${year}-${year + 1}` : `${year - 1}-${year}`;
 }
 
+function resolveEventSchoolYear(ev) {
+  const explicitSY = normalizeSchoolYear(
+    ev?.school_year ?? ev?.schoolYear ?? ev?.academic_year ?? ''
+  );
+  if (explicitSY) return explicitSY;
+  return getSchoolYearFromDate(getEventDateValue(ev));
+}
+
 function resolveEventSemester(ev) {
   const explicit = sanitizeSemester(
     ev?.semester ?? ev?.term ?? ev?.active_semester ?? ''
@@ -121,37 +174,35 @@ function resolveEventSemester(ev) {
   const dateStr = getEventDateValue(ev);
   if (!dateStr) return '';
   const match = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (match) {
-    const month = Number(match[2]);
-    if (month >= 8 && month <= 12) return '1st Semester';
-    if (month >= 1 && month <= 5) return '2nd Semester';
-    return '';
-  }
-  const dt = new Date(dateStr);
-  if (Number.isNaN(dt.getTime())) return '';
-  const month = dt.getMonth() + 1;
+  const month = match
+    ? Number(match[2])
+    : (() => {
+        const dt = new Date(dateStr);
+        return Number.isNaN(dt.getTime()) ? 0 : dt.getMonth() + 1;
+      })();
+
   if (month >= 8 && month <= 12) return '1st Semester';
   if (month >= 1 && month <= 5) return '2nd Semester';
   return '';
 }
 
 function matchesEventTerm(ev, targetSY, targetSem) {
-  if (!ev || typeof ev !== 'object') return true;
+  if (!ev || typeof ev !== 'object') return false;
+  if (isSummerSemester(ev?.semester ?? ev?.term)) return false;
 
-  if (targetSY) {
-    const explicitSY = normalizeSchoolYear(
-      ev.school_year ?? ev.schoolYear ?? ev.academic_year ?? ''
-    );
-    const derivedSY = getSchoolYearFromDate(getEventDateValue(ev));
-    const resolvedSY = explicitSY || derivedSY;
-    if (resolvedSY && resolvedSY !== targetSY) {
+  const cleanTargetSY = normalizeSchoolYear(targetSY);
+  const cleanTargetSem = sanitizeSemester(targetSem);
+
+  if (cleanTargetSY) {
+    const resolvedSY = resolveEventSchoolYear(ev);
+    if (!resolvedSY || resolvedSY !== cleanTargetSY) {
       return false;
     }
   }
 
-  if (targetSem) {
+  if (cleanTargetSem) {
     const resolvedSem = resolveEventSemester(ev);
-    if (resolvedSem && resolvedSem.toLowerCase() !== targetSem.toLowerCase()) {
+    if (!resolvedSem || resolvedSem.toLowerCase() !== cleanTargetSem.toLowerCase()) {
       return false;
     }
   }
@@ -234,12 +285,12 @@ export default function AdviserEvaluations() {
 
   const userSelectedSYRef = useRef(false);
   const userSelectedSemRef = useRef(false);
+  const lastAcademicYearAppliedRef = useRef(false);
 
   const [schoolYear, setSchoolYear] = useState('');
   const [semester, setSemester] = useState('');
-  const [availableSchoolYears, setAvailableSchoolYears] = useState(() =>
-    readSharedSchoolYears()
-  );
+  const [availableSchoolYears, setAvailableSchoolYears] = useState([]);
+  const [semesterBySchoolYear, setSemesterBySchoolYear] = useState({});
   const [availableSemesters, setAvailableSemesters] = useState(
     DEFAULT_SEMESTER_OPTIONS
   );
@@ -289,9 +340,14 @@ export default function AdviserEvaluations() {
     (nextVal) => {
       userSelectedSYRef.current = true;
       clearEvaluationDetails(false);
-      setSchoolYear(normalizeSchoolYear(nextVal));
+      const cleanSY = normalizeSchoolYear(nextVal);
+      setSchoolYear(cleanSY);
+
+      if (!userSelectedSemRef.current && cleanSY && semesterBySchoolYear[cleanSY]) {
+        setSemester(semesterBySchoolYear[cleanSY]);
+      }
     },
-    [clearEvaluationDetails]
+    [clearEvaluationDetails, semesterBySchoolYear]
   );
 
   const handleSemesterChange = useCallback(
@@ -306,76 +362,70 @@ export default function AdviserEvaluations() {
   useEffect(() => {
     let active = true;
 
-    async function loadAcademicTerms() {
+    async function loadAcademicYearsFromTable() {
       try {
         const res = await callProxy('getAcademicTerms', {
           departmentId,
+          table: 'academic_years',
+          sourceTable: 'academic_years',
         });
         const termData = res?.data || res || {};
-        const fromRows = Array.isArray(termData.academicYears)
-          ? termData.academicYears.map((row) =>
-              normalizeSchoolYear(row?.school_year)
-            )
-          : [];
-        const years = Array.isArray(termData.schoolYears)
-          ? termData.schoolYears.map(normalizeSchoolYear).filter(Boolean)
-          : [];
-        const validYears = Array.from(
-          new Set([...fromRows, ...years].filter(Boolean))
-        ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+        const ayRows = extractAcademicYearRowsFromDatabase(termData);
+        const yearsFromTable = extractSchoolYearsFromRows(ayRows);
+        const lastTerm = pickLastAcademicYearAndSemester(ayRows);
 
-        const sems = Array.isArray(termData.semesters)
-          ? termData.semesters.map(sanitizeSemester).filter(Boolean)
-          : [];
-        const activeRow = Array.isArray(termData.academicYears)
-          ? termData.academicYears.find((r) => Boolean(r?.is_active))
-          : null;
-        const activeFromApi = normalizeSchoolYear(
-          termData.activeSchoolYear || activeRow?.school_year || ''
-        );
+        const semMap = {};
+        const semsFromTable = [];
+        sortAcademicYearRowsByInsertionOrder(ayRows).forEach((row) => {
+          const sy = normalizeSchoolYear(row?.school_year || '');
+          const sem = sanitizeSemester(row?.active_semester || '');
+          if (sy && sem) {
+            semMap[sy] = sem;
+          }
+          if (sem && !semsFromTable.includes(sem)) {
+            semsFromTable.push(sem);
+          }
+        });
 
         if (!active) return;
-        setAvailableSchoolYears((prev) =>
-          Array.from(
-            new Set([...validYears, ...prev, ...readSharedSchoolYears()])
-          ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
-        );
-        if (sems.length > 0) {
+
+        setAvailableSchoolYears(yearsFromTable);
+        setSemesterBySchoolYear(semMap);
+        if (semsFromTable.length > 0 || lastTerm.semester) {
           setAvailableSemesters(
-            Array.from(new Set([...DEFAULT_SEMESTER_OPTIONS, ...sems]))
+            Array.from(
+              new Set([
+                ...DEFAULT_SEMESTER_OPTIONS,
+                ...(lastTerm.semester ? [lastTerm.semester] : []),
+                ...semsFromTable,
+              ])
+            )
           );
         }
 
-        if (!userSelectedSYRef.current) {
-          const nextSY = normalizeSchoolYear(
-            activeFromApi || validYears[0] || ''
-          );
-          if (nextSY) {
-            setSchoolYear((prev) => prev || nextSY);
+        if (!lastAcademicYearAppliedRef.current) {
+          lastAcademicYearAppliedRef.current = true;
+          if (!userSelectedSYRef.current) {
+            setSchoolYear(lastTerm.schoolYear);
           }
-        }
-
-        if (!userSelectedSemRef.current) {
-          const nextSem = sanitizeSemester(
-            termData.activeSemester || activeRow?.active_semester || ''
-          );
-          if (nextSem) {
-            setSemester((prev) => prev || nextSem);
+          if (!userSelectedSemRef.current) {
+            setSemester(lastTerm.semester);
           }
         }
       } catch {
         if (!active) return;
-        setAvailableSchoolYears((prev) =>
-          Array.from(new Set([...prev, ...readSharedSchoolYears()])).sort(
-            (a, b) => b.localeCompare(a, undefined, { numeric: true })
-          )
-        );
+        setAvailableSchoolYears([]);
+        if (!lastAcademicYearAppliedRef.current) {
+          lastAcademicYearAppliedRef.current = true;
+          if (!userSelectedSYRef.current) setSchoolYear('');
+          if (!userSelectedSemRef.current) setSemester('');
+        }
       } finally {
         if (active) setTermsLoaded(true);
       }
     }
 
-    loadAcademicTerms();
+    loadAcademicYearsFromTable();
     return () => {
       active = false;
     };
@@ -404,13 +454,14 @@ export default function AdviserEvaluations() {
           overrideEventId !== null ? overrideEventId : selectedEventId;
         const activeRatingFilter =
           overrideRatingFilter !== null ? overrideRatingFilter : ratingFilter;
+        const targetSY = normalizedSchoolYear;
         const cleanSem = sanitizeSemester(semester);
 
         const data = await callProxy('getAdviserDepartmentEvaluations', {
           department_id: departmentId,
           departmentId,
-          school_year: normalizedSchoolYear || undefined,
-          schoolYear: normalizedSchoolYear || undefined,
+          school_year: targetSY || undefined,
+          schoolYear: targetSY || undefined,
           semester: cleanSem || undefined,
           event_id: targetEvId || undefined,
           rating_filter: activeRatingFilter,
@@ -420,6 +471,32 @@ export default function AdviserEvaluations() {
         const payload = data?.data ?? data ?? {};
 
         setDepartmentInfo(payload?.department || null);
+
+        // Keep academic_years source strictly from academic_years table rows if returned
+        const payloadAyRows = extractAcademicYearRowsFromDatabase(payload);
+        if (payloadAyRows.length > 0) {
+          const yearsFromPayload = extractSchoolYearsFromRows(payloadAyRows);
+          setAvailableSchoolYears(yearsFromPayload);
+
+          const semMap = {};
+          sortAcademicYearRowsByInsertionOrder(payloadAyRows).forEach((row) => {
+            const sy = normalizeSchoolYear(row?.school_year || '');
+            const sem = sanitizeSemester(row?.active_semester || '');
+            if (sy && sem) semMap[sy] = sem;
+          });
+          setSemesterBySchoolYear((prev) => ({ ...prev, ...semMap }));
+
+          if (!lastAcademicYearAppliedRef.current) {
+            const lastTerm = pickLastAcademicYearAndSemester(payloadAyRows);
+            lastAcademicYearAppliedRef.current = true;
+            if (!userSelectedSYRef.current) {
+              setSchoolYear(lastTerm.schoolYear);
+            }
+            if (!userSelectedSemRef.current) {
+              setSemester(lastTerm.semester);
+            }
+          }
+        }
 
         const rawList = Array.isArray(payload?.completedEvents)
           ? payload.completedEvents
@@ -432,22 +509,25 @@ export default function AdviserEvaluations() {
           event_date: getEventDateValue(ev),
         }));
 
-        const strictlyCompleted = normalizedList.filter(isCompletedEvent);
+        const strictlyCompleted = normalizedList.filter(
+          (ev) =>
+            isCompletedEvent(ev) && !isSummerSemester(ev?.semester ?? ev?.term)
+        );
         setCompletedEvents(strictlyCompleted);
 
-        const targetSY = normalizedSchoolYear;
-        const filteredByTerm = strictlyCompleted.filter((ev) =>
+        // Strictly scope events to selected Academic Year & Semester (no fallback to other terms)
+        const termMatchingCompleted = strictlyCompleted.filter((ev) =>
           matchesEventTerm(ev, targetSY, cleanSem)
         );
-        const termMatchingCompleted =
-          filteredByTerm.length > 0 ? filteredByTerm : strictlyCompleted;
 
         const candidateEvent =
           (targetEvId &&
             termMatchingCompleted.find(
               (ev) => String(ev.event_id) === String(targetEvId)
             )) ||
-          (payload?.selectedEvent && isCompletedEvent(payload.selectedEvent)
+          (payload?.selectedEvent &&
+          isCompletedEvent(payload.selectedEvent) &&
+          matchesEventTerm(payload.selectedEvent, targetSY, cleanSem)
             ? {
                 ...payload.selectedEvent,
                 event_date: getEventDateValue(payload.selectedEvent),
@@ -456,9 +536,19 @@ export default function AdviserEvaluations() {
           termMatchingCompleted[0] ||
           null;
 
-        if (!isCompletedEvent(candidateEvent)) {
+        if (!candidateEvent || !isCompletedEvent(candidateEvent)) {
           clearEvaluationDetails(false);
         } else {
+          if (
+            !targetEvId &&
+            payload?.selectedEvent?.event_id &&
+            String(payload.selectedEvent.event_id) !==
+              String(candidateEvent.event_id)
+          ) {
+            setSelectedEventId(String(candidateEvent.event_id));
+            return;
+          }
+
           const rawSummary = payload?.summary || {};
           const rawDist =
             rawSummary.ratingDistribution ||
@@ -534,20 +624,26 @@ export default function AdviserEvaluations() {
           const rawComments = Array.isArray(payload?.comments)
             ? payload.comments
             : [];
-          const normalizedComments = rawComments.map((c, idx) => ({
-            id: c.id ?? c.response_id ?? `comment-${idx}`,
-            authorLabel:
-              c.authorLabel || c.respondent_label || 'Anonymous student',
-            questionText: c.questionText || c.question_text || '',
-            rating:
-              c.rating != null
-                ? Number(c.rating)
-                : c.overall_rating != null
-                  ? Number(c.overall_rating)
-                  : null,
-            comment: c.comment ?? c.comment_text ?? '',
-            submitted_at: c.submitted_at ?? null,
-          }));
+          const normalizedComments = rawComments
+            .filter(
+              (c) =>
+                !c.event_id ||
+                String(c.event_id) === String(candidateEvent.event_id)
+            )
+            .map((c, idx) => ({
+              id: c.id ?? c.response_id ?? `comment-${idx}`,
+              authorLabel:
+                c.authorLabel || c.respondent_label || 'Anonymous student',
+              questionText: c.questionText || c.question_text || '',
+              rating:
+                c.rating != null
+                  ? Number(c.rating)
+                  : c.overall_rating != null
+                    ? Number(c.overall_rating)
+                    : null,
+              comment: c.comment ?? c.comment_text ?? '',
+              submitted_at: c.submitted_at ?? null,
+            }));
 
           const rawQuestions = Array.isArray(payload?.questionAverages)
             ? payload.questionAverages
@@ -585,6 +681,11 @@ export default function AdviserEvaluations() {
             : Array.isArray(payload?.formResponses)
               ? payload.formResponses
               : [];
+          const eventFormResponses = rawFormResponses.filter(
+            (sub) =>
+              !sub.event_id ||
+              String(sub.event_id) === String(candidateEvent.event_id)
+          );
 
           let computedAverage = normalizedSummary.overallAverage;
           let computedResponses = normalizedSummary.totalResponses;
@@ -628,27 +729,10 @@ export default function AdviserEvaluations() {
           setQuestionAverages(normalizedQuestions);
           setComments(normalizedComments);
           setFormQuestions(normalizedFormQuestions);
-          setFormResponses(rawFormResponses);
+          setFormResponses(eventFormResponses);
         }
 
         setLastUpdatedAt(new Date());
-
-        if (
-          Array.isArray(payload?.availableSemesters) &&
-          payload.availableSemesters.length > 0
-        ) {
-          setAvailableSemesters((prev) =>
-            Array.from(
-              new Set(
-                [
-                  ...DEFAULT_SEMESTER_OPTIONS,
-                  ...prev.filter((s) => !isSummerSemester(s)),
-                  ...payload.availableSemesters.map(sanitizeSemester),
-                ].filter(Boolean)
-              )
-            )
-          );
-        }
       } catch (err) {
         clearEvaluationDetails(true);
         setErrorMsg(
@@ -676,31 +760,23 @@ export default function AdviserEvaluations() {
     loadEvaluations();
   }, [termsLoaded, loadEvaluations]);
 
-  const combinedSchoolYearOptions = useMemo(() => {
-    return Array.from(
-      new Set([
-        ...availableSchoolYears.map(normalizeSchoolYear).filter(Boolean),
-        ...readSharedSchoolYears(),
-      ])
-    ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-  }, [availableSchoolYears]);
-
   const semesterOptions = useMemo(() => {
     const base =
       availableSemesters.length > 0
-        ? availableSemesters.filter((s) => !isSummerSemester(s))
+        ? availableSemesters.map(sanitizeSemester).filter(Boolean)
         : DEFAULT_SEMESTER_OPTIONS;
     const cleanSem = sanitizeSemester(semester);
-    return cleanSem && !base.includes(cleanSem) ? [cleanSem, ...base] : base;
+    const merged =
+      cleanSem && !base.includes(cleanSem) ? [cleanSem, ...base] : base;
+    return Array.from(new Set([...merged, ...DEFAULT_SEMESTER_OPTIONS]));
   }, [availableSemesters, semester]);
 
   const termScopedCompletedEvents = useMemo(() => {
     const targetSY = normalizedSchoolYear;
     const targetSem = sanitizeSemester(semester);
-    const matches = completedEvents.filter((ev) =>
+    return completedEvents.filter((ev) =>
       matchesEventTerm(ev, targetSY, targetSem)
     );
-    return matches.length > 0 ? matches : completedEvents;
   }, [completedEvents, normalizedSchoolYear, semester]);
 
   const criteriaInsights = useMemo(() => {
@@ -724,8 +800,10 @@ export default function AdviserEvaluations() {
   }, [comments, commentSearch]);
 
   const hasCompletedEvent = Boolean(isCompletedEvent(selectedEvent));
-  const displaySY = formatDisplaySchoolYear(normalizedSchoolYear);
-  const displaySem = semester || 'All Semesters';
+  const displaySY = normalizedSchoolYear
+    ? formatDisplaySchoolYear(normalizedSchoolYear)
+    : 'All Academic Years';
+  const displaySem = sanitizeSemester(semester) || 'All Semesters';
   const activeTermLabel = `${displaySY} · ${displaySem}`;
 
   const syncedTimestampText = useMemo(() => {
@@ -784,57 +862,57 @@ export default function AdviserEvaluations() {
 
   const headerSelectors = (
     <div className="flex items-center gap-4 lg:gap-5 flex-wrap">
-            <div className="flex items-center gap-5 rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] px-3.5 py-1.5">
-              <div>
-                <label
-                  htmlFor="adviser-school-year"
-                  className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
-                >
-                  ACADEMIC YEAR
-                </label>
-                <select
-                  id="adviser-school-year"
-                  value={normalizedSchoolYear}
-                  onChange={(e) => handleSchoolYearFilterChange(e.target.value)}
-                  className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
-                >
-                  <option value="">All School Years</option>
-                  {availableSchoolYears.map((yr) => {
-                    const norm = normalizeSchoolYear(yr);
-                    return (
-                      <option key={norm} value={norm}>
-                        {formatDisplaySchoolYear(norm)}
-                      </option>
-                    );
-                  })}
-                </select>
-              </div>
-    
-              <div className="h-6 w-px bg-[#C6DFCF]" />
-    
-              <div>
-                <label
-                  htmlFor="adviser-semester"
-                  className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
-                >
-                  SEMESTER
-                </label>
-                <select
-                  id="adviser-semester"
-                  value={semester}
-                  onChange={(e) => handleSemesterFilterChange(e.target.value)}
-                  className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
-                >
-                  <option value="">All Semesters</option>
-                  {semesterOptions.map((sem) => (
-                    <option key={sem} value={sem}>
-                      {sem}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-          </div>
+      <div className="flex items-center gap-5 rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] px-3.5 py-1.5">
+        <div>
+          <label
+            htmlFor="adviser-school-year"
+            className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
+          >
+            ACADEMIC YEAR
+          </label>
+          <select
+            id="adviser-school-year"
+            value={normalizedSchoolYear}
+            onChange={(e) => handleSchoolYearFilterChange(e.target.value)}
+            className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+          >
+            <option value="">All Academic Years</option>
+            {availableSchoolYears.map((yr) => {
+              const norm = normalizeSchoolYear(yr);
+              return (
+                <option key={norm} value={norm}>
+                  {formatDisplaySchoolYear(norm)}
+                </option>
+              );
+            })}
+          </select>
+        </div>
+
+        <div className="h-6 w-px bg-[#C6DFCF]" />
+
+        <div>
+          <label
+            htmlFor="adviser-semester"
+            className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
+          >
+            SEMESTER
+          </label>
+          <select
+            id="adviser-semester"
+            value={sanitizeSemester(semester)}
+            onChange={(e) => handleSemesterChange(e.target.value)}
+            className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+          >
+            <option value="">All Semesters</option>
+            {semesterOptions.map((sem) => (
+              <option key={sem} value={sem}>
+                {sem}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+    </div>
   );
 
   return (
@@ -848,7 +926,7 @@ export default function AdviserEvaluations() {
       footerTagline={`Department-scoped access · ${departmentName}`}
     >
       <div className="space-y-6">
-        {/* INSTITUTIONAL BANNER HEADER (Aligned with AdminReports) */}
+        {/* INSTITUTIONAL BANNER HEADER */}
         <div className="rounded-2xl border border-[#C5D9CE] bg-[#F7FAF8] p-5 sm:p-6 shadow-2xs">
           <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4 border-b border-[#DCE8E0] pb-4">
             <div>
@@ -1024,7 +1102,7 @@ export default function AdviserEvaluations() {
           </div>
         </section>
 
-        {/* 3-CARD KPI SUMMARY STRIP (Aligned with AdminReports) */}
+        {/* 3-CARD KPI SUMMARY STRIP */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           {/* Card 1: Overall Average Rating */}
           <div className="rounded-2xl border border-gray-200/90 bg-white p-5 shadow-2xs flex items-start justify-between gap-3">
@@ -1286,7 +1364,7 @@ export default function AdviserEvaluations() {
             ) : !hasCompletedEvent ? (
               <div className="rounded-xl border border-dashed border-gray-200 bg-[#FAFDFB] p-6 text-center text-xs text-gray-400">
                 Evaluations are not loaded until an event is marked as{' '}
-                <strong>Completed</strong>.
+                <strong>Completed</strong> for <strong>{activeTermLabel}</strong>.
               </div>
             ) : questionAverages.length === 0 ? (
               <p className="py-8 text-center text-xs text-gray-400">
@@ -1385,7 +1463,7 @@ export default function AdviserEvaluations() {
             ) : !hasCompletedEvent ? (
               <div className="rounded-xl border border-dashed border-gray-200 bg-[#FAFDFB] p-6 text-center text-xs text-gray-400">
                 Student comments are only shown once an event reaches{' '}
-                <strong>Completed</strong> status.
+                <strong>Completed</strong> status for <strong>{activeTermLabel}</strong>.
               </div>
             ) : filteredComments.length === 0 ? (
               <div className="rounded-xl border border-dashed border-gray-200 bg-[#FAFDFB] p-6 text-center text-xs text-gray-400">

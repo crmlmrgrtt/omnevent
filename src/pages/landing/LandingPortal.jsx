@@ -71,14 +71,75 @@ function isInactiveAccount(account) {
     return getAccountStatus(account) === 'inactive';
 }
 
-function isInactiveAccountError(err, msg = '') {
-    const code = String(err?.code || '').trim().toUpperCase();
-    const accountStatus = String(err?.account_status || '').trim().toLowerCase();
+function extractErrorDetails(err) {
+    const nested = err?.data || err?.response?.data || err?.cause || {};
+    let parsedFromMsg = {};
+    const rawMsg = String(err?.message || err?.error || '');
+
+    if (rawMsg.trim().startsWith('{')) {
+        try {
+            parsedFromMsg = JSON.parse(rawMsg);
+        } catch {
+            parsedFromMsg = {};
+        }
+    }
+
+    const code = String(
+        err?.code || nested?.code || parsedFromMsg?.code || ''
+    )
+        .trim()
+        .toUpperCase();
+
+    const accountStatus = String(
+        err?.account_status ||
+            nested?.account_status ||
+            parsedFromMsg?.account_status ||
+            ''
+    )
+        .trim()
+        .toLowerCase();
+
+    const message = String(
+        parsedFromMsg?.error ||
+            nested?.error ||
+            err?.error ||
+            err?.message ||
+            'Sign in failed.'
+    ).trim();
+
+    const dwccIdNumber = cleanText(
+        err?.dwcc_id_number ||
+            nested?.dwcc_id_number ||
+            parsedFromMsg?.dwcc_id_number ||
+            ''
+    );
+
+    const email = cleanText(
+        err?.email || nested?.email || parsedFromMsg?.email || ''
+    ).toLowerCase();
+
+    return { code, accountStatus, message, dwccIdNumber, email };
+}
+
+function isInactiveAccountError(details) {
+    const { code, accountStatus, message } = details;
     return (
+        code === 'ACCOUNT_REACTIVATION_OTP_REQUIRED' ||
         code === 'ACCOUNT_NOT_ACTIVE' ||
         code === 'ACCOUNT_INACTIVE' ||
         accountStatus === 'inactive' ||
-        /\binactive\b/i.test(msg)
+        /\binactive\b/i.test(message) ||
+        /\breactivation\s+otp\b/i.test(message)
+    );
+}
+
+function isNoActiveTermOutcome(outcome) {
+    const code = String(outcome?.code || '').trim().toUpperCase();
+    const info = outcome?.data || {};
+    return (
+        code === 'NO_ACTIVE_TERM' ||
+        (!outcome?.error &&
+            (info.restrictedModeOnly === true || info.requiresActivationOtp === false))
     );
 }
 
@@ -90,6 +151,112 @@ function resolvePostLoginRoute(account, fallbackRole, { noActiveTerm = false } =
         return INACTIVE_STUDENT_CERTIFICATES_ROUTE;
     }
     return getDefaultRouteForRole(account?.role_name || fallbackRole);
+}
+
+function OtpVerificationCard({
+    inputId,
+    title,
+    recipientEmail,
+    termLabel = '',
+    bannerMessage,
+    otpValue,
+    onOtpChange,
+    onSubmit,
+    submitting,
+    submitLabel,
+    submittingLabel,
+    onResend,
+    resending,
+    backLabel,
+    onBack,
+}) {
+    return (
+        <div className="space-y-4">
+            <div className="text-center">
+                <div className="w-10 h-10 rounded-full bg-emerald-50 border border-emerald-200 text-[#1D4B2C] flex items-center justify-center mx-auto mb-2.5">
+                    <KeyRound className="w-5 h-5" />
+                </div>
+                <h2 className="text-xl font-bold text-gray-900">{title}</h2>
+                <p className="text-xs text-gray-500 mt-1">
+                    Enter the 6-digit verification code sent to{' '}
+                    <span className="font-semibold text-gray-800">{recipientEmail}</span>
+                    {termLabel ? ` (${termLabel})` : ''}
+                </p>
+            </div>
+
+            {bannerMessage && (
+                <div
+                    role="status"
+                    aria-live="polite"
+                    className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-300 text-xs text-emerald-950 flex items-start gap-2.5"
+                >
+                    <CheckCircle2 className="w-4 h-4 text-[#1D4B2C] shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                        <p className="font-bold text-[#1D4B2C]">Verification Code Sent</p>
+                        <p className="leading-relaxed">{bannerMessage}</p>
+                    </div>
+                </div>
+            )}
+
+            <form onSubmit={onSubmit} className="space-y-4">
+                <div>
+                    <label
+                        htmlFor={inputId}
+                        className="block text-xs font-semibold text-gray-700 mb-1.5"
+                    >
+                        6-Digit Verification Code
+                    </label>
+                    <input
+                        id={inputId}
+                        type="text"
+                        inputMode="numeric"
+                        autoComplete="one-time-code"
+                        autoFocus
+                        maxLength={6}
+                        required
+                        placeholder="000000"
+                        value={otpValue}
+                        onChange={(e) => onOtpChange(e.target.value)}
+                        className="landing-field font-mono text-center tracking-widest text-base"
+                    />
+                    <p className="text-[11px] text-gray-500 mt-1.5">
+                        Enter the code sent to{' '}
+                        <span className="font-semibold text-gray-700">{recipientEmail}</span>{' '}
+                        in the box above, then click <strong>{submitLabel}</strong>.
+                    </p>
+                </div>
+
+                <button
+                    type="submit"
+                    disabled={submitting || !otpValue.trim()}
+                    className="landing-submit-btn"
+                >
+                    {submitting ? submittingLabel : submitLabel}
+                </button>
+            </form>
+
+            <div className="flex items-center justify-between text-xs pt-1">
+                <button
+                    type="button"
+                    disabled={resending || submitting}
+                    onClick={onResend}
+                    className="inline-flex items-center gap-1.5 font-semibold text-[#1D4B2C] hover:underline disabled:opacity-50"
+                >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>{resending ? 'Resending...' : 'Resend Verification Code'}</span>
+                </button>
+
+                <button
+                    type="button"
+                    disabled={submitting || resending}
+                    onClick={onBack}
+                    className="text-gray-500 hover:text-gray-800 hover:underline disabled:opacity-50"
+                >
+                    {backLabel}
+                </button>
+            </div>
+        </div>
+    );
 }
 
 export default function LandingPortal({ initialTab = 'signin' }) {
@@ -119,12 +286,12 @@ export default function LandingPortal({ initialTab = 'signin' }) {
 
     // Sign-In Inactive Account OTP Reactivation state
     const [reactivationStep, setReactivationStep] = useState(false);
-    const [formerDwccEmail, setFormerDwccEmail] = useState('');
-    const [personalGmail, setPersonalGmail] = useState('');
+    const [reactivationDwccEmail, setReactivationDwccEmail] = useState('');
     const [reactivationOtpSentTo, setReactivationOtpSentTo] = useState('');
     const [reactivationDwccId, setReactivationDwccId] = useState('');
     const [reactivationPassword, setReactivationPassword] = useState('');
     const [reactivationOtp, setReactivationOtp] = useState('');
+    const [reactivationTermLabel, setReactivationTermLabel] = useState('');
     const [resendingReactivationOtp, setResendingReactivationOtp] = useState(false);
 
     // Sign Up & OTP Activation state
@@ -153,17 +320,19 @@ export default function LandingPortal({ initialTab = 'signin' }) {
     // Shared UI state
     const [errorMsg, setErrorMsg] = useState('');
     const [successMsg, setSuccessMsg] = useState('');
+    const [otpSentBanner, setOtpSentBanner] = useState('');
     const [submitting, setSubmitting] = useState(false);
 
     const resetReactivationState = () => {
         setReactivationStep(false);
-        setFormerDwccEmail('');
-        setPersonalGmail('');
+        setReactivationDwccEmail('');
         setReactivationOtpSentTo('');
         setReactivationDwccId('');
         setReactivationPassword('');
         setReactivationOtp('');
+        setReactivationTermLabel('');
         setResendingReactivationOtp(false);
+        setOtpSentBanner('');
     };
 
     const resetSignUpForm = () => {
@@ -180,6 +349,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
         setPendingOtpEmail('');
         setPendingDwccId('');
         setOtpCode('');
+        setOtpSentBanner('');
         if (departments.length > 0) {
             setDepartmentId(String(departments[0].department_id));
         }
@@ -255,6 +425,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
         setActiveTab(tab);
         setErrorMsg('');
         setSuccessMsg('');
+        setOtpSentBanner('');
         setVerifyResult(null);
         setVerifyNotFound(false);
         resetReactivationState();
@@ -297,38 +468,38 @@ export default function LandingPortal({ initialTab = 'signin' }) {
     const requestReactivationOtpWithRecipient = async ({
         dwccAccountEmail,
         dwccIdNumber,
-        recipientEmail,
     }) => {
         const cleanDwccEmail = cleanText(dwccAccountEmail).toLowerCase();
         const cleanDwccId = cleanText(dwccIdNumber);
-        const cleanPersonalEmail = cleanText(recipientEmail).toLowerCase();
 
         const otpRes = await callProxy('requestActivationOtp', {
             email: cleanDwccEmail,
-            account_email: cleanDwccEmail,
             dwcc_id_number: cleanDwccId,
-            personal_email: cleanPersonalEmail,
-            delivery_email: cleanPersonalEmail,
         });
 
         if (otpRes?.error) {
             return { error: otpRes.error, code: otpRes?.code || '' };
         }
 
-        const otpInfo = otpRes?.data || {};
+        const otpInfo = otpRes?.data || otpRes || {};
+        const sentTo =
+            otpInfo.sentToEmail ||
+            otpInfo.recipient_email ||
+            otpInfo.personal_email ||
+            otpInfo.email ||
+            cleanDwccEmail;
+
         return {
             data: {
                 ...otpInfo,
                 requiresActivationOtp: Boolean(
-                    otpInfo.requiresActivationOtp ?? otpInfo.otpSent
+                    otpInfo.requiresActivationOtp ?? otpInfo.otpSent ?? true
                 ),
-                dwccAccountEmail: otpInfo.account_email || cleanDwccEmail,
+                otpSent: Boolean(otpInfo.otpSent ?? true),
+                restrictedModeOnly: Boolean(otpInfo.restrictedModeOnly),
+                dwccAccountEmail: otpInfo.dwcc_email || otpInfo.email || cleanDwccEmail,
                 dwccIdNumber: otpInfo.dwcc_id_number || cleanDwccId,
-                sentToEmail:
-                    otpInfo.delivery_email ||
-                    otpInfo.personal_email ||
-                    otpInfo.email ||
-                    cleanPersonalEmail,
+                sentToEmail: sentTo,
             },
         };
     };
@@ -338,6 +509,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
         setSubmitting(true);
         setErrorMsg('');
         setSuccessMsg('');
+        setOtpSentBanner('');
         if (typeof clearTimedOutMessage === 'function') {
             clearTimedOutMessage();
         }
@@ -348,25 +520,18 @@ export default function LandingPortal({ initialTab = 'signin' }) {
         try {
             await completeLoginSession(cleanEmail, rawPass);
         } catch (err) {
-            const msg = String(err?.message || 'Sign in failed.');
+            const details = extractErrorDetails(err);
+            const errDwccId = details.dwccIdNumber;
+            const errDwccEmail = details.email || cleanEmail;
 
-            if (isInactiveAccountError(err, msg)) {
+            if (isInactiveAccountError(details)) {
                 try {
                     const otpOutcome = await requestReactivationOtpWithRecipient({
-                        dwccAccountEmail: cleanEmail,
-                        dwccIdNumber: '',
-                        recipientEmail: personalGmail,
+                        dwccAccountEmail: errDwccEmail,
+                        dwccIdNumber: errDwccId,
                     });
 
-                    const errCode = String(otpOutcome?.code || '').trim().toUpperCase();
-                    const info = otpOutcome?.data || {};
-
-                    // When there is no active academic term, ignore reactivation errors,
-                    // sign in to the restricted view, and redirect to /students/certificates.
-                    if (
-                        errCode === 'NO_ACTIVE_TERM' ||
-                        (!otpOutcome?.error && info.requiresActivationOtp === false)
-                    ) {
+                    if (isNoActiveTermOutcome(otpOutcome)) {
                         setHasActiveTerm(false);
                         setErrorMsg('');
                         await completeLoginSession(cleanEmail, rawPass, {
@@ -380,65 +545,51 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                         return;
                     }
 
+                    const info = otpOutcome?.data || {};
+                    const targetRecipientEmail = info.sentToEmail || errDwccEmail;
+                    const termText = info.school_year
+                        ? `${info.school_year}${info.active_semester ? ` — ${info.active_semester}` : ''}`
+                        : '';
+                    const sentBanner = `We sent a 6-digit verification code to ${targetRecipientEmail}. Enter the code below to reactivate your account and sign in.`;
+
                     setHasActiveTerm(true);
-                    setFormerDwccEmail(cleanEmail);
-                    setPersonalGmail((prev) =>
-                        cleanEmail.endsWith('@dwcc.edu.ph') ? prev : prev || info.sentToEmail || ''
-                    );
-                    setReactivationDwccId(info.dwccIdNumber || '');
-                    setReactivationOtpSentTo(info.sentToEmail || '');
+                    setErrorMsg('');
+                    setReactivationDwccEmail(errDwccEmail);
+                    setReactivationDwccId(info.dwccIdNumber || errDwccId);
+                    setReactivationOtpSentTo(targetRecipientEmail);
+                    setReactivationTermLabel(termText);
                     setReactivationPassword(rawPass);
                     setReactivationOtp('');
                     setReactivationStep(true);
-                    setSuccessMsg(
-                        info.sentToEmail
-                            ? `A 6-digit reactivation OTP has been sent to ${info.sentToEmail}${
-                                  info.school_year
-                                      ? ` for ${info.school_year} (${info.active_semester || ''})`
-                                      : ''
-                              }.`
-                            : 'Enter your former DWCC account and active personal Gmail to receive and verify your 6-digit reactivation OTP.'
-                    );
-                } catch {
-                    // When no active academic term exists, complete login and go to /students/certificates
-                    setHasActiveTerm(false);
-                    setErrorMsg('');
-                    await completeLoginSession(cleanEmail, rawPass, {
-                        noActiveTerm: true,
-                    });
+                    setOtpSentBanner(sentBanner);
+                    setSuccessMsg(sentBanner);
+                } catch (otpErr) {
+                    const otpDetails = extractErrorDetails(otpErr);
+                    setErrorMsg(otpDetails.message || 'Unable to send verification code.');
                 }
                 return;
             }
 
-            setErrorMsg(msg);
+            setErrorMsg(details.message);
         } finally {
             setSubmitting(false);
         }
     };
 
-    const handleSendReactivationOtp = async (e) => {
-        if (e) e.preventDefault();
-        const cleanDwccEmail = cleanText(formerDwccEmail).toLowerCase();
-        const cleanPersonalEmail = cleanText(personalGmail).toLowerCase();
-
-        if (!cleanDwccEmail && !cleanText(reactivationDwccId)) {
-            setErrorMsg('Please enter your former DWCC account email or DWCC Student ID.');
-            return;
-        }
-        if (!cleanPersonalEmail) {
-            setErrorMsg('Please enter your current active personal Gmail address.');
-            return;
-        }
+    const handleResendReactivationOtp = async () => {
+        const cleanDwccEmail = cleanText(reactivationDwccEmail).toLowerCase();
+        const cleanDwccId = cleanText(reactivationDwccId);
+        if (!cleanDwccEmail && !cleanDwccId) return;
 
         setResendingReactivationOtp(true);
         setErrorMsg('');
         setSuccessMsg('');
+        setOtpSentBanner('');
 
         try {
             const outcome = await requestReactivationOtpWithRecipient({
                 dwccAccountEmail: cleanDwccEmail,
-                dwccIdNumber: reactivationDwccId,
-                recipientEmail: cleanPersonalEmail,
+                dwccIdNumber: cleanDwccId,
             });
 
             if (outcome?.error) {
@@ -447,16 +598,17 @@ export default function LandingPortal({ initialTab = 'signin' }) {
             }
 
             const info = outcome?.data || {};
-            setFormerDwccEmail(info.dwccAccountEmail || cleanDwccEmail);
-            setReactivationDwccId(info.dwccIdNumber || reactivationDwccId);
-            setReactivationOtpSentTo(info.sentToEmail || cleanPersonalEmail);
-            setSuccessMsg(
-                `A 6-digit reactivation OTP has been sent to ${
-                    info.sentToEmail || cleanPersonalEmail
-                }.`
-            );
+            const targetRecipient = info.sentToEmail || cleanDwccEmail;
+            const sentBanner = `A new 6-digit verification code has been sent to ${targetRecipient}. Enter it in the field below.`;
+
+            setReactivationDwccEmail(info.dwccAccountEmail || cleanDwccEmail);
+            setReactivationDwccId(info.dwccIdNumber || cleanDwccId);
+            setReactivationOtpSentTo(targetRecipient);
+            setOtpSentBanner(sentBanner);
+            setSuccessMsg(sentBanner);
         } catch (err) {
-            setErrorMsg(err?.message || 'Unable to send reactivation OTP.');
+            const details = extractErrorDetails(err);
+            setErrorMsg(details.message || 'Unable to resend verification code.');
         } finally {
             setResendingReactivationOtp(false);
         }
@@ -464,20 +616,12 @@ export default function LandingPortal({ initialTab = 'signin' }) {
 
     const handleVerifyReactivationOtp = async (e) => {
         e.preventDefault();
-        const cleanDwccEmail = cleanText(formerDwccEmail).toLowerCase();
-        const cleanPersonalEmail = cleanText(personalGmail).toLowerCase();
+        const cleanDwccEmail = cleanText(reactivationDwccEmail).toLowerCase();
+        const cleanDwccId = cleanText(reactivationDwccId);
         const cleanedOtp = cleanText(reactivationOtp).replace(/\s+/g, '');
 
-        if (!cleanDwccEmail && !cleanText(reactivationDwccId)) {
-            setErrorMsg('Please enter your former DWCC account email or DWCC Student ID.');
-            return;
-        }
-        if (!cleanPersonalEmail) {
-            setErrorMsg('Please enter your current active personal Gmail address.');
-            return;
-        }
         if (!cleanedOtp) {
-            setErrorMsg('Please enter the 6-digit reactivation OTP.');
+            setErrorMsg('Please enter the 6-digit verification code.');
             return;
         }
 
@@ -488,22 +632,13 @@ export default function LandingPortal({ initialTab = 'signin' }) {
         try {
             const verifyRes = await callProxy('verifyStudentActivation', {
                 email: cleanDwccEmail,
-                account_email: cleanDwccEmail,
-                personal_email: cleanPersonalEmail,
-                delivery_email: cleanPersonalEmail,
-                dwcc_id_number: reactivationDwccId,
+                dwcc_id_number: cleanDwccId,
                 otp: cleanedOtp,
             });
 
             if (verifyRes?.error) {
                 setErrorMsg(verifyRes.error);
                 return;
-            }
-
-            const activatedDwcc =
-                verifyRes?.data?.dwcc_id_number || reactivationDwccId;
-            if (activatedDwcc) {
-                setReactivationDwccId(activatedDwcc);
             }
 
             const loginIdentifier =
@@ -518,7 +653,8 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                 setSuccessMsg('Account activated! Please sign in with your DWCC account.');
             }
         } catch (err) {
-            setErrorMsg(err?.message || 'Invalid or expired reactivation OTP.');
+            const details = extractErrorDetails(err);
+            setErrorMsg(details.message || 'Invalid or expired verification code.');
         } finally {
             setSubmitting(false);
         }
@@ -554,6 +690,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
         e.preventDefault();
         setErrorMsg('');
         setSuccessMsg('');
+        setOtpSentBanner('');
 
         const cleanEmail = signupEmail.trim().toLowerCase();
         const cleanId = cleanText(dwccId);
@@ -613,14 +750,14 @@ export default function LandingPortal({ initialTab = 'signin' }) {
             const signUpData = signUpRes?.data ?? signUpRes;
             const targetEmail =
                 signUpData?.email || otpReqRes?.data?.email || cleanEmail;
+            const sentBanner = `We sent a 6-digit verification code to ${targetEmail}. Enter the code below to activate your account.`;
 
             setPendingOtpEmail(targetEmail);
             setPendingDwccId(cleanId);
             setOtpCode('');
             setSignupStep('otp');
-            setSuccessMsg(
-                `An activation OTP has been sent to ${targetEmail}. Enter the code below to activate your account.`
-            );
+            setOtpSentBanner(sentBanner);
+            setSuccessMsg(sentBanner);
         } catch (err) {
             setErrorMsg(err?.message || 'Account creation failed.');
         } finally {
@@ -632,7 +769,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
         e.preventDefault();
         const cleanedOtp = cleanText(otpCode).replace(/\s+/g, '');
         if (!cleanedOtp) {
-            setErrorMsg('Please enter the OTP sent to your email.');
+            setErrorMsg('Please enter the 6-digit verification code.');
             return;
         }
 
@@ -649,11 +786,11 @@ export default function LandingPortal({ initialTab = 'signin' }) {
             });
 
             resetSignUpForm();
-            setSuccessMsg('OTP verified! Your account is now active. Please sign in.');
+            setSuccessMsg('Verification code confirmed! Your account is now active. Please sign in.');
             setEmail(targetEmail);
             setActiveTab('signin');
         } catch (err) {
-            setErrorMsg(err?.message || 'Invalid or expired OTP. Please try again.');
+            setErrorMsg(err?.message || 'Invalid or expired verification code. Please try again.');
         } finally {
             setSubmitting(false);
         }
@@ -666,15 +803,18 @@ export default function LandingPortal({ initialTab = 'signin' }) {
         setResendingOtp(true);
         setErrorMsg('');
         setSuccessMsg('');
+        setOtpSentBanner('');
 
         try {
             await callProxy('resendSignUpOtp', {
                 email: targetEmail,
                 dwcc_id_number: pendingDwccId || cleanText(dwccId),
             });
-            setSuccessMsg(`A new OTP has been sent to ${targetEmail}.`);
+            const resentBanner = `A new 6-digit verification code has been sent to ${targetEmail}. Enter it in the field below.`;
+            setOtpSentBanner(resentBanner);
+            setSuccessMsg(resentBanner);
         } catch (err) {
-            setErrorMsg(err?.message || 'Unable to resend OTP right now.');
+            setErrorMsg(err?.message || 'Unable to resend verification code right now.');
         } finally {
             setResendingOtp(false);
         }
@@ -824,7 +964,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                             </div>
                         )}
 
-                        {successMsg && (
+                        {successMsg && !otpSentBanner && (
                             <div className="mb-4 p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800">
                                 {successMsg}
                             </div>
@@ -910,122 +1050,27 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                         )}
 
                         {activeTab === 'signin' && reactivationStep && (
-                            <div className="space-y-4">
-                                <div className="text-center">
-                                    <div className="w-10 h-10 rounded-full bg-emerald-50 border border-emerald-200 text-[#1D4B2C] flex items-center justify-center mx-auto mb-2.5">
-                                        <KeyRound className="w-5 h-5" />
-                                    </div>
-                                    <h2 className="text-xl font-bold text-gray-900">
-                                        Reactivate your account
-                                    </h2>
-                                    <p className="text-xs text-gray-500 mt-1">
-                                        Enter your former DWCC account and active personal Gmail to send and verify your 6-digit OTP
-                                        {reactivationOtpSentTo ? (
-                                            <>
-                                                {' '}(sent to{' '}
-                                                <span className="font-semibold text-gray-800">
-                                                    {reactivationOtpSentTo}
-                                                </span>
-                                                )
-                                            </>
-                                        ) : null}
-                                        .
-                                    </p>
-                                </div>
-
-                                <form onSubmit={handleVerifyReactivationOtp} className="space-y-3">
-                                    <div>
-                                        <label className="block text-xs font-semibold text-gray-700 mb-1">
-                                            Former DWCC Account Email
-                                        </label>
-                                        <input
-                                            type="email"
-                                            required
-                                            placeholder="e.g., juan.delacruz@dwcc.edu.ph"
-                                            value={formerDwccEmail}
-                                            onChange={(e) => setFormerDwccEmail(e.target.value)}
-                                            className="landing-field"
-                                        />
-                                    </div>
-
-                                    <div>
-                                        <label className="block text-xs font-semibold text-gray-700 mb-1">
-                                            Active Personal Gmail
-                                        </label>
-                                        <div className="flex gap-2">
-                                            <input
-                                                type="email"
-                                                required
-                                                placeholder="e.g., juandelacruz.personal@gmail.com"
-                                                value={personalGmail}
-                                                onChange={(e) => setPersonalGmail(e.target.value)}
-                                                className="landing-field flex-1"
-                                            />
-                                            <button
-                                                type="button"
-                                                disabled={resendingReactivationOtp || submitting}
-                                                onClick={handleSendReactivationOtp}
-                                                className="px-3 py-2 rounded-xl border border-[#1D4B2C]/30 bg-emerald-50 text-[#1D4B2C] text-xs font-semibold hover:bg-emerald-100 disabled:opacity-50 shrink-0"
-                                            >
-                                                {resendingReactivationOtp ? 'Sending...' : 'Send OTP'}
-                                            </button>
-                                        </div>
-                                    </div>
-
-                                    <div>
-                                        <label className="block text-xs font-semibold text-gray-700 mb-1">
-                                            Reactivation OTP
-                                        </label>
-                                        <input
-                                            type="text"
-                                            inputMode="numeric"
-                                            autoComplete="one-time-code"
-                                            required
-                                            placeholder="Enter 6-digit OTP"
-                                            value={reactivationOtp}
-                                            onChange={(e) => setReactivationOtp(e.target.value)}
-                                            className="landing-field font-mono text-center tracking-widest text-base"
-                                        />
-                                    </div>
-
-                                    <button
-                                        type="submit"
-                                        disabled={submitting || !reactivationOtp.trim()}
-                                        className="landing-submit-btn"
-                                    >
-                                        {submitting
-                                            ? 'Activating & Signing In...'
-                                            : 'Verify OTP & Sign In'}
-                                    </button>
-                                </form>
-
-                                <div className="flex items-center justify-between text-xs pt-1">
-                                    <button
-                                        type="button"
-                                        disabled={resendingReactivationOtp || submitting}
-                                        onClick={handleSendReactivationOtp}
-                                        className="inline-flex items-center gap-1.5 font-semibold text-[#1D4B2C] hover:underline disabled:opacity-50"
-                                    >
-                                        <RotateCcw className="w-3.5 h-3.5" />
-                                        <span>
-                                            {resendingReactivationOtp ? 'Resending...' : 'Resend OTP'}
-                                        </span>
-                                    </button>
-
-                                    <button
-                                        type="button"
-                                        disabled={submitting || resendingReactivationOtp}
-                                        onClick={() => {
-                                            resetReactivationState();
-                                            setErrorMsg('');
-                                            setSuccessMsg('');
-                                        }}
-                                        className="text-gray-500 hover:text-gray-800 hover:underline disabled:opacity-50"
-                                    >
-                                        Back to Sign In
-                                    </button>
-                                </div>
-                            </div>
+                            <OtpVerificationCard
+                                inputId="reactivation-otp-input"
+                                title="Reactivate your account"
+                                recipientEmail={reactivationOtpSentTo || reactivationDwccEmail}
+                                termLabel={reactivationTermLabel}
+                                bannerMessage={otpSentBanner || successMsg}
+                                otpValue={reactivationOtp}
+                                onOtpChange={setReactivationOtp}
+                                onSubmit={handleVerifyReactivationOtp}
+                                submitting={submitting}
+                                submitLabel="Verify Code & Sign In"
+                                submittingLabel="Activating & Signing In..."
+                                onResend={handleResendReactivationOtp}
+                                resending={resendingReactivationOtp}
+                                backLabel="Back to Sign In"
+                                onBack={() => {
+                                    resetReactivationState();
+                                    setErrorMsg('');
+                                    setSuccessMsg('');
+                                }}
+                            />
                         )}
 
                         {activeTab === 'signup' && signupStep === 'form' && (
@@ -1189,7 +1234,7 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                                     </div>
 
                                     <button type="submit" disabled={submitting} className="landing-submit-btn">
-                                        {submitting ? 'Sending OTP...' : 'Verify & Create Account'}
+                                        {submitting ? 'Sending Verification Code...' : 'Verify & Create Account'}
                                     </button>
                                 </form>
 
@@ -1207,74 +1252,28 @@ export default function LandingPortal({ initialTab = 'signin' }) {
                         )}
 
                         {activeTab === 'signup' && signupStep === 'otp' && (
-                            <div className="space-y-4">
-                                <div className="text-center">
-                                    <div className="w-10 h-10 rounded-full bg-emerald-50 border border-emerald-200 text-[#1D4B2C] flex items-center justify-center mx-auto mb-2.5">
-                                        <KeyRound className="w-5 h-5" />
-                                    </div>
-                                    <h2 className="text-xl font-bold text-gray-900">
-                                        Activate your account
-                                    </h2>
-                                    <p className="text-xs text-gray-500 mt-1">
-                                        Enter the one-time password (OTP) sent to{' '}
-                                        <span className="font-semibold text-gray-800">
-                                            {pendingOtpEmail || signupEmail}
-                                        </span>
-                                    </p>
-                                </div>
-
-                                <form onSubmit={handleVerifyOtp} className="space-y-4">
-                                    <div>
-                                        <label className="block text-xs font-semibold text-gray-700 mb-1.5">
-                                            One-Time Password (OTP)
-                                        </label>
-                                        <input
-                                            type="text"
-                                            inputMode="numeric"
-                                            autoComplete="one-time-code"
-                                            required
-                                            placeholder="Enter OTP code"
-                                            value={otpCode}
-                                            onChange={(e) => setOtpCode(e.target.value)}
-                                            className="landing-field font-mono text-center tracking-widest text-base"
-                                        />
-                                    </div>
-
-                                    <button
-                                        type="submit"
-                                        disabled={submitting || !otpCode.trim()}
-                                        className="landing-submit-btn"
-                                    >
-                                        {submitting ? 'Activating Account...' : 'Verify OTP & Activate Account'}
-                                    </button>
-                                </form>
-
-                                <div className="flex items-center justify-between text-xs pt-1">
-                                    <button
-                                        type="button"
-                                        disabled={resendingOtp || submitting}
-                                        onClick={handleResendOtp}
-                                        className="inline-flex items-center gap-1.5 font-semibold text-[#1D4B2C] hover:underline disabled:opacity-50"
-                                    >
-                                        <RotateCcw className="w-3.5 h-3.5" />
-                                        <span>{resendingOtp ? 'Resending...' : 'Resend OTP'}</span>
-                                    </button>
-
-                                    <button
-                                        type="button"
-                                        disabled={submitting || resendingOtp}
-                                        onClick={() => {
-                                            setSignupStep('form');
-                                            setOtpCode('');
-                                            setErrorMsg('');
-                                            setSuccessMsg('');
-                                        }}
-                                        className="text-gray-500 hover:text-gray-800 hover:underline disabled:opacity-50"
-                                    >
-                                        Edit registration details
-                                    </button>
-                                </div>
-                            </div>
+                            <OtpVerificationCard
+                                inputId="signup-otp-input"
+                                title="Activate your account"
+                                recipientEmail={pendingOtpEmail || signupEmail}
+                                bannerMessage={otpSentBanner || successMsg}
+                                otpValue={otpCode}
+                                onOtpChange={setOtpCode}
+                                onSubmit={handleVerifyOtp}
+                                submitting={submitting}
+                                submitLabel="Verify Code & Activate Account"
+                                submittingLabel="Activating Account..."
+                                onResend={handleResendOtp}
+                                resending={resendingOtp}
+                                backLabel="Edit registration details"
+                                onBack={() => {
+                                    setSignupStep('form');
+                                    setOtpCode('');
+                                    setOtpSentBanner('');
+                                    setErrorMsg('');
+                                    setSuccessMsg('');
+                                }}
+                            />
                         )}
 
                         {activeTab === 'verify' && (

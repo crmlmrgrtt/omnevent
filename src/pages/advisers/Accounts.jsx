@@ -21,20 +21,17 @@ import {
   Loader2,
   Lock,
   UserCheck,
-  Calendar,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
+import { supabase } from '../../lib/supabaseClient';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 import {
   ADVISER_NAV_ITEMS,
   normalizeSchoolYear,
   formatDisplaySchoolYear,
-  resolveAcademicTerm,
 } from './Overview';
 
-const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
-const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
 const ACADEMIC_TERM_COVERAGE = ['1st Semester', '2nd Semester'];
 
 function sanitizeSemester(sem) {
@@ -50,36 +47,93 @@ function sanitizeSemester(sem) {
   return clean;
 }
 
-function readSharedSchoolYears() {
-  try {
-    const years = new Set();
-    const rawList = localStorage.getItem(SHARED_SY_STORAGE_KEY);
-    if (rawList) {
-      const parsed = JSON.parse(rawList);
-      if (Array.isArray(parsed)) {
-        parsed.forEach((y) => {
-          const norm = normalizeSchoolYear(y);
-          if (norm) years.add(norm);
-        });
-      }
-    }
-    const activeSY = normalizeSchoolYear(
-      localStorage.getItem(SHARED_ACTIVE_SY_KEY) || ''
-    );
-    if (activeSY) years.add(activeSY);
+function extractAcademicYearRowsFromDatabase(sourceObj = {}) {
+  if (!sourceObj || typeof sourceObj !== 'object') return [];
+  if (Array.isArray(sourceObj.academic_years)) return sourceObj.academic_years;
+  if (Array.isArray(sourceObj.academicYears)) return sourceObj.academicYears;
+  if (Array.isArray(sourceObj.rows)) return sourceObj.rows;
+  return [];
+}
 
-    return Array.from(years).sort((a, b) =>
-      b.localeCompare(a, undefined, { numeric: true })
-    );
-  } catch {
-    return [];
+function getNumericAcademicYearId(row) {
+  if (!row || typeof row !== 'object') return -Infinity;
+  const rawId = row.academic_year_id ?? row.id ?? row.sy_id ?? row.academicYearId;
+  const num = Number(rawId);
+  return Number.isFinite(num) ? num : -Infinity;
+}
+
+function sortAcademicYearRowsAsc(rows = []) {
+  const validRows = Array.isArray(rows)
+    ? rows.filter((row) => row && typeof row === 'object')
+    : [];
+
+  const hasNumericIds = validRows.some(
+    (row) => getNumericAcademicYearId(row) !== -Infinity
+  );
+
+  if (!hasNumericIds) return validRows;
+
+  return [...validRows].sort(
+    (a, b) => getNumericAcademicYearId(a) - getNumericAcademicYearId(b)
+  );
+}
+
+function compareAcademicYearsDesc(a, b) {
+  return String(b || '').localeCompare(String(a || ''), undefined, {
+    numeric: true,
+  });
+}
+
+function getLastAcademicYearRow(rows = []) {
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  const orderedAsc = sortAcademicYearRowsAsc(rows);
+  if (orderedAsc.length > 0) {
+    return orderedAsc[orderedAsc.length - 1];
   }
+  return rows[rows.length - 1];
+}
+
+function extractSchoolYearsDescFromRows(rows = []) {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  const years = rows
+    .map((row) =>
+      typeof row === 'string'
+        ? row
+        : row?.school_year ?? row?.schoolYear ?? ''
+    )
+    .map(normalizeSchoolYear)
+    .filter(Boolean);
+
+  return Array.from(new Set(years)).sort(compareAcademicYearsDesc);
+}
+
+function pickLastAcademicYearAndSemester(rows = []) {
+  const lastRow = getLastAcademicYearRow(rows);
+  if (!lastRow) {
+    return { schoolYear: '', semester: '' };
+  }
+
+  if (typeof lastRow === 'string') {
+    return {
+      schoolYear: normalizeSchoolYear(lastRow),
+      semester: '',
+    };
+  }
+
+  return {
+    schoolYear: normalizeSchoolYear(
+      lastRow?.school_year ?? lastRow?.schoolYear ?? ''
+    ),
+    semester: sanitizeSemester(
+      lastRow?.active_semester ?? lastRow?.semester ?? lastRow?.term ?? ''
+    ),
+  };
 }
 
 /**
- * Resolves covered terms for an officer account. Because a department officer
- * covers the whole academic year (1st Semester, 2nd Semester),
- * defaults to the full academic year coverage unless a specific single term is stored.
+- Resolves covered terms for an officer account. Because a department officer
+- covers the whole academic year (1st Semester, 2nd Semester),
+- defaults to the full academic year coverage unless a specific single term is stored.
  */
 function resolveOfficerCoverage(item) {
   if (Array.isArray(item?.covered_terms) && item.covered_terms.length > 0) {
@@ -126,8 +180,8 @@ function isExcludedStaffRole(roleName = '') {
 }
 
 /**
- * Generates next officer DWCC ID in OFF-(School Code)-(Number) format
- * based on existing accounts in the directory.
+- Generates next officer DWCC ID in OFF-(School Code)-(Number) format
+- based on existing accounts in the directory.
  */
 function generateNextOfficerDwccId(departmentCode = '', existingAccounts = []) {
   const cleanSchoolCode = String(departmentCode || '')
@@ -156,7 +210,7 @@ function generateNextOfficerDwccId(departmentCode = '', existingAccounts = []) {
 }
 
 /**
- * Generates a strong initial password for credential handoff.
+- Generates a strong initial password for credential handoff.
  */
 function generateInitialPassword(length = 12) {
   const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
@@ -187,16 +241,11 @@ function generateInitialPassword(length = 12) {
   return chars.join('');
 }
 
-export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) {
+export default function Accounts() {
   const authContext = useAuth();
   const outletContext = useOutletContext() || {};
 
   const profile = authContext?.profile || outletContext?.profile || null;
-  const effectiveAcademicTerm =
-    propAcademicTerm ??
-    outletContext?.activeAcademicTerm ??
-    authContext?.activeAcademicTerm ??
-    null;
 
   const departmentId = Number(
     outletContext?.departmentId ?? profile?.department_id ?? 0
@@ -210,29 +259,18 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
     profile?.departments?.department_code ||
     'SIT';
 
-  const parentTerm = useMemo(
-    () =>
-      resolveAcademicTerm(
-        effectiveAcademicTerm,
-        outletContext?.schoolYear || '',
-        outletContext?.semester || ''
-      ),
-    [effectiveAcademicTerm, outletContext?.schoolYear, outletContext?.semester]
-  );
-
   const onSelectSY = outletContext?.onSelectSchoolYear;
   const onSelectSem = outletContext?.onSelectSemester;
 
   const userSelectedSYRef = useRef(false);
   const userSelectedSemRef = useRef(false);
+  const lastAcademicYearAppliedRef = useRef(false);
   const copyTimerRef = useRef(null);
 
-  const [schoolYear, setSchoolYear] = useState(parentTerm.schoolYear);
-  const [semester, setSemester] = useState(parentTerm.semester);
-  const [backendActiveSY, setBackendActiveSY] = useState('');
-  const [availableSchoolYears, setAvailableSchoolYears] = useState(() =>
-    readSharedSchoolYears()
-  );
+  const [schoolYear, setSchoolYear] = useState('');
+  const [semester, setSemester] = useState('');
+  const [lastDbSchoolYear, setLastDbSchoolYear] = useState('');
+  const [availableSchoolYears, setAvailableSchoolYears] = useState([]);
   const [semesterOptions, setSemesterOptions] = useState(ACADEMIC_TERM_COVERAGE);
   const [termsLoaded, setTermsLoaded] = useState(false);
 
@@ -289,29 +327,6 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
     };
   }, []);
 
-  useEffect(() => {
-    if (!effectiveAcademicTerm) return;
-    const resolved = resolveAcademicTerm(effectiveAcademicTerm, '', '');
-    if (!userSelectedSYRef.current && resolved.schoolYear) {
-      setSchoolYear(resolved.schoolYear);
-    }
-    if (!userSelectedSemRef.current && resolved.semester) {
-      setSemester(resolved.semester);
-    }
-  }, [effectiveAcademicTerm]);
-
-  useEffect(() => {
-    if (!userSelectedSYRef.current && parentTerm.schoolYear) {
-      setSchoolYear(parentTerm.schoolYear);
-    }
-  }, [parentTerm.schoolYear]);
-
-  useEffect(() => {
-    if (!userSelectedSemRef.current && parentTerm.semester) {
-      setSemester(parentTerm.semester);
-    }
-  }, [parentTerm.semester]);
-
   const handleSchoolYearFilterChange = useCallback(
     (nextVal) => {
       userSelectedSYRef.current = true;
@@ -338,83 +353,108 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
     [onSelectSem]
   );
 
+  // Fetch academic years strictly from `academic_years`, sort dropdown descending, and default to the last row
   useEffect(() => {
     let active = true;
 
-    async function loadAcademicTerms() {
+    async function loadAcademicYearsFromTable() {
       try {
-        const res = await callProxy('getAcademicTerms', {
-          departmentId,
-        });
-        const termData = res?.data || res || {};
-        const years = Array.isArray(termData.schoolYears)
-          ? termData.schoolYears.map(normalizeSchoolYear).filter(Boolean)
-          : [];
-        const sems = Array.isArray(termData.semesters)
-          ? termData.semesters.map(sanitizeSemester).filter(Boolean)
-          : [];
-        const activeFromApi = normalizeSchoolYear(termData.activeSchoolYear || '');
+        let ayRows = [];
 
-        if (!active) return;
-        setBackendActiveSY(activeFromApi);
-        setAvailableSchoolYears((prev) =>
-          Array.from(
-            new Set([...years, ...prev, ...readSharedSchoolYears()])
-          ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
-        );
-        if (sems.length > 0) {
-          setSemesterOptions(
-            Array.from(new Set([...ACADEMIC_TERM_COVERAGE, ...sems]))
-          );
-        }
+        if (supabase) {
+          const { data: tableData, error: tableError } = await supabase
+            .from('academic_years')
+            .select(
+              'academic_year_id, school_year, active_semester, is_active, created_at'
+            )
+            .order('academic_year_id', { ascending: true });
 
-        if (!userSelectedSYRef.current) {
-          const nextSY = normalizeSchoolYear(
-            activeFromApi || years[0] || parentTerm.schoolYear || ''
-          );
-          if (nextSY) {
-            setSchoolYear((prev) => prev || nextSY);
-            if (typeof onSelectSY === 'function') {
-              onSelectSY(nextSY);
-            }
+          if (!tableError && Array.isArray(tableData)) {
+            ayRows = tableData;
           }
         }
 
-        if (!userSelectedSemRef.current) {
-          const nextSem = sanitizeSemester(
-            termData.activeSemester || parentTerm.semester || ''
+        if (ayRows.length === 0) {
+          const res = await callProxy('getAcademicTerms', {
+            departmentId,
+            table: 'academic_years',
+            sourceTable: 'academic_years',
+            includeAllAcademicYears: true,
+          });
+          const termData = res?.data || res || {};
+          ayRows = extractAcademicYearRowsFromDatabase(termData);
+        }
+
+        const yearsDescFromTable = extractSchoolYearsDescFromRows(ayRows);
+        const lastTerm = pickLastAcademicYearAndSemester(ayRows);
+
+        const semsFromTable = Array.from(
+          new Set(
+            ayRows
+              .map((row) =>
+                typeof row === 'object'
+                  ? sanitizeSemester(
+                      row?.active_semester ?? row?.semester ?? row?.term ?? ''
+                    )
+                  : ''
+              )
+              .filter(Boolean)
+          )
+        );
+
+        if (!active) return;
+
+        setAvailableSchoolYears(yearsDescFromTable);
+        if (semsFromTable.length > 0 || lastTerm.semester) {
+          setSemesterOptions(
+            Array.from(
+              new Set([
+                ...ACADEMIC_TERM_COVERAGE,
+                ...(lastTerm.semester ? [lastTerm.semester] : []),
+                ...semsFromTable,
+              ])
+            )
           );
-          if (nextSem) {
-            setSemester((prev) => prev || nextSem);
-            if (typeof onSelectSem === 'function') {
-              onSelectSem(nextSem);
+        }
+
+        if (lastTerm.schoolYear) {
+          setLastDbSchoolYear(lastTerm.schoolYear);
+        }
+
+        if (!lastAcademicYearAppliedRef.current) {
+          lastAcademicYearAppliedRef.current = true;
+          if (!userSelectedSYRef.current) {
+            setSchoolYear(lastTerm.schoolYear);
+            if (typeof onSelectSY === 'function' && lastTerm.schoolYear) {
+              onSelectSY(lastTerm.schoolYear);
+            }
+          }
+          if (!userSelectedSemRef.current) {
+            setSemester(lastTerm.semester);
+            if (typeof onSelectSem === 'function' && lastTerm.semester) {
+              onSelectSem(lastTerm.semester);
             }
           }
         }
       } catch {
         if (!active) return;
-        setAvailableSchoolYears((prev) =>
-          Array.from(new Set([...prev, ...readSharedSchoolYears()])).sort(
-            (a, b) => b.localeCompare(a, undefined, { numeric: true })
-          )
-        );
+        setAvailableSchoolYears([]);
         setSemesterOptions(ACADEMIC_TERM_COVERAGE);
+        if (!lastAcademicYearAppliedRef.current) {
+          lastAcademicYearAppliedRef.current = true;
+          if (!userSelectedSYRef.current) setSchoolYear('');
+          if (!userSelectedSemRef.current) setSemester('');
+        }
       } finally {
         if (active) setTermsLoaded(true);
       }
     }
 
-    loadAcademicTerms();
+    loadAcademicYearsFromTable();
     return () => {
       active = false;
     };
-  }, [
-    departmentId,
-    parentTerm.schoolYear,
-    parentTerm.semester,
-    onSelectSY,
-    onSelectSem,
-  ]);
+  }, [departmentId, onSelectSY, onSelectSem]);
 
   const loadOfficerAccounts = useCallback(
     async (isManualRefresh = false) => {
@@ -447,27 +487,24 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
             ? payloadData.users
             : [];
 
-        const payloadActiveSY = normalizeSchoolYear(
-          payloadData?.activeSchoolYear || payloadData?.active_school_year || ''
-        );
-        if (payloadActiveSY) {
-          setBackendActiveSY(payloadActiveSY);
-        }
-
-        if (
-          Array.isArray(payloadData?.availableSchoolYears) &&
-          payloadData.availableSchoolYears.length > 0
-        ) {
-          setAvailableSchoolYears((prev) =>
-            Array.from(
-              new Set([
-                ...prev,
-                ...payloadData.availableSchoolYears
-                  .map(normalizeSchoolYear)
-                  .filter(Boolean),
-              ])
-            ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
-          );
+        const payloadAyRows = extractAcademicYearRowsFromDatabase(payloadData);
+        if (payloadAyRows.length > 0 && availableSchoolYears.length === 0) {
+          const yearsDescFromPayload =
+            extractSchoolYearsDescFromRows(payloadAyRows);
+          const lastTerm = pickLastAcademicYearAndSemester(payloadAyRows);
+          setAvailableSchoolYears(yearsDescFromPayload);
+          if (lastTerm.schoolYear) {
+            setLastDbSchoolYear(lastTerm.schoolYear);
+          }
+          if (!lastAcademicYearAppliedRef.current) {
+            lastAcademicYearAppliedRef.current = true;
+            if (!userSelectedSYRef.current) {
+              setSchoolYear(lastTerm.schoolYear);
+            }
+            if (!userSelectedSemRef.current) {
+              setSemester(lastTerm.semester);
+            }
+          }
         }
 
         setAllDirectoryAccounts(list);
@@ -476,10 +513,10 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
           .filter((item) => {
             const roleName = String(
               item?.role_name ||
-              (Array.isArray(item?.roles)
-                ? item.roles[0]?.role_name
-                : item?.roles?.role_name) ||
-              ''
+                (Array.isArray(item?.roles)
+                  ? item.roles[0]?.role_name
+                  : item?.roles?.role_name) ||
+                ''
             ).toLowerCase();
 
             if (isExcludedStaffRole(roleName)) return false;
@@ -526,7 +563,7 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
         }
       }
     },
-    [departmentId]
+    [departmentId, availableSchoolYears.length]
   );
 
   useEffect(() => {
@@ -534,32 +571,18 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
     loadOfficerAccounts(false);
   }, [termsLoaded, loadOfficerAccounts]);
 
-  const dbSchoolYearOptions = useMemo(() => {
-    return Array.from(
-      new Set(availableSchoolYears.map(normalizeSchoolYear).filter(Boolean))
-    ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-  }, [availableSchoolYears]);
-
-  const combinedSemesterOptions = useMemo(() => {
-    return Array.from(
-      new Set([
-        ...ACADEMIC_TERM_COVERAGE,
-        ...semesterOptions.map(sanitizeSemester).filter(Boolean),
-      ])
-    );
-  }, [semesterOptions]);
-
   const idSourceAccounts = useMemo(
     () => (allDirectoryAccounts.length > 0 ? allDirectoryAccounts : officers),
     [allDirectoryAccounts, officers]
   );
 
   const targetAcademicYearForCreation = useMemo(() => {
-    if (backendActiveSY) return backendActiveSY;
-    if (normalizedSchoolYear) return normalizedSchoolYear;
-    if (dbSchoolYearOptions.length > 0) return dbSchoolYearOptions[0];
+    if (lastDbSchoolYear) return lastDbSchoolYear;
+    if (availableSchoolYears.length > 0) {
+      return normalizeSchoolYear(availableSchoolYears[0]);
+    }
     return '';
-  }, [backendActiveSY, normalizedSchoolYear, dbSchoolYearOptions]);
+  }, [lastDbSchoolYear, availableSchoolYears]);
 
   const existingActiveOfficerForAcademicYear = useMemo(() => {
     if (!targetAcademicYearForCreation) return null;
@@ -568,7 +591,7 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
         (o) =>
           o.is_active &&
           normalizeSchoolYear(o.created_school_year) ===
-          targetAcademicYearForCreation
+            targetAcademicYearForCreation
       ) || null
     );
   }, [officers, targetAcademicYearForCreation]);
@@ -581,7 +604,7 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
     if (!targetAcademicYearForCreation) {
       setBannerNotice({
         type: 'error',
-        text: 'No active academic year is available. Ask ISSO to activate an academic year first.',
+        text: 'No academic year found in academic_years table.',
       });
       return;
     }
@@ -591,8 +614,9 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
         type: 'error',
         text: `Only one active officer account is allowed per academic year (covering 1st Semester and 2nd Semester). Academic Year ${formatDisplaySchoolYear(
           targetAcademicYearForCreation
-        )} already has an active officer account (${existingActiveOfficerForAcademicYear.fullname
-          } · ${existingActiveOfficerForAcademicYear.dwcc_id_number}).`,
+        )} already has an active officer account (${
+          existingActiveOfficerForAcademicYear.fullname
+        } · ${existingActiveOfficerForAcademicYear.dwcc_id_number}).`,
       });
       return;
     }
@@ -789,10 +813,10 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
         prev.map((row) =>
           row.user_id === officer.user_id
             ? {
-              ...row,
-              account_status: nextStatus,
-              is_active: false,
-            }
+                ...row,
+                account_status: nextStatus,
+                is_active: false,
+              }
             : row
         )
       );
@@ -822,7 +846,7 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
     const activeSY = targetAcademicYearForCreation;
 
     if (!activeSY) {
-      setFormError('No active academic year is available.');
+      setFormError('No academic year found in academic_years table.');
       return;
     }
 
@@ -830,7 +854,9 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
       setFormError(
         `Only one active officer account is allowed per academic year (covering 1st Semester and 2nd Semester). Academic Year ${formatDisplaySchoolYear(
           activeSY
-        )} already has an active officer account (${existingActiveOfficerForAcademicYear.fullname}).`
+        )} already has an active officer account (${
+          existingActiveOfficerForAcademicYear.fullname
+        }).`
       );
       return;
     }
@@ -845,7 +871,7 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
 
     if (!finalDwccId || !officerName || !email || !activeSY) {
       setFormError(
-        'ID number, name, DWCC email, and active academic year are required.'
+        'ID number, name, DWCC email, and academic year are required.'
       );
       return;
     }
@@ -971,12 +997,14 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
     return (
       <span className="inline-flex flex-col ml-1 align-middle text-[#1D4B2C]/45">
         <ChevronUp
-          className={`w-2.5 h-2.5 -mb-0.5 ${isActive && sortDir === 'asc' ? 'text-[#1D4B2C]' : ''
-            }`}
+          className={`w-2.5 h-2.5 -mb-0.5 ${
+            isActive && sortDir === 'asc' ? 'text-[#1D4B2C]' : ''
+          }`}
         />
         <ChevronDown
-          className={`w-2.5 h-2.5 ${isActive && sortDir === 'desc' ? 'text-[#1D4B2C]' : ''
-            }`}
+          className={`w-2.5 h-2.5 ${
+            isActive && sortDir === 'desc' ? 'text-[#1D4B2C]' : ''
+          }`}
         />
       </span>
     );
@@ -1031,7 +1059,7 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
               onChange={(e) => handleSchoolYearFilterChange(e.target.value)}
               className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
             >
-              <option value="">All School Years</option>
+              <option value="">All Academic Years</option>
               {availableSchoolYears.map((yr) => {
                 const norm = normalizeSchoolYear(yr);
                 return (
@@ -1072,11 +1100,10 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
     [
       normalizedSchoolYear,
       handleSchoolYearFilterChange,
-      dbSchoolYearOptions,
-      backendActiveSY,
+      availableSchoolYears,
       semester,
       handleSemesterFilterChange,
-      combinedSemesterOptions,
+      semesterOptions,
     ]
   );
 
@@ -1121,8 +1148,9 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-gray-200 bg-white hover:bg-[#F2F7F4] hover:border-[#C6DFCF] hover:text-[#1D4B2C] text-xs font-semibold text-gray-700 transition-colors disabled:opacity-50 cursor-pointer"
                   >
                     <RefreshCw
-                      className={`w-3.5 h-3.5 ${loading || refreshing ? 'animate-spin' : ''
-                        }`}
+                      className={`w-3.5 h-3.5 ${
+                        loading || refreshing ? 'animate-spin' : ''
+                      }`}
                     />
                     <span>Sync Data</span>
                   </button>
@@ -1133,14 +1161,14 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
                     onClick={openCreateOfficerModal}
                     title={
                       !targetAcademicYearForCreation
-                        ? 'No active academic year available'
+                        ? 'No academic year available in academic_years table'
                         : existingActiveOfficerForAcademicYear
                           ? `Academic Year ${formatDisplaySchoolYear(
-                            targetAcademicYearForCreation
-                          )} already has an active officer account`
+                              targetAcademicYearForCreation
+                            )} already has an active officer account`
                           : `Create officer account for A.Y. ${formatDisplaySchoolYear(
-                            targetAcademicYearForCreation
-                          )} (1st Sem, 2nd Sem)`
+                              targetAcademicYearForCreation
+                            )} (1st Sem, 2nd Sem)`
                     }
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-[#1D4B2C] hover:bg-[#153921] text-white transition-colors shadow-2xs disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-[#1D4B2C] cursor-pointer"
                   >
@@ -1170,9 +1198,9 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
                   <p className="font-bold text-gray-900 mt-0.5">
                     {targetAcademicYearForCreation
                       ? `A.Y. ${formatDisplaySchoolYear(
-                        targetAcademicYearForCreation
-                      )} · 1st & 2nd Semester`
-                      : 'No active academic year set'}
+                          targetAcademicYearForCreation
+                        )} · 1st & 2nd Semester`
+                      : 'No academic year set'}
                   </p>
                 </div>
                 {!loading && existingActiveOfficerForAcademicYear ? (
@@ -1184,8 +1212,8 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10.5px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
                     <AlertCircle className="w-3 h-3" />
                     {targetAcademicYearForCreation
-                      ? 'No active academic year'
-                      : 'Awaiting active academic year'}
+                      ? 'Ready for assignment'
+                      : 'No academic year in table'}
                   </span>
                 )}
               </div>
@@ -1204,10 +1232,11 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
           {/* FEEDBACK BANNER */}
           {bannerNotice && (
             <div
-              className={`flex items-center justify-between gap-3 px-4 py-3 rounded-xl border text-xs font-medium ${bannerNotice.type === 'success'
+              className={`flex items-center justify-between gap-3 px-4 py-3 rounded-xl border text-xs font-medium ${
+                bannerNotice.type === 'success'
                   ? 'bg-[#E1EFE6] border-[#C5D9CE] text-[#1D4B2C]'
                   : 'bg-red-50 border-red-200 text-red-700'
-                }`}
+              }`}
             >
               <div className="flex items-center gap-2">
                 {bannerNotice.type === 'success' ? (
@@ -1291,10 +1320,11 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
                 );
                 setCurrentPage(1);
               }}
-              className={`text-left rounded-2xl border p-5 shadow-2xs transition-colors flex items-start justify-between gap-3 cursor-pointer ${statusFilter === 'active'
+              className={`text-left rounded-2xl border p-5 shadow-2xs transition-colors flex items-start justify-between gap-3 cursor-pointer ${
+                statusFilter === 'active'
                   ? 'border-[#1D4B2C] bg-[#F7FAF8]'
                   : 'border-gray-200/90 bg-white hover:border-[#1D4B2C]/50'
-                }`}
+              }`}
             >
               <div>
                 <p className="text-xs font-medium text-gray-500">
@@ -1321,10 +1351,11 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
                 );
                 setCurrentPage(1);
               }}
-              className={`text-left rounded-2xl border p-5 shadow-2xs transition-colors flex items-start justify-between gap-3 cursor-pointer ${statusFilter === 'closed'
+              className={`text-left rounded-2xl border p-5 shadow-2xs transition-colors flex items-start justify-between gap-3 cursor-pointer ${
+                statusFilter === 'closed'
                   ? 'border-[#1D4B2C] bg-[#F7FAF8]'
                   : 'border-gray-200/90 bg-white hover:border-[#1D4B2C]/50'
-                }`}
+              }`}
             >
               <div>
                 <p className="text-xs font-medium text-gray-500">
@@ -1349,10 +1380,11 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
                 setStatusFilter('all');
                 setCurrentPage(1);
               }}
-              className={`text-left rounded-2xl border p-5 shadow-2xs transition-colors flex items-start justify-between gap-3 cursor-pointer ${statusFilter === 'all'
+              className={`text-left rounded-2xl border p-5 shadow-2xs transition-colors flex items-start justify-between gap-3 cursor-pointer ${
+                statusFilter === 'all'
                   ? 'border-[#1D4B2C] bg-[#F7FAF8]'
                   : 'border-gray-200/90 bg-white hover:border-[#1D4B2C]/50'
-                }`}
+              }`}
             >
               <div>
                 <p className="text-xs font-medium text-gray-500">
@@ -1391,17 +1423,19 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
                     setStatusFilter('all');
                     setCurrentPage(1);
                   }}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors border cursor-pointer ${statusFilter === 'all'
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors border cursor-pointer ${
+                    statusFilter === 'all'
                       ? 'bg-[#E1EFE6] border-[#C5D9CE] text-[#1D4B2C]'
                       : 'bg-white border-gray-200 text-gray-600 hover:bg-[#F2F7F4]'
-                    }`}
+                  }`}
                 >
                   <span>All Officers</span>
                   <span
-                    className={`px-1.5 rounded-full text-[10.5px] font-bold tabular-nums ${statusFilter === 'all'
+                    className={`px-1.5 rounded-full text-[10.5px] font-bold tabular-nums ${
+                      statusFilter === 'all'
                         ? 'bg-white text-[#1D4B2C]'
                         : 'bg-gray-100 text-gray-600'
-                      }`}
+                    }`}
                   >
                     {counts.totalOfficers}
                   </span>
@@ -1413,17 +1447,19 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
                     setStatusFilter('active');
                     setCurrentPage(1);
                   }}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors border cursor-pointer ${statusFilter === 'active'
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors border cursor-pointer ${
+                    statusFilter === 'active'
                       ? 'bg-[#E1EFE6] border-[#C5D9CE] text-[#1D4B2C]'
                       : 'bg-white border-gray-200 text-gray-600 hover:bg-[#F2F7F4]'
-                    }`}
+                  }`}
                 >
                   <span>Active</span>
                   <span
-                    className={`px-1.5 rounded-full text-[10.5px] font-bold tabular-nums ${statusFilter === 'active'
+                    className={`px-1.5 rounded-full text-[10.5px] font-bold tabular-nums ${
+                      statusFilter === 'active'
                         ? 'bg-white text-[#1D4B2C]'
                         : 'bg-gray-100 text-gray-600'
-                      }`}
+                    }`}
                   >
                     {counts.activeCount}
                   </span>
@@ -1435,17 +1471,19 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
                     setStatusFilter('closed');
                     setCurrentPage(1);
                   }}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors border cursor-pointer ${statusFilter === 'closed'
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors border cursor-pointer ${
+                    statusFilter === 'closed'
                       ? 'bg-[#E1EFE6] border-[#C5D9CE] text-[#1D4B2C]'
                       : 'bg-white border-gray-200 text-gray-600 hover:bg-[#F2F7F4]'
-                    }`}
+                  }`}
                 >
                   <span>Closed</span>
                   <span
-                    className={`px-1.5 rounded-full text-[10.5px] font-bold tabular-nums ${statusFilter === 'closed'
+                    className={`px-1.5 rounded-full text-[10.5px] font-bold tabular-nums ${
+                      statusFilter === 'closed'
                         ? 'bg-white text-[#1D4B2C]'
                         : 'bg-gray-100 text-gray-600'
-                      }`}
+                    }`}
                   >
                     {counts.closedCount}
                   </span>
@@ -1580,20 +1618,21 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
                       const isBusy = busyUserId === officer.user_id;
                       const createdDateLabel = officer.created_ts
                         ? new Date(officer.created_ts).toLocaleDateString(
-                          'en-US',
-                          {
-                            month: 'short',
-                            day: 'numeric',
-                            year: 'numeric',
-                          }
-                        )
+                            'en-US',
+                            {
+                              month: 'short',
+                              day: 'numeric',
+                              year: 'numeric',
+                            }
+                          )
                         : '—';
 
                       return (
                         <tr
                           key={officer.user_id}
-                          className={`transition-colors hover:bg-[#F2F7F4]/80 ${idx % 2 === 1 ? 'bg-[#FAFDFB]' : 'bg-white'
-                            }`}
+                          className={`transition-colors hover:bg-[#F2F7F4]/80 ${
+                            idx % 2 === 1 ? 'bg-[#FAFDFB]' : 'bg-white'
+                          }`}
                         >
                           <td className="py-3.5 px-4 whitespace-nowrap">
                             <span className="inline-block px-2 py-0.5 rounded bg-[#E1EFE6]/70 text-[#1D4B2C] font-mono text-[10.5px] font-semibold">
@@ -1720,10 +1759,11 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
                     key={pageNum}
                     type="button"
                     onClick={() => setCurrentPage(pageNum)}
-                    className={`w-8 h-8 rounded-xl text-xs font-bold transition-colors cursor-pointer tabular-nums ${pageNum === safePage
+                    className={`w-8 h-8 rounded-xl text-xs font-bold transition-colors cursor-pointer tabular-nums ${
+                      pageNum === safePage
                         ? 'bg-[#1D4B2C] text-white'
                         : 'border border-gray-200 bg-white text-gray-700 hover:bg-[#F2F7F4] hover:border-[#C6DFCF] hover:text-[#1D4B2C]'
-                      }`}
+                    }`}
                   >
                     {pageNum}
                   </button>
@@ -1985,7 +2025,7 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
 
               <div>
                 <label className="block text-xs font-semibold text-gray-700 mb-1">
-                  Academic Year (Active)
+                  Academic Year (Latest)
                 </label>
                 <input
                   type="text"
@@ -1994,7 +2034,7 @@ export default function Accounts({ activeAcademicTerm: propAcademicTerm } = {}) 
                   value={
                     formatDisplaySchoolYear(
                       newOfficerForm.academic_year ||
-                      targetAcademicYearForCreation
+                        targetAcademicYearForCreation
                     ) || '—'
                   }
                   className="w-full px-3.5 py-2 rounded-xl border border-gray-200 bg-gray-50 text-gray-700 font-medium text-xs cursor-not-allowed focus:outline-none"

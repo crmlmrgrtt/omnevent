@@ -3,13 +3,10 @@ import { useNavigate } from 'react-router-dom';
 import {
   LayoutGrid,
   Users,
-  FileCheck2,
   Database,
   ShieldAlert,
   RefreshCw,
   CheckCircle2,
-  XCircle,
-  ArrowRight,
   Activity,
   Lock,
   AlertTriangle,
@@ -22,7 +19,6 @@ import SidebarLayout from '../../shared/SidebarLayout';
 export const ISSO_NAV_ITEMS = [
   { label: 'Overview', to: '/isso/overview', icon: LayoutGrid },
   { label: 'Account Management', to: '/isso/accounts', icon: Users },
-  { label: 'Alumni Petitions', to: '/isso/petitions', icon: FileCheck2 },
   { label: '5-Yr Data Retention', to: '/isso/retention', icon: Database },
   { label: 'Audit Logs', to: '/isso/audit-logs', icon: ShieldAlert },
 ];
@@ -149,25 +145,6 @@ function formatCompactTime(ts) {
   });
 }
 
-function formatTimestamp(ts) {
-  if (!ts) return '—';
-  const date = new Date(ts);
-  if (Number.isNaN(date.getTime())) return String(ts);
-  return date.toLocaleString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
-
-function getStudentObject(petition) {
-  if (!petition) return null;
-  if (Array.isArray(petition.users)) return petition.users[0] || null;
-  return petition.users || null;
-}
-
 function getActorObject(log) {
   if (!log) return null;
   if (Array.isArray(log.users)) return log.users[0] || null;
@@ -252,18 +229,6 @@ function formatCompactAuditRow(rawAction = '') {
       return {
         actionText: 'Evaluation & certificate issued',
         reference: certCode || eventId || 'Certificate',
-        raw,
-      };
-    }
-    case 'ISSO_PETITION_APPROVED':
-    case 'ISSO_PETITION_REJECTED': {
-      const isApproved = code === 'ISSO_PETITION_APPROVED';
-      const [petitionId, refCode] = values;
-      return {
-        actionText: isApproved
-          ? 'Approved alumni access'
-          : 'Rejected alumni access',
-        reference: refCode || (petitionId ? `Petition #${petitionId}` : 'ISSO'),
         raw,
       };
     }
@@ -366,11 +331,9 @@ export default function Overview({
   const [overviewData, setOverviewData] = useState({
     activeAccountsCount: 0,
     totalAccountsCount: 0,
-    pendingPetitionsCount: 0,
     expiredRecordsCount: 0,
     restrictedExpiredCount: 0,
     auditEventsCount: 0,
-    pendingPetitions: [],
     retentionSummary: DEFAULT_RETENTION_ROWS,
     recentAuditLogs: [],
     roleSummary: DEFAULT_ROLE_ROWS,
@@ -380,7 +343,6 @@ export default function Overview({
   const [refreshing, setRefreshing] = useState(false);
   const [checkingHealth, setCheckingHealth] = useState(false);
   const [healthReport, setHealthReport] = useState(null);
-  const [reviewingId, setReviewingId] = useState(null);
   const [banner, setBanner] = useState(null);
   const [lastUpdatedAt, setLastUpdatedAt] = useState(null);
 
@@ -415,13 +377,9 @@ export default function Overview({
             ...prev,
             activeAccountsCount: activeTotal,
             totalAccountsCount: totalAccounts,
-            pendingPetitionsCount: Number(payload.pendingPetitionsCount ?? 0),
             expiredRecordsCount: Number(payload.expiredRecordsCount ?? 0),
             restrictedExpiredCount: Number(payload.restrictedExpiredCount ?? 0),
             auditEventsCount: Number(payload.auditEventsCount ?? 0),
-            pendingPetitions: Array.isArray(payload.pendingPetitions)
-              ? payload.pendingPetitions
-              : [],
             retentionSummary:
               Array.isArray(payload.retentionSummary) &&
               payload.retentionSummary.length > 0
@@ -563,45 +521,6 @@ export default function Overview({
     fetchIssoOverview(false);
   }, [fetchIssoOverview]);
 
-  const handleReviewPetition = async (petitionId, status) => {
-    if (!petitionId || !['Approved', 'Rejected'].includes(status)) return;
-
-    setReviewingId(petitionId);
-    setBanner(null);
-
-    try {
-      await callProxy('reviewIssoAccountPetition', {
-        petitionId,
-        status,
-        reviewedByAdminId: profile?.user_id,
-      });
-
-      setBanner({
-        type: 'success',
-        text: `Petition #${petitionId} has been ${status.toLowerCase()}.`,
-      });
-
-      await fetchIssoOverview(false);
-    } catch (err) {
-      setBanner({
-        type: 'error',
-        text: `Failed to update petition #${petitionId}: ${err?.message || 'Unknown error'}`,
-      });
-    } finally {
-      setReviewingId(null);
-    }
-  };
-
-  const navItemsWithBadges = ISSO_NAV_ITEMS.map((item) => {
-    if (
-      item.to === '/isso/petitions' &&
-      overviewData.pendingPetitionsCount > 0
-    ) {
-      return { ...item, badge: overviewData.pendingPetitionsCount };
-    }
-    return item;
-  });
-
   const activityChart = buildActivitySeries(
     overviewData.recentAuditLogs,
     overviewData.auditEventsCount
@@ -626,14 +545,14 @@ export default function Overview({
     <SidebarLayout
       portalLabel="ISSO WORKSPACE"
       sectionLabel="ADMINISTRATION"
-      navItems={navItemsWithBadges}
+      navItems={ISSO_NAV_ITEMS}
       notificationsRoute={notificationsRoute}
       headerTitle="Overview"
-      headerSubtitle="Account governance, alumni petitions, audit trails, and 5-year retention controls"
+      headerSubtitle="Account governance, audit trails, and 5-year retention controls"
       footerTagline="DWCC · Information Systems & Security Office"
     >
       <div className="space-y-6">
-        {/* INSTITUTIONAL BANNER HEADER (Aligned with AdminReports, AdviserReports, Accounts & AuditLogs) */}
+        {/* INSTITUTIONAL BANNER HEADER */}
         <div className="rounded-2xl border border-[#C5D9CE] bg-[#F7FAF8] p-5 sm:p-6 shadow-2xs">
           <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4 border-b border-[#DCE8E0] pb-4">
             <div>
@@ -644,7 +563,7 @@ export default function Overview({
                 ISSO Governance Overview
               </h1>
               <p className="text-xs text-gray-600 mt-1">
-                Account status, alumni petitions, immutable audit logs, and 5-year retention purge controls with active-account protections.
+                Account status, immutable audit logs, and 5-year retention purge controls with active-account protections.
               </p>
             </div>
 
@@ -740,8 +659,8 @@ export default function Overview({
           </div>
         )}
 
-        {/* 4-CARD KPI SUMMARY STRIP */}
-        <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        {/* 3-CARD KPI SUMMARY STRIP */}
+        <section className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <button
             type="button"
             onClick={() => navigate('/isso/accounts')}
@@ -764,43 +683,6 @@ export default function Overview({
             </div>
             <div className="w-9 h-9 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center shrink-0">
               <Users className="w-4 h-4" />
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => navigate('/isso/petitions')}
-            className="text-left rounded-2xl border border-gray-200/90 bg-white p-5 shadow-2xs hover:border-[#C5D9CE] transition-colors flex items-start justify-between gap-3 cursor-pointer"
-          >
-            <div>
-              <p className="text-xs font-medium text-gray-500">
-                Alumni petitions
-              </p>
-              <p
-                className={`text-2xl sm:text-[28px] font-bold mt-1.5 tabular-nums ${
-                  overviewData.pendingPetitionsCount > 0
-                    ? 'text-amber-700'
-                    : 'text-gray-900'
-                }`}
-              >
-                {loading
-                  ? '—'
-                  : overviewData.pendingPetitionsCount.toLocaleString()}
-              </p>
-              <p className="text-[11px] text-gray-400 mt-1">
-                {overviewData.pendingPetitionsCount > 0
-                  ? 'Pending access reviews'
-                  : 'All petitions cleared'}
-              </p>
-            </div>
-            <div
-              className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-                overviewData.pendingPetitionsCount > 0
-                  ? 'bg-amber-50 text-amber-700'
-                  : 'bg-[#E1EFE6] text-[#1D4B2C]'
-              }`}
-            >
-              <FileCheck2 className="w-4 h-4" />
             </div>
           </button>
 
@@ -1041,7 +923,7 @@ export default function Overview({
                     </h2>
                   </div>
                   <p className="text-xs text-gray-500 mt-1">
-                    Latest security, account, petition, and retention events
+                    Latest security, account, and retention events
                   </p>
                 </div>
                 <button
@@ -1247,145 +1129,27 @@ export default function Overview({
                 Needs Your Attention
               </h2>
 
-              <div className="space-y-3.5">
-                <div className="rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] p-3.5">
-                  <div className="flex items-baseline gap-3">
-                    <span className="text-2xl font-bold text-[#1D4B2C] tabular-nums">
-                      {loading
-                        ? '—'
-                        : String(overviewData.pendingPetitionsCount)}
-                    </span>
-                    <div className="min-w-0">
-                      <p className="text-xs font-bold text-gray-900">
-                        Alumni reactivation petitions
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => navigate('/isso/petitions')}
-                        className="inline-flex items-center gap-1 text-xs font-semibold text-[#1D4B2C] hover:text-[#153921] mt-0.5 cursor-pointer"
-                      >
-                        <span>Review petitions</span>
-                        <span aria-hidden="true">→</span>
-                      </button>
-                    </div>
+              <div className="rounded-xl border border-gray-200/80 bg-[#FAFDFB] p-3.5">
+                <div className="flex items-baseline gap-3">
+                  <span className="text-2xl font-bold text-amber-700 tabular-nums">
+                    {loading
+                      ? '—'
+                      : String(overviewData.expiredRecordsCount)}
+                  </span>
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-gray-900">
+                      Records over 5 years old
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => navigate('/isso/retention')}
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-[#1D4B2C] hover:text-[#153921] mt-0.5 cursor-pointer"
+                    >
+                      <span>Open 5-yr data retention</span>
+                      <span aria-hidden="true">→</span>
+                    </button>
                   </div>
                 </div>
-
-                <div className="rounded-xl border border-gray-200/80 bg-[#FAFDFB] p-3.5">
-                  <div className="flex items-baseline gap-3">
-                    <span className="text-2xl font-bold text-amber-700 tabular-nums">
-                      {loading
-                        ? '—'
-                        : String(overviewData.expiredRecordsCount)}
-                    </span>
-                    <div className="min-w-0">
-                      <p className="text-xs font-bold text-gray-900">
-                        Records over 5 years old
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => navigate('/isso/retention')}
-                        className="inline-flex items-center gap-1 text-xs font-semibold text-[#1D4B2C] hover:text-[#153921] mt-0.5 cursor-pointer"
-                      >
-                        <span>Open 5-yr data retention</span>
-                        <span aria-hidden="true">→</span>
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </section>
-
-            {/* Pending Petitions Action Queue */}
-            <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 flex flex-col max-h-[340px] shadow-2xs">
-              <div className="flex items-center justify-between gap-2 pb-3 border-b border-gray-100 shrink-0">
-                <h2 className="text-base font-bold text-gray-900">
-                  Petition Queue
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => navigate('/isso/petitions')}
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#1D4B2C] hover:text-[#153921] cursor-pointer"
-                >
-                  <span>All</span>
-                  <ArrowRight className="h-3.5 w-3.5" />
-                </button>
-              </div>
-
-              <div className="flex-1 overflow-y-auto mt-3 space-y-2.5 pr-1">
-                {loading ? (
-                  <p className="py-6 text-center text-xs text-gray-400">
-                    Loading petitions...
-                  </p>
-                ) : overviewData.pendingPetitions.length === 0 ? (
-                  <p className="py-6 text-center text-xs text-gray-400">
-                    No pending petitions right now.
-                  </p>
-                ) : (
-                  overviewData.pendingPetitions.map((petition) => {
-                    const student = getStudentObject(petition);
-                    const studentName =
-                      String(student?.fullname || '').trim() ||
-                      `Student #${petition.student_id}`;
-                    const isBusy = reviewingId === petition.petition_id;
-
-                    return (
-                      <div
-                        key={petition.petition_id}
-                        className="rounded-xl border border-gray-200/80 bg-[#FAFDFB] p-3 space-y-2"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <p className="text-xs font-bold text-gray-900 truncate">
-                              {studentName}
-                            </p>
-                            <p className="text-[11px] text-gray-400 font-mono">
-                              {student?.dwcc_id_number || 'No ID'} ·{' '}
-                              {formatTimestamp(petition.submitted_at)}
-                            </p>
-                          </div>
-                        </div>
-
-                        {petition.reason && (
-                          <p className="text-xs text-gray-600 line-clamp-2">
-                            {petition.reason}
-                          </p>
-                        )}
-
-                        <div className="flex items-center justify-end gap-1.5 pt-1">
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() =>
-                              handleReviewPetition(
-                                petition.petition_id,
-                                'Rejected'
-                              )
-                            }
-                            className="inline-flex items-center gap-1 rounded-xl border border-rose-200 bg-rose-50/70 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50 cursor-pointer"
-                          >
-                            <XCircle className="h-3 w-3" />
-                            <span>Reject</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() =>
-                              handleReviewPetition(
-                                petition.petition_id,
-                                'Approved'
-                              )
-                            }
-                            className="inline-flex items-center gap-1 rounded-xl bg-[#1D4B2C] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#153921] disabled:opacity-50 cursor-pointer"
-                          >
-                            <CheckCircle2 className="h-3 w-3" />
-                            <span>{isBusy ? 'Saving...' : 'Approve'}</span>
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
               </div>
             </section>
 

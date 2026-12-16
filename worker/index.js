@@ -19,6 +19,7 @@ const PUBLIC_PROXY_ACTIONS = new Set([
   'submitAccountPetition',
   'verifyStudentActivation',
   'requestActivationOtp',
+  'getAcademicTerms',
 ]);
 
 // Allowed campus facility operating window: 07:00 AM (420m) to 10:00 PM (1320m)
@@ -7123,6 +7124,160 @@ if (action === 'resendSignUpOtp') {
     return jsonResponse({ data: { sent: true } });
   }
 
+if (action === 'getAcademicTerms') {
+  const activeProfile =
+    typeof profile !== 'undefined' && profile ? profile : null;
+
+  const normalizeSem = (v = '') => {
+    const clean = String(v || '').trim();
+    if (!clean) return '';
+    const lower = clean.toLowerCase();
+    if (lower.includes('summer')) return '';
+    if (lower === '1st semester' || lower === '1st' || lower === '1st sem') {
+      return '1st Semester';
+    }
+    if (lower === '2nd semester' || lower === '2nd' || lower === '2nd sem') {
+      return '2nd Semester';
+    }
+    return clean;
+  };
+
+  const resolvedRole = String(
+    activeProfile?.role_name ||
+      (Array.isArray(activeProfile?.roles)
+        ? activeProfile.roles[0]?.role_name
+        : activeProfile?.roles?.role_name) ||
+      activeProfile?.role ||
+      ''
+  )
+    .trim()
+    .toLowerCase();
+
+  const isOfficerUser =
+    Boolean(activeProfile) && resolvedRole.includes('officer');
+
+  const { data: ayRows, error: ayErr } = await dbClient
+    .from('academic_years')
+    .select(
+      'academic_year_id, school_year, active_semester, is_active, closed_at, created_at'
+    )
+    .order('is_active', { ascending: false })
+    .order('academic_year_id', { ascending: false });
+
+  if (ayErr) {
+    return jsonResponse(
+      { error: `Failed to load academic years: ${ayErr.message}` },
+      500
+    );
+  }
+
+  const allAyRows = ayRows ?? [];
+  const activeRow =
+    allAyRows.find((r) => Boolean(r?.is_active) && !r?.closed_at) || null;
+  const latestRow = activeRow || allAyRows[0] || null;
+
+  if (isOfficerUser) {
+    const officerAssignedSY = normalizeSchoolYear(
+      payload?.officerSchoolYear ||
+        payload?.officer_school_year ||
+        activeProfile?.school_year ||
+        activeProfile?.academic_year ||
+        activeRow?.school_year ||
+        ''
+    );
+
+    const officerAyRows = officerAssignedSY
+      ? allAyRows.filter(
+          (r) => normalizeSchoolYear(r?.school_year) === officerAssignedSY
+        )
+      : [];
+
+    const officerActiveRow =
+      officerAyRows.find((r) => Boolean(r?.is_active) && !r?.closed_at) ||
+      null;
+
+    const officerSchoolYears = Array.from(
+      new Set(
+        officerAyRows
+          .map((r) => normalizeSchoolYear(r?.school_year))
+          .filter(Boolean)
+      )
+    );
+
+    const officerSemesters = Array.from(
+      new Set(
+        [
+          '1st Semester',
+          '2nd Semester',
+          ...officerAyRows.map((r) => normalizeSem(r?.active_semester)),
+        ].filter(Boolean)
+      )
+    );
+
+    const officerActiveSY = officerActiveRow
+      ? normalizeSchoolYear(officerActiveRow.school_year) || null
+      : null;
+    const officerActiveSem = officerActiveRow
+      ? normalizeSem(officerActiveRow.active_semester) || null
+      : null;
+
+    return jsonResponse({
+      data: {
+        academicYears: officerAyRows,
+        hasActiveTerm: Boolean(officerActiveRow),
+        schoolYears: officerSchoolYears,
+        semesters: officerSemesters,
+        activeAcademicYear: officerActiveSY,
+        activeSchoolYear: officerActiveSY,
+        activeSemester: officerActiveSem,
+        officerTermOnly: true,
+      },
+    });
+  }
+
+  const schoolYears = Array.from(
+    new Set(
+      allAyRows
+        .map((r) => normalizeSchoolYear(r?.school_year))
+        .filter(Boolean)
+    )
+  );
+
+  const semesters = Array.from(
+    new Set(
+      [
+        '1st Semester',
+        '2nd Semester',
+        activeRow?.active_semester,
+        latestRow?.active_semester,
+        ...allAyRows.map((r) => r?.active_semester),
+      ]
+        .map(normalizeSem)
+        .filter(Boolean)
+    )
+  );
+
+  const activeSchoolYear = activeRow
+    ? normalizeSchoolYear(activeRow.school_year) || null
+    : null;
+
+  const activeSemester = activeRow
+    ? normalizeSem(activeRow.active_semester) || null
+    : null;
+
+  return jsonResponse({
+    data: {
+      academicYears: allAyRows,
+      hasActiveTerm: Boolean(activeRow),
+      schoolYears,
+      semesters,
+      activeAcademicYear: activeSchoolYear,
+      activeSchoolYear,
+      activeSemester,
+    },
+  });
+}
+
   if (action === 'submitAccountPetition') {
     const dwccIdNumber = String(
       payload?.dwcc_id_number ?? payload?.dwccId ?? ''
@@ -7793,7 +7948,7 @@ if (action === 'requestActivationOtp') {
 
   const activeSem = normalizeSem(activeTerm?.active_semester);
 
-  // Between terms (no active academic year/semester): do not send OTP or error out
+  // Between terms (no active academic year/semester): do not send OTP
   if (!activeTerm || !activeSem) {
     return jsonResponse({
       data: {
@@ -7900,15 +8055,27 @@ if (action === 'requestActivationOtp') {
     });
   }
 
-  const targetEmail = String(
-    userRow.email || matchedEntry.email || emailInput || ''
-  )
+  // Always send reactivation OTP to the student's DWCC email address
+  const dwccEmail = String(userRow.email || matchedEntry.email || '')
     .trim()
     .toLowerCase();
 
-  if (!targetEmail) {
+  if (!dwccEmail) {
     return jsonResponse(
-      { error: 'No email address is available to send the reactivation OTP.' },
+      {
+        error:
+          'No @dwcc.edu.ph email address is associated with this student account.',
+      },
+      400
+    );
+  }
+
+  if (!dwccEmail.endsWith('@dwcc.edu.ph')) {
+    return jsonResponse(
+      {
+        error:
+          'Reactivation OTP must be sent to an official @dwcc.edu.ph email address.',
+      },
       400
     );
   }
@@ -7932,7 +8099,7 @@ if (action === 'requestActivationOtp') {
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
 
   const { error: otpErr } = await dbClient.from('signup_otps').insert({
-    email: targetEmail,
+    email: dwccEmail,
     dwcc_id_number: userRow.dwcc_id_number,
     otp_hash: otpHash,
     expires_at: expiresAt,
@@ -7948,18 +8115,37 @@ if (action === 'requestActivationOtp') {
 
   if (typeof sendOtpEmail === 'function') {
     await sendOtpEmail({
-      to: targetEmail,
+      to: dwccEmail,
       fullname: userRow.fullname,
       otp: rawOtp,
       purpose: 'Account Reactivation',
     });
+  } else if (dbClient?.functions?.invoke) {
+    const { error: fnErr } = await dbClient.functions.invoke(
+      'send-signup-otp',
+      {
+        body: {
+          recipientEmail: dwccEmail,
+          fullname: userRow.fullname || 'DWCC Student',
+          otp: rawOtp,
+          purpose: 'Account Reactivation',
+          expiresInMinutes: 10,
+        },
+      }
+    );
+    if (fnErr) {
+      return jsonResponse(
+        { error: `Failed to send activation OTP email: ${fnErr.message}` },
+        500
+      );
+    }
   }
 
   return jsonResponse({
     data: {
       requiresActivationOtp: true,
       otpSent: true,
-      email: targetEmail,
+      email: dwccEmail,
       dwcc_id_number: userRow.dwcc_id_number,
       school_year: activeTerm.school_year,
       active_semester: activeTerm.active_semester,
@@ -7968,7 +8154,6 @@ if (action === 'requestActivationOtp') {
   });
 }
 
-// 6. Student: Verify OTP & Activate Account
 if (action === 'verifyStudentActivation') {
   if (!dbClient) {
     return jsonResponse(
@@ -7980,30 +8165,46 @@ if (action === 'verifyStudentActivation') {
   const dwccId = String(
     payload?.dwcc_id_number ?? payload?.dwccIdNumber ?? payload?.dwccId ?? ''
   ).trim();
+  const emailInput =
+    typeof normalizeEmailValue === 'function'
+      ? normalizeEmailValue(payload?.email || payload?.account_email || '')
+      : String(payload?.email ?? payload?.account_email ?? '')
+          .trim()
+          .toLowerCase();
   const otpCode = String(
     payload?.otp ?? payload?.otpCode ?? payload?.otp_code ?? ''
-  ).trim();
+  )
+    .replace(/\s+/g, '')
+    .trim();
 
-  if (!dwccId || !otpCode) {
+  if ((!dwccId && !emailInput) || !otpCode) {
     return jsonResponse(
-      { error: 'DWCC ID number and OTP code are required.' },
+      { error: 'DWCC ID number (or email) and OTP code are required.' },
       400
     );
   }
 
-  const safeDwccId =
-    typeof sanitizeFilterValue === 'function'
-      ? sanitizeFilterValue(dwccId)
-      : dwccId;
-
-  const { data: userRow, error: userErr } = await dbClient
+  let userQuery = dbClient
     .from('users')
     .select(
       'user_id, auth_user_id, dwcc_id_number, fullname, email, department_id, role_id, account_status'
-    )
-    .ilike('dwcc_id_number', safeDwccId)
-    .maybeSingle();
+    );
 
+  if (dwccId) {
+    const safeDwcc =
+      typeof sanitizeFilterValue === 'function'
+        ? sanitizeFilterValue(dwccId)
+        : dwccId;
+    userQuery = userQuery.ilike('dwcc_id_number', safeDwcc);
+  } else {
+    const safeEmail =
+      typeof sanitizeFilterValue === 'function'
+        ? sanitizeFilterValue(emailInput)
+        : emailInput;
+    userQuery = userQuery.ilike('email', safeEmail);
+  }
+
+  const { data: userRow, error: userErr } = await userQuery.maybeSingle();
   if (userErr) {
     return jsonResponse(
       { error: `Failed to look up student account: ${userErr.message}` },
@@ -8029,11 +8230,128 @@ if (action === 'verifyStudentActivation') {
     );
   }
 
-  if (currentStatusNorm === 'suspended') {
+  if (currentStatusNorm === 'active') {
     return jsonResponse(
       {
-        error: 'Suspended accounts cannot be activated.',
-        code: 'ACCOUNT_SUSPENDED',
+        error: 'This account is already active. Please sign in normally.',
+        code: 'ACCOUNT_ALREADY_ACTIVE',
+      },
+      409
+    );
+  }
+
+  // Ensure an active non-Summer academic term exists before activating an Inactive student
+  const normalizeSem = (val = '') => {
+    const clean = String(val || '')
+      .trim()
+      .toLowerCase();
+    if (!clean || clean === 'summer') return '';
+    if (clean.includes('1st') || clean === 'first' || clean === 'first semester') {
+      return '1st semester';
+    }
+    if (
+      clean.includes('2nd') ||
+      clean === 'second' ||
+      clean === 'second semester'
+    ) {
+      return '2nd semester';
+    }
+    return '';
+  };
+
+  const { data: activeTerm, error: termErr } = await dbClient
+    .from('academic_years')
+    .select('academic_year_id, school_year, active_semester, created_at')
+    .eq('is_active', true)
+    .order('academic_year_id', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (termErr) {
+    return jsonResponse(
+      { error: `Failed to verify active academic term: ${termErr.message}` },
+      500
+    );
+  }
+
+  const activeSem = normalizeSem(activeTerm?.active_semester);
+  if (!activeTerm || !activeSem) {
+    return jsonResponse(
+      {
+        error:
+          'Account reactivation is not available because there is no active academic term.',
+        code: 'NO_ACTIVE_TERM',
+      },
+      403
+    );
+  }
+
+  const normSY = (v = '') =>
+    String(v || '')
+      .replace(/\s*[–—-]\s*/g, '-')
+      .replace(/\s+/g, '')
+      .trim();
+
+  const activeSY = normSY(activeTerm.school_year);
+  const termCreatedMs = activeTerm.created_at
+    ? new Date(activeTerm.created_at).getTime()
+    : 0;
+
+  let mlQuery = dbClient
+    .from('masterlists')
+    .select(
+      'masterlist_id, school_year, semester, is_active, uploaded_at, masterlist_entries ( entry_id, dwcc_id_number )'
+    )
+    .eq('is_active', true)
+    .order('uploaded_at', { ascending: false });
+
+  if (userRow.department_id) {
+    mlQuery = mlQuery.eq('department_id', userRow.department_id);
+  }
+
+  const { data: activeMasterlists, error: mlErr } = await mlQuery;
+  if (mlErr) {
+    return jsonResponse(
+      { error: `Failed to verify active masterlist: ${mlErr.message}` },
+      500
+    );
+  }
+
+  const canonicalDwccId = String(
+    userRow.dwcc_id_number || dwccId || ''
+  ).trim();
+  const dwccLower = canonicalDwccId.toLowerCase();
+  const matchedEntryIds = [];
+
+  for (const ml of activeMasterlists || []) {
+    const mlSem = normalizeSem(ml?.semester);
+    if (!mlSem || mlSem !== activeSem) continue;
+
+    const mlSY = normSY(ml?.school_year);
+    const matchesSY = !activeSY || !mlSY || mlSY === activeSY;
+    const uploadedAfterTermStart =
+      !termCreatedMs ||
+      !ml?.uploaded_at ||
+      new Date(ml.uploaded_at).getTime() >= termCreatedMs;
+
+    if (!matchesSY || !uploadedAfterTermStart) continue;
+
+    for (const entry of ml.masterlist_entries || []) {
+      if (
+        String(entry.dwcc_id_number || '').trim().toLowerCase() === dwccLower &&
+        entry.entry_id != null
+      ) {
+        matchedEntryIds.push(entry.entry_id);
+      }
+    }
+  }
+
+  if (matchedEntryIds.length === 0) {
+    return jsonResponse(
+      {
+        error:
+          'Your DWCC ID was not found in the active masterlist for the current academic term. Please contact your department officer.',
+        code: 'NOT_IN_TERM_MASTERLIST',
       },
       403
     );
@@ -8055,19 +8373,36 @@ if (action === 'verifyStudentActivation') {
 
   const otpHash = await hashFn(otpCode);
   const nowIso = new Date().toISOString();
-  const canonicalDwccId = String(userRow.dwcc_id_number || dwccId).trim();
-  const safeCanonicalDwcc =
-    typeof sanitizeFilterValue === 'function'
-      ? sanitizeFilterValue(canonicalDwccId)
-      : canonicalDwccId;
 
-  const { data: otpRecord, error: otpErr } = await dbClient
+  // Match OTP by dwcc_id_number or email (supports both DWCC email and personal delivery email)
+  const recipientFilterEmail = String(
+    payload?.personal_email ||
+      payload?.delivery_email ||
+      userRow.email ||
+      emailInput ||
+      ''
+  )
+    .trim()
+    .toLowerCase();
+
+  let otpQuery = dbClient
     .from('signup_otps')
     .select('otp_id, expires_at, used_at')
-    .ilike('dwcc_id_number', safeCanonicalDwcc)
     .eq('otp_hash', otpHash)
     .is('used_at', null)
-    .gt('expires_at', nowIso)
+    .gt('expires_at', nowIso);
+
+  if (canonicalDwccId) {
+    const safeCanonicalDwcc =
+      typeof sanitizeFilterValue === 'function'
+        ? sanitizeFilterValue(canonicalDwccId)
+        : canonicalDwccId;
+    otpQuery = otpQuery.ilike('dwcc_id_number', safeCanonicalDwcc);
+  } else if (recipientFilterEmail) {
+    otpQuery = otpQuery.eq('email', recipientFilterEmail);
+  }
+
+  const { data: otpRecord, error: otpErr } = await otpQuery
     .order('created_at', { ascending: false })
     .limit(1)
     .maybeSingle();
@@ -8122,52 +8457,18 @@ if (action === 'verifyStudentActivation') {
     );
   }
 
-  let mlQuery = dbClient
-    .from('masterlists')
-    .select('masterlist_id, masterlist_entries ( entry_id, dwcc_id_number )')
-    .eq('is_active', true);
+  const { error: entryUpdErr } = await dbClient
+    .from('masterlist_entries')
+    .update({ verification_status: 'Matched' })
+    .in('entry_id', matchedEntryIds);
 
-  if (userRow.department_id) {
-    mlQuery = mlQuery.eq('department_id', userRow.department_id);
-  }
-
-  const { data: activeMasterlists, error: mlErr } = await mlQuery;
-
-  if (mlErr) {
+  if (entryUpdErr) {
     return jsonResponse(
-      { error: `Failed to load active masterlists: ${mlErr.message}` },
+      {
+        error: `Failed to update masterlist entry status: ${entryUpdErr.message}`,
+      },
       500
     );
-  }
-
-  const dwccLower = canonicalDwccId.toLowerCase();
-  const matchedEntryIds = [];
-
-  for (const ml of activeMasterlists || []) {
-    for (const entry of ml.masterlist_entries || []) {
-      if (
-        String(entry.dwcc_id_number || '').trim().toLowerCase() === dwccLower &&
-        entry.entry_id != null
-      ) {
-        matchedEntryIds.push(entry.entry_id);
-      }
-    }
-  }
-
-  if (matchedEntryIds.length > 0) {
-    const { error: entryUpdErr } = await dbClient
-      .from('masterlist_entries')
-      .update({ verification_status: 'Matched' })
-      .in('entry_id', matchedEntryIds);
-
-    if (entryUpdErr) {
-      return jsonResponse(
-        {
-          error: `Failed to update masterlist entry status: ${entryUpdErr.message}`,
-        },
-        500
-      );
-    }
   }
 
   try {
@@ -8183,6 +8484,8 @@ if (action === 'verifyStudentActivation') {
 
   return jsonResponse({ data: activatedUser });
 }
+
+
 
   return jsonResponse({ error: `Unsupported public action: ${action}` }, 400);
 }
@@ -8202,155 +8505,7 @@ async function handleProtectedAction(
   }
 
   // Returns available school years and semesters from masterlists with the top item as active
-if (action === 'getAcademicTerms') {
-  const normalizeSem = (v = '') => {
-    const clean = String(v || '').trim();
-    if (!clean) return '';
-    const lower = clean.toLowerCase();
-    if (lower.includes('summer')) return '';
-    if (lower === '1st semester' || lower === '1st' || lower === '1st sem') {
-      return '1st Semester';
-    }
-    if (lower === '2nd semester' || lower === '2nd' || lower === '2nd sem') {
-      return '2nd Semester';
-    }
-    return clean;
-  };
 
-  const resolvedRole = String(
-    profile?.role_name ||
-      (Array.isArray(profile?.roles)
-        ? profile.roles[0]?.role_name
-        : profile?.roles?.role_name) ||
-      profile?.role ||
-      ''
-  )
-    .trim()
-    .toLowerCase();
-
-  const isOfficerUser = resolvedRole.includes('officer');
-
-  const { data: ayRows, error: ayErr } = await dbClient
-    .from('academic_years')
-    .select(
-      'academic_year_id, school_year, active_semester, is_active, closed_at, created_at'
-    )
-    .order('is_active', { ascending: false })
-    .order('academic_year_id', { ascending: false });
-
-  if (ayErr) {
-    return jsonResponse(
-      { error: `Failed to load academic years: ${ayErr.message}` },
-      500
-    );
-  }
-
-  const allAyRows = ayRows ?? [];
-  const activeRow =
-    allAyRows.find((r) => Boolean(r?.is_active) && !r?.closed_at) || null;
-  const latestRow = activeRow || allAyRows[0] || null;
-
-  if (isOfficerUser) {
-    const officerAssignedSY = normalizeSchoolYear(
-      payload?.officerSchoolYear ||
-        payload?.officer_school_year ||
-        profile?.school_year ||
-        profile?.academic_year ||
-        activeRow?.school_year ||
-        ''
-    );
-
-    const officerAyRows = officerAssignedSY
-      ? allAyRows.filter(
-          (r) => normalizeSchoolYear(r?.school_year) === officerAssignedSY
-        )
-      : [];
-
-    const officerActiveRow =
-      officerAyRows.find((r) => Boolean(r?.is_active) && !r?.closed_at) ||
-      null;
-
-    const officerSchoolYears = Array.from(
-      new Set(
-        officerAyRows
-          .map((r) => normalizeSchoolYear(r?.school_year))
-          .filter(Boolean)
-      )
-    );
-
-    const officerSemesters = Array.from(
-      new Set(
-        [
-          '1st Semester',
-          '2nd Semester',
-          ...officerAyRows.map((r) => normalizeSem(r?.active_semester)),
-        ].filter(Boolean)
-      )
-    );
-
-    const officerActiveSY = officerActiveRow
-      ? normalizeSchoolYear(officerActiveRow.school_year) || null
-      : null;
-    const officerActiveSem = officerActiveRow
-      ? normalizeSem(officerActiveRow.active_semester) || null
-      : null;
-
-    return jsonResponse({
-      data: {
-        academicYears: officerAyRows,
-        hasActiveTerm: Boolean(officerActiveRow),
-        schoolYears: officerSchoolYears,
-        semesters: officerSemesters,
-        activeAcademicYear: officerActiveSY,
-        activeSchoolYear: officerActiveSY,
-        activeSemester: officerActiveSem,
-        officerTermOnly: true,
-      },
-    });
-  }
-
-  const schoolYears = Array.from(
-    new Set(
-      allAyRows
-        .map((r) => normalizeSchoolYear(r?.school_year))
-        .filter(Boolean)
-    )
-  );
-
-  const semesters = Array.from(
-    new Set(
-      [
-        '1st Semester',
-        '2nd Semester',
-        activeRow?.active_semester,
-        latestRow?.active_semester,
-        ...allAyRows.map((r) => r?.active_semester),
-      ]
-        .map(normalizeSem)
-        .filter(Boolean)
-    )
-  );
-
-  const activeSchoolYear = activeRow
-    ? normalizeSchoolYear(activeRow.school_year) || null
-    : null;
-
-  const activeSemester = activeRow
-    ? normalizeSem(activeRow.active_semester) || null
-    : null;
-
-  return jsonResponse({
-    data: {
-      academicYears: allAyRows,
-      hasActiveTerm: Boolean(activeRow),
-      schoolYears,
-      semesters,
-      activeAcademicYear: activeSchoolYear,
-      activeSchoolYear,
-      activeSemester,
-    },
-  });
-}
 
 // Loads current user's notifications & unread count (all roles)
 if (action === 'getMyNotifications' || action === 'getStudentNotifications') {
@@ -11402,149 +11557,176 @@ if (action === 'sendPetitionDecisionEmail') {
   // ==========================================================
 
   // Loads campus-wide events, facility clearances, audit markers, and academic term context for Admin Office Overview
-  if (action === 'getAdminOverview') {
-    if (!isAdminOfficePersonnel(profile)) {
-      return jsonResponse(
-        { error: 'Forbidden: Admin Office Personnel access required.' },
-        403
-      );
-    }
+if (action === 'getAdminOverview') {
+  if (!isAdminOfficePersonnel(profile)) {
+    return jsonResponse(
+      { error: 'Forbidden: Admin Office Personnel access required.' },
+      403
+    );
+  }
 
-    const [
-      { data: events, error: eventsErr },
-      { data: clearances, error: clearErr },
-      { data: auditLogs, error: logsErr },
-      termCtx,
-    ] = await Promise.all([
-      dbClient
-        .from('events')
-        .select(
-          `
-      event_id,
-      title,
-      description,
-      modality,
-      proposed_event_date,
-      school_year,
-      semester,
-      is_paid_event,
-      registration_fee,
-      audience_scope,
-      max_registration_limit,
-      registration_deadline,
-      event_status,
-      evaluation_unlocked,
-      created_at,
-      organizing_department_id,
-      departments:organizing_department_id (
-        department_id,
-        department_code,
-        department_name
-      ),
-      facility_clearances (
+  const [
+    { data: events, error: eventsErr },
+    { data: clearances, error: clearErr },
+    { data: auditLogs, error: logsErr },
+    { data: academicYears, error: ayErr },
+  ] = await Promise.all([
+    dbClient
+      .from('events')
+      .select(`
+        event_id,
+        title,
+        description,
+        organizing_department_id,
+        created_by_officer_id,
+        template_id,
+        audience_scope,
+        max_registration_limit,
+        registration_deadline,
+        event_status,
+        evaluation_unlocked,
+        created_at,
+        is_paid_event,
+        banner_url,
+        school_year,
+        semester,
+        updated_at,
+        modality,
+        registration_status,
+        requirement_type,
+        required_year_level,
+        fine_points,
+        letter_of_intent_url,
+        departments:organizing_department_id (
+          department_id,
+          department_code,
+          department_name,
+          max_year_level
+        ),
+        facility_clearances (
+          clearance_id,
+          event_id,
+          venue_id,
+          event_date,
+          start_time,
+          end_time,
+          clearance_status,
+          remarks,
+          created_at,
+          reviewed_at,
+          venues (
+            venue_id,
+            venue_name,
+            max_capacity,
+            is_active
+          )
+        )
+      `)
+      .order('created_at', { ascending: false }),
+    dbClient
+      .from('facility_clearances')
+      .select(`
         clearance_id,
+        event_id,
         venue_id,
         event_date,
         start_time,
         end_time,
+        reviewed_by_admin_id,
         clearance_status,
         remarks,
         created_at,
+        reviewed_at,
         venues (
           venue_id,
-          venue_name
+          venue_name,
+          max_capacity,
+          operating_hours_start,
+          operating_hours_end,
+          is_active
+        ),
+        events (
+          event_id,
+          title,
+          modality,
+          audience_scope,
+          registration_deadline,
+          school_year,
+          semester,
+          is_paid_event,
+          event_status,
+          organizing_department_id,
+          departments:organizing_department_id (
+            department_id,
+            department_code,
+            department_name
+          )
         )
+      `)
+      .order('event_date', { ascending: true }),
+    dbClient
+      .from('audit_logs')
+      .select('log_id, user_id, action_performed, logged_at')
+      .or(
+        'action_performed.ilike.EVENT_PUBLISHED|%,action_performed.ilike.ADMIN_OFFICE_EVENT_%,action_performed.ilike.EVENT_STATUS_UPDATED|%'
       )
-      `
-        )
-        .order('created_at', { ascending: false }),
-      dbClient
-        .from('facility_clearances')
-        .select(
-          `
-      clearance_id,
-      event_id,
-      venue_id,
-      event_date,
-      start_time,
-      end_time,
-      clearance_status,
-      remarks,
-      reviewed_by_admin_id,
-      reviewed_at,
-      created_at,
-      venues (
-        venue_id,
-        venue_name,
-        max_capacity
-      ),
-      events (
-        event_id,
-        title,
-        modality,
-        proposed_event_date,
-        registration_deadline,
-        school_year,
-        semester,
-        is_paid_event,
-        registration_fee,
-        event_status,
-        organizing_department_id,
-        departments:organizing_department_id (
-          department_id,
-          department_code,
-          department_name
-        )
-      )
-      `
-        )
-        .order('event_date', { ascending: true }),
-      dbClient
-        .from('audit_logs')
-        .select('log_id, user_id, action_performed, logged_at')
-        .or(
-          'action_performed.ilike.EVENT_PUBLISHED|%,action_performed.ilike.ADMIN_OFFICE_EVENT_%,action_performed.ilike.EVENT_STATUS_UPDATED|%'
-        )
-        .order('logged_at', { ascending: false }),
-      resolveMasterlistTermContext(
-        dbClient,
-        payload?.departmentId ?? profile?.department_id ?? 0
-      ),
-    ]);
+      .order('logged_at', { ascending: false }),
+    dbClient
+      .from('academic_years')
+      .select('academic_year_id, school_year, active_semester, is_active, created_at, closed_at')
+      .order('created_at', { ascending: false }),
+  ]);
 
-    if (eventsErr || clearErr || logsErr || termCtx?.error) {
-      return jsonResponse(
-        {
-          error:
-            eventsErr?.message ||
-            clearErr?.message ||
-            logsErr?.message ||
-            termCtx?.error ||
-            'Failed to load Admin Office overview.',
-        },
-        500
-      );
-    }
-
-    const safeEvents = events ?? [];
-    const safeClearances = clearances ?? [];
-    const safeAuditLogs = auditLogs ?? [];
-
-    return jsonResponse({
-      data: {
-        events: safeEvents,
-        clearances: safeClearances,
-        auditLogs: safeAuditLogs,
-        eventsData: safeEvents,
-        clearancesData: safeClearances,
-        auditLogsData: safeAuditLogs,
-        activeMasterlist: termCtx.activeMasterlist,
-        masterlists: termCtx.masterlists,
-        availableSchoolYears: termCtx.availableSchoolYears,
-        availableSemesters: termCtx.availableSemesters,
+  if (eventsErr || clearErr || logsErr || ayErr) {
+    return jsonResponse(
+      {
+        error:
+          eventsErr?.message ||
+          clearErr?.message ||
+          logsErr?.message ||
+          ayErr?.message ||
+          'Failed to load Admin Office overview.',
       },
-    });
+      500
+    );
   }
+
+  const safeEvents = events ?? [];
+  const safeClearances = clearances ?? [];
+  const safeAuditLogs = auditLogs ?? [];
+  const safeAcademicYears = academicYears ?? [];
+
+  const activeAyRow =
+    safeAcademicYears.find((row) => Boolean(row?.is_active)) ||
+    safeAcademicYears[0] ||
+    null;
+
+  const availableSchoolYears = Array.from(
+    new Set(
+      safeAcademicYears
+        .map((row) => String(row?.school_year || '').trim())
+        .filter(Boolean)
+    )
+  );
+
+  const availableSemesters = ['1st Semester', '2nd Semester'];
+
+  return jsonResponse({
+    data: {
+      events: safeEvents,
+      clearances: safeClearances,
+      auditLogs: safeAuditLogs,
+      eventsData: safeEvents,
+      clearancesData: safeClearances,
+      auditLogsData: safeAuditLogs,
+      academicYears: safeAcademicYears,
+      activeSchoolYear: activeAyRow?.school_year || '',
+      activeSemester: activeAyRow?.active_semester || '',
+      availableSchoolYears,
+      availableSemesters,
+    },
+  });
+}
 
   // Loads event proposals, departments, facility clearances, and audit logs for Admin Office EventProposals.jsx
 if (action === 'getAdminEventProposals') {
@@ -16941,6 +17123,7 @@ if (action === 'getOfficerEventsDirectory') {
   const [
     { data: eventsData, error: eventsErr },
     { data: workflowLogs, error: logsErr },
+    { data: academicYearsData },
     termCtx,
   ] = await Promise.all([
     dbClient
@@ -16993,10 +17176,15 @@ if (action === 'getOfficerEventsDirectory') {
         ),
         event_registrations (
           registration_id,
+          event_id,
+          student_id,
           registration_status
         ),
         attendance_logs (
-          attendance_id
+          attendance_id,
+          event_id,
+          student_id,
+          dwcc_id_number
         )
         `
       )
@@ -17017,6 +17205,10 @@ if (action === 'getOfficerEventsDirectory') {
         ].join(',')
       )
       .order('logged_at', { ascending: false }),
+    dbClient
+      .from('academic_years')
+      .select('academic_year_id, school_year, active_semester, is_active, created_at, closed_at')
+      .order('academic_year_id', { ascending: true }),
     resolveMasterlistTermContext(dbClient, departmentId),
   ]);
 
@@ -17106,6 +17298,53 @@ if (action === 'getOfficerEventsDirectory') {
           : primaryClearance.venues || null
         : null;
 
+      // Exact deduplicated registrations from public.event_registrations
+      const rawRegs = Array.isArray(ev.event_registrations)
+        ? ev.event_registrations.filter(
+            (r) =>
+              (!r?.event_id || String(r.event_id) === String(ev.event_id)) &&
+              ['Registered', 'Walk-In Pre-Added'].includes(
+                String(r?.registration_status || '').trim()
+              )
+          )
+        : [];
+      const seenRegKeys = new Set();
+      const dedupRegs = [];
+      rawRegs.forEach((r) => {
+        const key =
+          r?.student_id != null
+            ? `stu-${r.student_id}`
+            : `reg-${r.registration_id}`;
+        if (!seenRegKeys.has(key)) {
+          seenRegKeys.add(key);
+          dedupRegs.push(r);
+        }
+      });
+
+      // Exact deduplicated attendance logs from public.attendance_logs
+      const rawAtt = Array.isArray(ev.attendance_logs)
+        ? ev.attendance_logs.filter(
+            (a) => !a?.event_id || String(a.event_id) === String(ev.event_id)
+          )
+        : [];
+      const seenAttKeys = new Set();
+      const dedupAtt = [];
+      rawAtt.forEach((a) => {
+        const key =
+          a?.student_id != null
+            ? `stu-${a.student_id}`
+            : a?.dwcc_id_number
+              ? `id-${String(a.dwcc_id_number).trim().toLowerCase()}`
+              : `att-${a.attendance_id}`;
+        if (!seenAttKeys.has(key)) {
+          seenAttKeys.add(key);
+          dedupAtt.push(a);
+        }
+      });
+
+      const registrationsCount = dedupRegs.length;
+      const attendanceCount = dedupAtt.length;
+
       const eventClearanceIdSet = new Set(
         allClearances.map((c) => Number(c?.clearance_id)).filter(Boolean)
       );
@@ -17153,6 +17392,14 @@ if (action === 'getOfficerEventsDirectory') {
         venue: primaryVenue,
         proposed_event_date: primaryClearance?.event_date || null,
         remarks: primaryClearance?.remarks || null,
+        event_registrations: dedupRegs,
+        attendance_logs: dedupAtt,
+        registrations_count: registrationsCount,
+        attendance_count: attendanceCount,
+        metrics: {
+          registered_count: registrationsCount,
+          attendance_count: attendanceCount,
+        },
         reschedules: eventReschedules,
         has_pending_reschedule: eventReschedules.some(
           (r) => String(r.reschedule_status || '').toLowerCase() === 'pending'
@@ -17190,6 +17437,7 @@ if (action === 'getOfficerEventsDirectory') {
       events: normalizedEvents,
       publishedLogs,
       auditLogs: workflowLogs ?? [],
+      academicYears: academicYearsData ?? [],
       activeMasterlist: termCtx.activeMasterlist,
       masterlists: termCtx.masterlists,
       availableSchoolYears: termCtx.availableSchoolYears,
@@ -23340,13 +23588,40 @@ if (action === 'getOfficerFinesLedger') {
       .replace(/\s*[–—-]\s*/g, '-')
       .trim();
 
-  const rawSY = String(
-    payload?.schoolYear ?? payload?.school_year ?? profile?.school_year ?? ''
-  ).trim();
-  const schoolYear = cleanSY(rawSY);
+  const normalizeSem = (val = '') => {
+    const clean = String(val || '').trim();
+    const lower = clean.toLowerCase();
+    if (!clean || lower === 'summer') return '';
+    if (lower === 'all') return 'ALL';
+    if (lower === '1st' || lower === '1st semester') return '1st Semester';
+    if (lower === '2nd' || lower === '2nd semester') return '2nd Semester';
+    return clean;
+  };
 
-  const rawSem = String(payload?.semester ?? '').trim();
-  const semester = rawSem.toLowerCase() === 'summer' ? '' : rawSem;
+  let rawSY = String(
+    payload?.schoolYear ?? payload?.school_year ?? ''
+  ).trim();
+  let rawSem = String(payload?.semester ?? '').trim();
+
+  if (!rawSY || !rawSem) {
+    const { data: activeAyRow } = await dbClient
+      .from('academic_years')
+      .select('school_year, active_semester')
+      .eq('is_active', true)
+      .order('academic_year_id', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (!rawSY && activeAyRow?.school_year) {
+      rawSY = String(activeAyRow.school_year).trim();
+    }
+    if (!rawSem && activeAyRow?.active_semester) {
+      rawSem = String(activeAyRow.active_semester).trim();
+    }
+  }
+
+  const schoolYear = cleanSY(rawSY);
+  const semester = normalizeSem(rawSem);
 
   const parseYearLevelFromCourse = (courseAndYear = '') => {
     const raw = String(courseAndYear || '').trim().toLowerCase();
@@ -23357,13 +23632,20 @@ if (action === 'getOfficerFinesLedger') {
     return 1;
   };
 
-  // events.event_status CHECK: ('Unpublished', 'Published', 'Completed', 'Cancelled')
-  const isCompletedEvent = (ev = {}) =>
-    String(ev?.event_status || '').trim().toLowerCase() === 'completed';
+  const isCompletedEvent = (ev = {}) => {
+    const status = String(
+      ev?.event_status ?? ev?.approval_status ?? ''
+    )
+      .trim()
+      .toLowerCase();
+    return status === 'completed';
+  };
 
   const matchesTerm = (row = {}) => {
-    const rowSem = String(row?.semester || '').trim();
-    if (rowSem.toLowerCase() === 'summer') return false;
+    const rowSem = normalizeSem(row?.semester);
+    if (String(row?.semester || '').trim().toLowerCase() === 'summer') {
+      return false;
+    }
 
     const rowSY = cleanSY(row?.school_year);
     const syOk =
@@ -23381,15 +23663,52 @@ if (action === 'getOfficerFinesLedger') {
     return syOk && semOk;
   };
 
-  // student_semester_fines.settlement_status CHECK: ('Pending', 'Settled', 'No Fines')
-  const resolveSettlementState = (rawStatus = '', hasZeroPoints = false) => {
-    if (hasZeroPoints) return 'No Fines';
+  const resolveSettlementState = (
+    rawStatus = '',
+    effectiveMissedPoints = 0,
+    storedFineAmount = 0
+  ) => {
     const clean = String(rawStatus || '').trim().toLowerCase();
     if (clean === 'settled') return 'Settled';
-    if (clean === 'no fines' || clean === 'no fine' || clean === 'not applicable') {
-      return 'No Fines';
+    if (effectiveMissedPoints > 0 || storedFineAmount > 0) {
+      return 'Pending';
     }
-    return 'Pending';
+    if (clean === 'pending') return 'Pending';
+    return 'No Fines';
+  };
+
+  // Resolve peso range (minPesos -> maxPesos) for a bracket without non-existent DB columns
+  const resolveBracketRange = (bracket = {}) => {
+    const minPct = Number(bracket?.min_percentage ?? bracket?.minPct ?? 0);
+    const maxPct = Number(bracket?.max_percentage ?? bracket?.maxPct ?? 0);
+    const rate = Number(bracket?.rate_per_point ?? bracket?.ratePerPoint ?? 0);
+
+    if (minPct >= 1 && maxPct <= 50) {
+      return {
+        minPesos: 50,
+        maxPesos: rate > 0 ? Math.max(50, Math.round(rate * 100)) : 280,
+      };
+    }
+    if (minPct >= 51 && maxPct <= 75) {
+      return {
+        minPesos: 280,
+        maxPesos: rate > 0 ? Math.max(280, Math.round(rate * 100)) : 400,
+      };
+    }
+    if (minPct >= 76 && maxPct <= 100) {
+      return {
+        minPesos: 400,
+        maxPesos: rate > 0 ? Math.max(400, Math.round(rate * 100)) : 500,
+      };
+    }
+
+    const fallbackMax = rate > 0 ? Math.round(rate * 100) : 0;
+    const fallbackMin =
+      rate > 0 && minPct > 0 ? Math.round((minPct / 100) * fallbackMax) : 0;
+    return {
+      minPesos: fallbackMin,
+      maxPesos: fallbackMax,
+    };
   };
 
   const calculateFineFromSchema = ({
@@ -23400,10 +23719,15 @@ if (action === 'getOfficerFinesLedger') {
     const safeTotal = Math.max(0, Number(totalRequiredPoints) || 0);
     const safeMissed = Math.max(0, Number(missedPoints) || 0);
     const pct =
-      safeTotal > 0 ? Math.min(100, Math.round((safeMissed / safeTotal) * 100)) : 0;
+      safeTotal > 0
+        ? Math.min(100, Math.round((safeMissed / safeTotal) * 100))
+        : safeMissed > 0
+        ? 100
+        : 0;
 
     if (safeMissed <= 0 || pct <= 0) {
       return {
+        bracket_id: null,
         total_required_points: safeTotal,
         missed_points: 0,
         percentage_score: 0,
@@ -23430,6 +23754,7 @@ if (action === 'getOfficerFinesLedger') {
 
     if (!matched) {
       return {
+        bracket_id: null,
         total_required_points: safeTotal,
         missed_points: safeMissed,
         percentage_score: pct,
@@ -23445,9 +23770,23 @@ if (action === 'getOfficerFinesLedger') {
     const sanctionType = String(matched.sanction_type || 'Monetary').trim();
     const lowerSanction = sanctionType.toLowerCase();
     const ratePerPoint = Number(matched.rate_per_point ?? 0);
-    const fineAmount = lowerSanction.includes('monetary')
-      ? Math.round(safeMissed * ratePerPoint)
-      : 0;
+    const { minPesos, maxPesos } = resolveBracketRange(matched);
+
+    let fineAmount = 0;
+    if (lowerSanction.includes('monetary')) {
+      if (maxPesos > 0 || minPesos > 0) {
+        const minPct = Number(matched.min_percentage ?? 1);
+        const maxPct = Number(matched.max_percentage ?? 100);
+        const ratio =
+          maxPct > minPct
+            ? Math.max(0, Math.min(1, (pct - minPct) / (maxPct - minPct)))
+            : 0;
+        fineAmount = Math.round(minPesos + ratio * (maxPesos - minPesos));
+      } else {
+        fineAmount = Math.round(safeMissed * ratePerPoint);
+      }
+    }
+
     const serviceHours = Number(matched.service_hours ?? 0);
     const requiresPledge =
       Boolean(matched.requires_pledge) || lowerSanction.includes('pledge');
@@ -23475,6 +23814,7 @@ if (action === 'getOfficerFinesLedger') {
     }
 
     return {
+      bracket_id: matched.bracket_id ?? null,
       total_required_points: safeTotal,
       missed_points: safeMissed,
       percentage_score: pct,
@@ -23488,8 +23828,6 @@ if (action === 'getOfficerFinesLedger') {
     };
   };
 
-  // Query by department_id with exact schema columns, then match school_year/semester
-  // after normalizing hyphens/en-dashes in JS so formatting differences never hide rows.
   const [
     { data: settingsRows, error: settingsErr },
     { data: bracketsRows, error: bracketsErr },
@@ -23497,6 +23835,9 @@ if (action === 'getOfficerFinesLedger') {
     { data: eventsRows, error: eventsErr },
     { data: masterlistsRows, error: mlErr },
     { data: deptUsersRows, error: usersErr },
+    { data: deptRow },
+    { data: deptEventFinesRows, error: deptEvFinesErr },
+    { data: deptSemFinesRows, error: deptSemFinesErr },
   ] = await Promise.all([
     dbClient
       .from('semester_fine_settings')
@@ -23551,19 +23892,31 @@ if (action === 'getOfficerFinesLedger') {
         `
         event_id,
         title,
+        description,
         school_year,
         semester,
         audience_scope,
+        modality,
+        registration_deadline,
         event_status,
         requirement_type,
         required_year_level,
         fine_points,
         organizing_department_id,
-        created_at
+        created_at,
+        facility_clearances (
+          clearance_id,
+          event_date,
+          start_time,
+          end_time,
+          clearance_status,
+          venues:venue_id ( venue_name )
+        )
         `
       )
-      .eq('organizing_department_id', departmentId)
-      .eq('event_status', 'Completed')
+      .or(
+        `organizing_department_id.eq.${departmentId},audience_scope.eq.Campus-Wide`
+      )
       .order('created_at', { ascending: false }),
     dbClient
       .from('masterlists')
@@ -23573,6 +23926,7 @@ if (action === 'getOfficerFinesLedger') {
         department_id,
         school_year,
         semester,
+        file_name,
         is_active,
         uploaded_at,
         masterlist_entries (
@@ -23603,6 +23957,42 @@ if (action === 'getOfficerFinesLedger') {
         `
       )
       .eq('department_id', departmentId),
+    dbClient
+      .from('departments')
+      .select('department_id, department_code, department_name, max_year_level')
+      .eq('department_id', departmentId)
+      .maybeSingle(),
+    dbClient
+      .from('student_event_fines')
+      .select(
+        'event_fine_id, event_id, student_id, dwcc_id_number, department_id, school_year, semester, points_assessed, assessment_status, remarks, assessed_at'
+      )
+      .eq('department_id', departmentId),
+    dbClient
+      .from('student_semester_fines')
+      .select(
+        `
+        ledger_id,
+        student_id,
+        dwcc_id_number,
+        department_id,
+        school_year,
+        semester,
+        total_required_points,
+        missed_points,
+        percentage_score,
+        sanction_type,
+        fine_equivalent_amount,
+        in_kind_submitted,
+        service_hours_completed,
+        pledge_submitted,
+        settlement_status,
+        settled_by_officer_id,
+        settled_at,
+        updated_at
+        `
+      )
+      .eq('department_id', departmentId),
   ]);
 
   if (
@@ -23611,7 +24001,9 @@ if (action === 'getOfficerFinesLedger') {
     inKindErr ||
     eventsErr ||
     mlErr ||
-    usersErr
+    usersErr ||
+    deptEvFinesErr ||
+    deptSemFinesErr
   ) {
     return jsonResponse(
       {
@@ -23622,6 +24014,8 @@ if (action === 'getOfficerFinesLedger') {
           eventsErr?.message ||
           mlErr?.message ||
           usersErr?.message ||
+          deptEvFinesErr?.message ||
+          deptSemFinesErr?.message ||
           'Failed to load officer fines ledger.',
       },
       500
@@ -23629,17 +24023,99 @@ if (action === 'getOfficerFinesLedger') {
   }
 
   const termSettings = (settingsRows ?? []).filter((r) => matchesTerm(r));
-  const activeSettings = termSettings[0] ?? null;
+  const activeSettings = termSettings[0] ?? (settingsRows ?? [])[0] ?? null;
 
-  const resolvedBrackets = (bracketsRows ?? []).filter((r) => matchesTerm(r));
-  const resolvedInKind = (inKindRows ?? []).filter((r) => matchesTerm(r));
+  const termBrackets = (bracketsRows ?? []).filter((r) => matchesTerm(r));
+  const resolvedBrackets =
+    termBrackets.length > 0 ? termBrackets : bracketsRows ?? [];
 
-  const scopedEvents = (eventsRows ?? []).filter(
-    (ev) => isCompletedEvent(ev) && matchesTerm(ev)
-  );
+  const normalizedBrackets = resolvedBrackets.map((br) => {
+    const minPct = Number(br?.min_percentage ?? 0);
+    const maxPct = Number(br?.max_percentage ?? 0);
+    const rate = Number(br?.rate_per_point ?? 0);
+    const sanctionType = String(br?.sanction_type || 'Monetary').trim();
+    const requiresPledge =
+      Boolean(br?.requires_pledge) || /pledge/i.test(sanctionType);
+    const { minPesos, maxPesos } = resolveBracketRange(br);
 
-  // Prefer active masterlists matching the term; fall back to term-matched or active
-  // department masterlists so students still render if is_active wasn't toggled yet.
+    return {
+      ...br,
+      minPct,
+      maxPct,
+      sanctionType,
+      ratePerPoint: rate,
+      minAmount: minPesos,
+      maxAmount: maxPesos,
+      serviceHours: Number(br?.service_hours ?? 0),
+      requiresPledge,
+      requires_pledge: requiresPledge,
+      inKindDescription: br?.in_kind_description ?? null,
+    };
+  });
+
+  const termInKind = (inKindRows ?? []).filter((r) => matchesTerm(r));
+  const resolvedInKind =
+    termInKind.length > 0 ? termInKind : inKindRows ?? [];
+
+  const getEventPoints = (ev) => {
+    if (
+      ev?.fine_points !== null &&
+      ev?.fine_points !== undefined &&
+      Number.isFinite(Number(ev.fine_points))
+    ) {
+      return Number(ev.fine_points);
+    }
+    const isInst =
+      String(ev?.audience_scope || '').trim().toLowerCase() === 'campus-wide';
+    return isInst
+      ? Number(activeSettings?.institutional_event_points ?? 15)
+      : Number(activeSettings?.departmental_event_points ?? 10);
+  };
+
+  // Include Completed events for this department + Campus-Wide required events
+  const scopedEvents = (eventsRows ?? [])
+    .filter((ev) => {
+      if (!isCompletedEvent(ev) || !matchesTerm(ev)) return false;
+      const isDeptEvent =
+        Number(ev?.organizing_department_id) === departmentId;
+      const isRequiredCampusWide =
+        String(ev?.audience_scope || '').trim().toLowerCase() ===
+          'campus-wide' &&
+        String(ev?.requirement_type || 'Optional').trim() !== 'Optional';
+      return isDeptEvent || isRequiredCampusWide;
+    })
+    .map((ev) => {
+      const clearances = Array.isArray(ev?.facility_clearances)
+        ? ev.facility_clearances
+        : [];
+      const activeClearance =
+        clearances.find(
+          (c) => String(c?.clearance_status || '').toLowerCase() === 'approved'
+        ) ||
+        clearances[0] ||
+        null;
+      const venueObj = Array.isArray(activeClearance?.venues)
+        ? activeClearance.venues[0]
+        : activeClearance?.venues;
+      const isCampusWide =
+        String(ev?.audience_scope || '').trim().toLowerCase() === 'campus-wide';
+      const reqType = ev?.requirement_type || 'Optional';
+      const effectivePoints = reqType === 'Optional' ? 0 : getEventPoints(ev);
+
+      return {
+        ...ev,
+        category: isCampusWide ? 'Institutional' : 'Departmental',
+        effectivePoints,
+        event_date: activeClearance?.event_date ?? null,
+        start_time: activeClearance?.start_time ?? null,
+        end_time: activeClearance?.end_time ?? null,
+        venue_name:
+          venueObj?.venue_name ||
+          (ev?.modality === 'Online' ? 'Online' : 'TBA'),
+      };
+    });
+
+  // Match active masterlists to selected term (with normalized school_year)
   const allDeptMasterlists = masterlistsRows ?? [];
   const termMatchedMasterlists = allDeptMasterlists.filter((ml) =>
     matchesTerm(ml)
@@ -23652,12 +24128,19 @@ if (action === 'getOfficerFinesLedger') {
       ? activeTermMasterlists
       : termMatchedMasterlists.length > 0
       ? termMatchedMasterlists
-      : allDeptMasterlists.filter((ml) => ml.is_active);
+      : allDeptMasterlists.filter((ml) => ml.is_active).length > 0
+      ? allDeptMasterlists.filter((ml) => ml.is_active)
+      : allDeptMasterlists.slice(0, 1);
 
   const userByDwccId = new Map();
   const userByEmail = new Map();
+  const userById = new Map();
   (deptUsersRows ?? []).forEach((u) => {
-    if (String(u?.account_status || 'Active').toLowerCase() !== 'active') {
+    if (u?.user_id != null) {
+      userById.set(Number(u.user_id), u);
+    }
+    const statusLower = String(u?.account_status || 'Active').toLowerCase();
+    if (statusLower === 'inactive' || statusLower === 'closed') {
       return;
     }
     const roleObj = Array.isArray(u?.roles) ? u.roles[0] : u?.roles;
@@ -23681,14 +24164,17 @@ if (action === 'getOfficerFinesLedger') {
       ? ml.masterlist_entries
       : [];
     entries.forEach((entry) => {
-      if (String(entry?.verification_status || '').toLowerCase() === 'inactive') {
+      if (
+        String(entry?.verification_status || '').toLowerCase() === 'inactive'
+      ) {
         return;
       }
       const idRaw = String(entry?.dwcc_id_number || '').trim();
       const idKey = idRaw.toLowerCase();
       if (!idKey || rosterById.has(idKey)) return;
 
-      const emailKey = String(entry?.email || '').trim().toLowerCase();
+      const emailRaw = String(entry?.email || '').trim();
+      const emailKey = emailRaw.toLowerCase();
       const matchedUser =
         userByDwccId.get(idKey) ||
         (emailKey ? userByEmail.get(emailKey) : null) ||
@@ -23706,10 +24192,14 @@ if (action === 'getOfficerFinesLedger') {
         dwcc_id_number: idRaw,
         name: resolvedName,
         full_name: resolvedName,
+        email: emailRaw || matchedUser?.email || '',
+        gender: entry?.gender ?? null,
+        verification_status: entry?.verification_status || 'Pending',
         courseAndYear: String(entry?.course_and_year || '').trim(),
         course_and_year: String(entry?.course_and_year || '').trim(),
         yearNum: parseYearLevelFromCourse(entry?.course_and_year),
         hasAccount: Boolean(matchedUser),
+        accountStatus: matchedUser?.account_status || 'Unregistered',
       });
     });
   });
@@ -23718,182 +24208,42 @@ if (action === 'getOfficerFinesLedger') {
     a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
   );
 
-  const eventIds = scopedEvents.map((e) => e.event_id).filter(Boolean);
-  const linkedStudentIds = masterlistStudents
-    .map((s) => s.student_id)
-    .filter((id) => Number.isInteger(id) && id > 0);
-  const masterlistDwccIds = masterlistStudents
-    .map((s) => s.idNumber)
-    .filter(Boolean);
+  // Filter pre-loaded event fines and semester fines to the active term
+  const eventFinesRows = (deptEventFinesRows ?? []).filter((row) =>
+    matchesTerm(row)
+  );
+  const semesterFinesRows = (deptSemFinesRows ?? []).filter((row) =>
+    matchesTerm(row)
+  );
+
+  // Load attendance logs for scoped events (by event_id so casing of dwcc_id_number never misses)
+  const eventIds = Array.from(
+    new Set([
+      ...scopedEvents.map((e) => e.event_id).filter(Boolean),
+      ...eventFinesRows.map((f) => f.event_id).filter(Boolean),
+    ])
+  );
 
   let attendanceRows = [];
-  let eventFinesRows = [];
-  let semesterFinesRows = [];
-
   if (eventIds.length > 0 && masterlistStudents.length > 0) {
-    const attQueries = [];
-    if (linkedStudentIds.length > 0) {
-      attQueries.push(
-        dbClient
-          .from('attendance_logs')
-          .select(
-            'attendance_id, event_id, student_id, dwcc_id_number, check_in_timestamp, participant_type'
-          )
-          .in('event_id', eventIds)
-          .in('student_id', linkedStudentIds)
-      );
-    }
-    if (masterlistDwccIds.length > 0) {
-      attQueries.push(
-        dbClient
-          .from('attendance_logs')
-          .select(
-            'attendance_id, event_id, student_id, dwcc_id_number, check_in_timestamp, participant_type'
-          )
-          .in('event_id', eventIds)
-          .in('dwcc_id_number', masterlistDwccIds)
-      );
-    }
+    const { data: attData, error: attErr } = await dbClient
+      .from('attendance_logs')
+      .select(
+        'attendance_id, event_id, student_id, dwcc_id_number, check_in_timestamp, participant_type'
+      )
+      .in('event_id', eventIds);
 
-    const evFineQueries = [];
-    if (linkedStudentIds.length > 0) {
-      evFineQueries.push(
-        dbClient
-          .from('student_event_fines')
-          .select(
-            'event_fine_id, event_id, student_id, dwcc_id_number, department_id, school_year, semester, points_assessed, assessment_status, remarks'
-          )
-          .eq('department_id', departmentId)
-          .in('event_id', eventIds)
-          .in('student_id', linkedStudentIds)
-      );
-    }
-    if (masterlistDwccIds.length > 0) {
-      evFineQueries.push(
-        dbClient
-          .from('student_event_fines')
-          .select(
-            'event_fine_id, event_id, student_id, dwcc_id_number, department_id, school_year, semester, points_assessed, assessment_status, remarks'
-          )
-          .eq('department_id', departmentId)
-          .in('event_id', eventIds)
-          .in('dwcc_id_number', masterlistDwccIds)
-      );
-    }
-
-    const [attResults, evFineResults] = await Promise.all([
-      Promise.all(attQueries),
-      evFineQueries.length > 0
-        ? Promise.all(evFineQueries)
-        : Promise.resolve([]),
-    ]);
-
-    const attErr = attResults.find((r) => r?.error)?.error;
-    const evFinesErr = evFineResults.find((r) => r?.error)?.error;
-    if (attErr || evFinesErr) {
+    if (attErr) {
       return jsonResponse(
         {
           error:
-            attErr?.message ||
-            evFinesErr?.message ||
-            'Failed to load student attendance and fines records.',
+            attErr.message ||
+            'Failed to load student attendance records.',
         },
         500
       );
     }
-
-    const dedupAtt = new Map();
-    attResults.forEach((r) => {
-      (r?.data ?? []).forEach((row) => {
-        const key = `${row.event_id}::${row.student_id ?? ''}::${String(
-          row.dwcc_id_number || ''
-        )
-          .trim()
-          .toLowerCase()}`;
-        if (!dedupAtt.has(key)) dedupAtt.set(key, row);
-      });
-    });
-    attendanceRows = Array.from(dedupAtt.values());
-
-    const dedupEvFines = new Map();
-    evFineResults.forEach((r) => {
-      (r?.data ?? []).forEach((row) => {
-        const key = `${row.event_id}::${String(row.dwcc_id_number || '')
-          .trim()
-          .toLowerCase()}::${row.student_id ?? ''}`;
-        if (!dedupEvFines.has(key)) dedupEvFines.set(key, row);
-      });
-    });
-    eventFinesRows = Array.from(dedupEvFines.values());
-  }
-
-  if (linkedStudentIds.length > 0 || masterlistDwccIds.length > 0) {
-    const semQueries = [];
-    const semSelectCols = `
-      ledger_id,
-      student_id,
-      dwcc_id_number,
-      department_id,
-      school_year,
-      semester,
-      total_required_points,
-      missed_points,
-      percentage_score,
-      sanction_type,
-      fine_equivalent_amount,
-      in_kind_submitted,
-      service_hours_completed,
-      pledge_submitted,
-      settlement_status,
-      settled_by_officer_id,
-      settled_at,
-      updated_at
-    `;
-
-    if (linkedStudentIds.length > 0) {
-      semQueries.push(
-        dbClient
-          .from('student_semester_fines')
-          .select(semSelectCols)
-          .eq('department_id', departmentId)
-          .in('student_id', linkedStudentIds)
-      );
-    }
-
-    if (masterlistDwccIds.length > 0) {
-      semQueries.push(
-        dbClient
-          .from('student_semester_fines')
-          .select(semSelectCols)
-          .eq('department_id', departmentId)
-          .in('dwcc_id_number', masterlistDwccIds)
-      );
-    }
-
-    const semResults = await Promise.all(semQueries);
-    const semFinesErr = semResults.find((r) => r?.error)?.error;
-    if (semFinesErr) {
-      return jsonResponse(
-        {
-          error:
-            semFinesErr?.message ||
-            'Failed to load student semester fine records.',
-        },
-        500
-      );
-    }
-
-    const dedupSem = new Map();
-    semResults.forEach((r) => {
-      (r?.data ?? []).forEach((row) => {
-        if (!matchesTerm(row)) return;
-        const key = `${row.ledger_id ?? ''}::${String(row.dwcc_id_number || '')
-          .trim()
-          .toLowerCase()}::${row.student_id ?? ''}`;
-        if (!dedupSem.has(key)) dedupSem.set(key, row);
-      });
-    });
-    semesterFinesRows = Array.from(dedupSem.values());
+    attendanceRows = attData ?? [];
   }
 
   const attendedByStudentId = new Map();
@@ -23901,60 +24251,63 @@ if (action === 'getOfficerFinesLedger') {
   attendanceRows.forEach((row) => {
     if (row.student_id !== null && row.student_id !== undefined) {
       const sid = Number(row.student_id);
-      if (!attendedByStudentId.has(sid)) attendedByStudentId.set(sid, new Set());
-      attendedByStudentId.get(sid).add(row.event_id);
+      if (!attendedByStudentId.has(sid)) attendedByStudentId.set(sid, new Map());
+      attendedByStudentId.get(sid).set(row.event_id, row);
     }
     const idKey = String(row.dwcc_id_number || '').trim().toLowerCase();
     if (idKey) {
-      if (!attendedByDwccId.has(idKey)) attendedByDwccId.set(idKey, new Set());
-      attendedByDwccId.get(idKey).add(row.event_id);
+      if (!attendedByDwccId.has(idKey)) attendedByDwccId.set(idKey, new Map());
+      attendedByDwccId.get(idKey).set(row.event_id, row);
     }
   });
 
-  const missedOverrideByKey = new Map();
-  const excusedOverrideByKey = new Map();
+  // Index student_event_fines by normalized dwcc_id_number AND student_id (also resolving via users map)
+  const eventFineOverrideByKey = new Map();
   eventFinesRows.forEach((row) => {
-    const idKey = String(row.dwcc_id_number || '').trim().toLowerCase();
     const sid =
       row.student_id !== null && row.student_id !== undefined
         ? Number(row.student_id)
         : null;
+    const linkedUser = sid ? userById.get(sid) : null;
+    const idKey = String(
+      row.dwcc_id_number || linkedUser?.dwcc_id_number || ''
+    )
+      .trim()
+      .toLowerCase();
+
     const keys = [
       ...(idKey ? [`dwcc:${idKey}`] : []),
       ...(sid ? [`sid:${sid}`] : []),
     ];
-    if (keys.length === 0) return;
-
-    const status = String(row.assessment_status || '').trim().toLowerCase();
-    if (status === 'excused' || status === 'waived') {
-      keys.forEach((k) => {
-        if (!excusedOverrideByKey.has(k)) {
-          excusedOverrideByKey.set(k, new Set());
-        }
-        excusedOverrideByKey.get(k).add(row.event_id);
-      });
-    } else if (status === 'assessed' && Number(row.points_assessed ?? 0) > 0) {
-      keys.forEach((k) => {
-        if (!missedOverrideByKey.has(k)) {
-          missedOverrideByKey.set(k, new Map());
-        }
-        missedOverrideByKey.get(k).set(row.event_id, Number(row.points_assessed));
-      });
-    }
+    keys.forEach((k) => {
+      if (!eventFineOverrideByKey.has(k)) {
+        eventFineOverrideByKey.set(k, new Map());
+      }
+      eventFineOverrideByKey.get(k).set(row.event_id, row);
+    });
   });
 
+  // Index student_semester_fines by normalized dwcc_id_number AND student_id
   const semFineByKey = new Map();
   semesterFinesRows.forEach((row) => {
-    const idKey = String(row.dwcc_id_number || '').trim().toLowerCase();
     const sid =
       row.student_id !== null && row.student_id !== undefined
         ? Number(row.student_id)
         : null;
+    const linkedUser = sid ? userById.get(sid) : null;
+    const idKey = String(
+      row.dwcc_id_number || linkedUser?.dwcc_id_number || ''
+    )
+      .trim()
+      .toLowerCase();
+
     const isExactTerm =
-      (!schoolYear || schoolYear === 'ALL' || cleanSY(row.school_year) === schoolYear) &&
+      (!schoolYear ||
+        schoolYear === 'ALL' ||
+        cleanSY(row.school_year) === schoolYear) &&
       (!semester ||
         semester === 'ALL' ||
-        String(row.semester || '').trim().toLowerCase() === semester.toLowerCase());
+        normalizeSem(row.semester).toLowerCase() === semester.toLowerCase());
 
     [
       ...(idKey ? [`dwcc:${idKey}`] : []),
@@ -23966,22 +24319,6 @@ if (action === 'getOfficerFinesLedger') {
       }
     });
   });
-
-  const getEventPoints = (ev) => {
-    if (
-      ev?.fine_points !== null &&
-      ev?.fine_points !== undefined &&
-      Number.isFinite(Number(ev.fine_points))
-    ) {
-      return Number(ev.fine_points);
-    }
-    // events.audience_scope CHECK: ('Department-Only', 'Campus-Wide')
-    const isInst =
-      String(ev?.audience_scope || '').trim().toLowerCase() === 'campus-wide';
-    return isInst
-      ? Number(activeSettings?.institutional_event_points ?? 15)
-      : Number(activeSettings?.departmental_event_points ?? 10);
-  };
 
   const yearLabelMap = {
     1: 'First Year',
@@ -23995,73 +24332,181 @@ if (action === 'getOfficerFinesLedger') {
     const idKey = st.idNumber.toLowerCase();
     const yearNum = st.yearNum ?? 1;
 
-    const attendedSet = new Set([
-      ...(sid ? Array.from(attendedByStudentId.get(sid) || []) : []),
-      ...Array.from(attendedByDwccId.get(idKey) || []),
-    ]);
-
-    const forcedMissedMap = new Map([
+    const studentOverrides = new Map([
       ...(idKey
-        ? Array.from(missedOverrideByKey.get(`dwcc:${idKey}`) || [])
+        ? Array.from(eventFineOverrideByKey.get(`dwcc:${idKey}`) || [])
         : []),
-      ...(sid ? Array.from(missedOverrideByKey.get(`sid:${sid}`) || []) : []),
-    ]);
-
-    const forcedExcused = new Set([
-      ...(idKey
-        ? Array.from(excusedOverrideByKey.get(`dwcc:${idKey}`) || [])
+      ...(sid
+        ? Array.from(eventFineOverrideByKey.get(`sid:${sid}`) || [])
         : []),
-      ...(sid ? Array.from(excusedOverrideByKey.get(`sid:${sid}`) || []) : []),
     ]);
 
     let totalRequiredPoints = 0;
     let missedPoints = 0;
     const missedEventIds = [];
+    const attendedEventIds = [];
+    const excusedEventIds = [];
+    const eventBreakdown = [];
+    const evaluatedEventIds = new Set();
 
     scopedEvents.forEach((ev) => {
+      evaluatedEventIds.add(ev.event_id);
       const reqType = ev?.requirement_type || 'Optional';
-      if (reqType === 'Optional') return;
+      const override = studentOverrides.get(ev.event_id) || null;
+      const overrideStatus = String(override?.assessment_status || '')
+        .trim()
+        .toLowerCase();
+
+      if (
+        reqType === 'Optional' &&
+        overrideStatus !== 'assessed'
+      ) {
+        eventBreakdown.push({
+          event_id: ev.event_id,
+          title: ev.title,
+          status: 'Optional',
+          points: 0,
+          remarks: null,
+        });
+        return;
+      }
+
       if (
         reqType === 'Year Level Required' &&
-        Number(ev?.required_year_level) !== yearNum
+        Number(ev?.required_year_level) !== yearNum &&
+        overrideStatus !== 'assessed'
       ) {
+        eventBreakdown.push({
+          event_id: ev.event_id,
+          title: ev.title,
+          status: 'N/A',
+          points: 0,
+          remarks: null,
+        });
         return;
       }
 
       const evPoints = getEventPoints(ev);
       totalRequiredPoints += evPoints;
 
-      if (forcedExcused.has(ev.event_id)) {
+      if (overrideStatus === 'excused' || overrideStatus === 'waived') {
+        excusedEventIds.push(ev.event_id);
+        eventBreakdown.push({
+          event_id: ev.event_id,
+          event_fine_id: override?.event_fine_id ?? null,
+          title: ev.title,
+          status: override.assessment_status,
+          points: 0,
+          remarks: override?.remarks ?? null,
+        });
         return;
       }
-      if (forcedMissedMap.has(ev.event_id)) {
+
+      if (
+        overrideStatus === 'assessed' &&
+        Number(override?.points_assessed ?? 0) > 0
+      ) {
+        const pts = Number(override.points_assessed);
         missedEventIds.push(ev.event_id);
-        missedPoints += forcedMissedMap.get(ev.event_id);
+        missedPoints += pts;
+        eventBreakdown.push({
+          event_id: ev.event_id,
+          event_fine_id: override?.event_fine_id ?? null,
+          title: ev.title,
+          status: 'Missed',
+          points: pts,
+          remarks: override?.remarks ?? null,
+        });
         return;
       }
-      if (!attendedSet.has(ev.event_id)) {
+
+      const attLog =
+        (sid ? attendedByStudentId.get(sid)?.get(ev.event_id) : null) ||
+        attendedByDwccId.get(idKey)?.get(ev.event_id) ||
+        null;
+
+      if (attLog) {
+        attendedEventIds.push(ev.event_id);
+        eventBreakdown.push({
+          event_id: ev.event_id,
+          title: ev.title,
+          status: 'Present',
+          points: 0,
+          check_in_timestamp: attLog.check_in_timestamp ?? null,
+          participant_type: attLog.participant_type ?? null,
+          remarks: null,
+        });
+      } else {
         missedEventIds.push(ev.event_id);
         missedPoints += evPoints;
+        eventBreakdown.push({
+          event_id: ev.event_id,
+          title: ev.title,
+          status: 'Missed',
+          points: evPoints,
+          remarks: null,
+        });
       }
     });
 
-    const fineCalc =
-      typeof computeStudentFineSummary === 'function'
-        ? computeStudentFineSummary({
-            missedPoints,
-            totalRequiredPoints,
-            brackets: resolvedBrackets,
-          })
-        : calculateFineSummary({
-            missedPoints,
-            totalRequiredPoints,
-            brackets: resolvedBrackets,
-          });
+    // Honor any assessed student_event_fines rows whose event wasn't in scopedEvents
+    studentOverrides.forEach((override, evId) => {
+      if (evaluatedEventIds.has(evId)) return;
+      const overrideStatus = String(override?.assessment_status || '')
+        .trim()
+        .toLowerCase();
+      const pts = Number(override?.points_assessed ?? 0);
+      if (overrideStatus === 'assessed' && pts > 0) {
+        totalRequiredPoints += pts;
+        missedPoints += pts;
+        missedEventIds.push(evId);
+        eventBreakdown.push({
+          event_id: evId,
+          event_fine_id: override?.event_fine_id ?? null,
+          title: evId,
+          status: 'Missed',
+          points: pts,
+          remarks: override?.remarks ?? null,
+        });
+      }
+    });
 
     const semFine =
       (idKey ? semFineByKey.get(`dwcc:${idKey}`) : null) ||
       (sid ? semFineByKey.get(`sid:${sid}`) : null) ||
       null;
+
+    // Preserve stored student_semester_fines points/amounts when present in DB
+    const dbSemMissedPoints = Number(semFine?.missed_points ?? 0);
+    const dbSemTotalPoints = Number(semFine?.total_required_points ?? 0);
+    const dbSemFineAmount = Number(semFine?.fine_equivalent_amount ?? 0);
+
+    const effectiveMissedPoints =
+      missedPoints > 0 ? missedPoints : dbSemMissedPoints;
+    const effectiveTotalPoints =
+      totalRequiredPoints > 0
+        ? Math.max(totalRequiredPoints, dbSemTotalPoints)
+        : dbSemTotalPoints;
+
+    const fineCalc = calculateFineFromSchema({
+      missedPoints: effectiveMissedPoints,
+      totalRequiredPoints: effectiveTotalPoints,
+      brackets: resolvedBrackets,
+    });
+
+    const effectiveFineAmount =
+      fineCalc.fine_equivalent_amount > 0
+        ? fineCalc.fine_equivalent_amount
+        : dbSemFineAmount;
+
+    const effectiveSanctionType =
+      fineCalc.sanction_type &&
+      fineCalc.sanction_type !== 'None' &&
+      fineCalc.sanction_type !== 'Unconfigured'
+        ? fineCalc.sanction_type
+        : semFine?.sanction_type && semFine.sanction_type !== 'None'
+        ? semFine.sanction_type
+        : fineCalc.sanction_type;
 
     const rawInKindSubmitted = semFine?.in_kind_submitted
       ? String(semFine.in_kind_submitted).trim()
@@ -24069,32 +24514,44 @@ if (action === 'getOfficerFinesLedger') {
 
     const resolvedStatus = resolveSettlementState(
       semFine?.settlement_status,
-      fineCalc.missed_points <= 0
+      effectiveMissedPoints,
+      effectiveFineAmount
     );
 
     return {
       student_id: sid ?? `ml-${st.entry_id ?? idx + 1}`,
+      user_id: sid,
       entry_id: st.entry_id,
+      masterlist_id: st.masterlist_id,
       ledger_id: semFine?.ledger_id ?? null,
+      bracket_id: fineCalc.bracket_id ?? null,
       idNumber: st.idNumber,
       dwcc_id_number: st.dwcc_id_number,
       name: st.name,
       full_name: st.full_name,
+      email: st.email,
+      gender: st.gender,
+      verification_status: st.verification_status,
       courseAndYear: st.courseAndYear,
       course_and_year: st.course_and_year,
       yearLevel: yearLabelMap[yearNum] || 'First Year',
       yearNum,
       hasAccount: st.hasAccount,
+      accountStatus: st.accountStatus,
       missedEventIds,
+      attendedEventIds,
+      excusedEventIds,
+      eventBreakdown,
       totalRequiredPoints: fineCalc.total_required_points,
-      totalPoints: fineCalc.missed_points,
-      missedPoints: fineCalc.missed_points,
+      totalPoints: effectiveMissedPoints,
+      missedPoints: effectiveMissedPoints,
       percentage: fineCalc.percentage_score,
       percentageScore: fineCalc.percentage_score,
-      sanctionType: fineCalc.sanction_type,
+      sanctionType: effectiveSanctionType,
+      sanctionLabel: effectiveSanctionType,
       sanctionDetails: fineCalc.sanction_details,
-      finesEquivalent: fineCalc.fine_equivalent_amount,
-      fineEquivalentAmount: fineCalc.fine_equivalent_amount,
+      finesEquivalent: effectiveFineAmount,
+      fineEquivalentAmount: effectiveFineAmount,
       requiresPledge: fineCalc.requires_pledge,
       inKindDescription: fineCalc.in_kind_description,
       serviceHoursRequired: fineCalc.service_hours_required,
@@ -24102,7 +24559,9 @@ if (action === 'getOfficerFinesLedger') {
       inKindSubmitted: Boolean(rawInKindSubmitted),
       in_kind_submitted: rawInKindSubmitted,
       serviceHoursCompleted: Number(semFine?.service_hours_completed ?? 0),
+      settledByOfficerId: semFine?.settled_by_officer_id ?? null,
       settledAt: semFine?.settled_at ?? null,
+      updatedAt: semFine?.updated_at ?? null,
       status: resolvedStatus,
       settlement_status: resolvedStatus,
     };
@@ -24110,9 +24569,16 @@ if (action === 'getOfficerFinesLedger') {
 
   return jsonResponse({
     data: {
+      term: {
+        schoolYear,
+        semester,
+      },
+      department: deptRow ?? null,
       settings: activeSettings
         ? {
             setting_id: activeSettings.setting_id,
+            school_year: activeSettings.school_year,
+            semester: activeSettings.semester,
             departmental_event_points: Number(
               activeSettings.departmental_event_points ?? 10
             ),
@@ -24122,9 +24588,10 @@ if (action === 'getOfficerFinesLedger') {
             is_visible_to_students: Boolean(
               activeSettings.is_visible_to_students
             ),
+            updated_at: activeSettings.updated_at ?? null,
           }
         : null,
-      brackets: resolvedBrackets,
+      brackets: normalizedBrackets,
       inKindOptions: resolvedInKind,
       events: scopedEvents,
       students: formattedStudents,
@@ -25673,7 +26140,8 @@ if (action === 'getOfficerTermEvents') {
       let preRegCheckedIn = 0;
       let walkInCheckedIn = 0;
       attLogs.forEach((a) => {
-        if (a?.participant_type === 'Walk-in Attendee') {
+        const pType = String(a?.participant_type || '').trim().toLowerCase();
+        if (pType.includes('walk')) {
           walkInCheckedIn += 1;
         } else {
           preRegCheckedIn += 1;
@@ -25781,6 +26249,7 @@ if (action === 'getOfficerTermEvents') {
           : row?.masterlists;
         return {
           dwcc_id_number: row.dwcc_id_number,
+          full_name: row.full_name ?? null,
           course_and_year: row.course_and_year,
           verification_status: row.verification_status,
           _semester: mlMeta?.semester ?? null,
@@ -25843,6 +26312,46 @@ if (action === 'getOfficerTermEvaluations') {
         ? normalizeSchoolYear(val)
         : String(val || '').replace(/\s*[–—-]\s*/g, '-');
     return String(cleaned || '').trim();
+  };
+
+  const parseOptionsArray = (rawOptions) => {
+    if (Array.isArray(rawOptions)) {
+      return rawOptions.map((o) => String(o ?? '').trim()).filter(Boolean);
+    }
+    if (typeof rawOptions === 'string' && rawOptions.trim()) {
+      try {
+        const parsed = JSON.parse(rawOptions);
+        if (Array.isArray(parsed)) {
+          return parsed.map((o) => String(o ?? '').trim()).filter(Boolean);
+        }
+      } catch {
+        return rawOptions
+          .split(/\r?\n|,/)
+          .map((o) => o.trim())
+          .filter(Boolean);
+      }
+    }
+    return [];
+  };
+
+  const parseAnswerChoices = (answerText = '', isCheckbox = false) => {
+    const raw = String(answerText ?? '').trim();
+    if (!raw) return [];
+    if (raw.startsWith('[') && raw.endsWith(']')) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return parsed.map((item) => String(item).trim()).filter(Boolean);
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+    if (!isCheckbox) return [raw];
+    return raw
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean);
   };
 
   const rawSY = String(
@@ -25979,18 +26488,6 @@ if (action === 'getOfficerTermEvaluations') {
     questionsByTemplate.set(tplKey, list);
   });
 
-  const parseNumericRating = (txt = '') => {
-    const m = String(txt).trim().match(/^([1-5])(?:\b|\s|-|$)/);
-    if (m) return Number(m[1]);
-    const low = String(txt).trim().toLowerCase();
-    if (low === 'strongly agree' || low === 'excellent') return 5;
-    if (low === 'agree' || low === 'very satisfactory') return 4;
-    if (low === 'neutral' || low === 'satisfactory') return 3;
-    if (low === 'disagree' || low === 'fair') return 2;
-    if (low === 'strongly disagree' || low === 'poor') return 1;
-    return null;
-  };
-
   const responsesByEvent = new Map();
   const submissionMap = new Map();
 
@@ -26038,60 +26535,79 @@ if (action === 'getOfficerTermEvaluations') {
       : 0;
 
     const rawQs = questionsByTemplate.get(Number(ev.template_id)) || [];
-    const ratingMeans = [];
 
     const questions = rawQs.map((q) => {
       const qResps = evResponses.filter(
         (r) => String(r.question_id) === String(q.question_id)
       );
-      const qType = q.question_type || 'Multiple Choice';
-      let avgScore = null;
+      const rawType = String(q.question_type || '').trim();
+      const rawMode = String(q.choice_mode || '').trim().toLowerCase();
+      const isCheckbox =
+        rawType.toLowerCase().includes('checkbox') || rawMode === 'checkbox';
+      const isChoice =
+        rawType.toLowerCase().includes('multiple choice') ||
+        rawType.toLowerCase().includes('radio') ||
+        isCheckbox ||
+        rawMode === 'radio';
+
+      const normalizedType = isCheckbox
+        ? 'Multiple Choice (Checkbox)'
+        : isChoice
+          ? 'Multiple Choice (Radio Button)'
+          : rawType || 'Open Text';
+
+      const parsedOptions = parseOptionsArray(q.options);
+      let optionBreakdown = [];
+      let topOption = null;
       let sampleResponse = null;
 
-      if (qType === 'Multiple Choice') {
-        const scores = qResps
-          .map((r) => parseNumericRating(r.answer_text))
-          .filter((s) => s !== null);
-        if (scores.length > 0 && scores.length === qResps.length) {
-          avgScore = scores.reduce((a, b) => a + b, 0) / scores.length;
-          ratingMeans.push(avgScore);
-        } else if (qResps.length > 0) {
-          const counts = new Map();
-          qResps.forEach((r) => {
-            const ans = String(r.answer_text || '').trim();
-            if (ans) counts.set(ans, (counts.get(ans) || 0) + 1);
+      if (isChoice) {
+        const optionCounts = new Map(parsedOptions.map((opt) => [opt, 0]));
+        qResps.forEach((r) => {
+          const picked = parseAnswerChoices(r.answer_text, isCheckbox);
+          picked.forEach((choice) => {
+            optionCounts.set(choice, (optionCounts.get(choice) || 0) + 1);
           });
-          let topAns = qResps[0].answer_text;
-          let topCnt = 0;
-          counts.forEach((cnt, ans) => {
-            if (cnt > topCnt) {
-              topCnt = cnt;
-              topAns = ans;
-            }
-          });
-          sampleResponse = `${topAns} (${topCnt}/${qResps.length})`;
+        });
+
+        const totalBase = qResps.length;
+        optionBreakdown = Array.from(optionCounts.entries())
+          .map(([label, count]) => ({
+            label,
+            count,
+            pct:
+              totalBase > 0
+                ? Math.min(100, Math.round((count / totalBase) * 100))
+                : 0,
+          }))
+          .sort((a, b) => b.count - a.count);
+
+        if (optionBreakdown[0] && optionBreakdown[0].count > 0) {
+          topOption = optionBreakdown[0];
+          sampleResponse = `${topOption.label} (${topOption.count}/${totalBase})`;
         }
       } else if (qResps.length > 0) {
-        sampleResponse = qResps[0].answer_text;
+        sampleResponse =
+          qResps
+            .map((r) => String(r.answer_text || '').trim())
+            .find(Boolean) ?? null;
       }
 
       return {
         question_id: q.question_id,
         question_text: q.question_text,
-        question_type: qType,
-        choice_mode: q.choice_mode ?? null,
-        options: q.options ?? null,
+        question_type: normalizedType,
+        choice_mode: q.choice_mode ?? (isCheckbox ? 'checkbox' : isChoice ? 'radio' : null),
+        options: parsedOptions.length > 0 ? parsedOptions : q.options ?? null,
         is_required: q.is_required,
         responses_count: qResps.length,
-        average_score: avgScore,
+        option_breakdown: optionBreakdown,
+        top_option: topOption,
         sample_response: sampleResponse,
       };
     });
 
-    const overallAvg =
-      ratingMeans.length > 0
-        ? ratingMeans.reduce((a, b) => a + b, 0) / ratingMeans.length
-        : null;
+    const leadingChoiceQuestion = questions.find((q) => q.top_option);
 
     return {
       event_id: ev.event_id,
@@ -26109,7 +26625,7 @@ if (action === 'getOfficerTermEvaluations') {
               Math.min(100, (uniqueRespondents / attendedCount) * 100).toFixed(1)
             )
           : 0,
-      average_rating: overallAvg,
+      top_choice_summary: leadingChoiceQuestion?.top_option ?? null,
       questions,
     };
   });
@@ -29322,40 +29838,56 @@ if (action === 'getStudentFinesLedger') {
     );
   }
 
+  const normalizeSYLocal = (sy = '') =>
+    typeof normalizeSchoolYear === 'function'
+      ? normalizeSchoolYear(sy)
+      : String(sy || '')
+          .replace(/\s*[–—-]\s*/g, '-')
+          .trim();
+
+  const buildSYVariantsLocal = (sy = '') => {
+    const clean = normalizeSYLocal(sy);
+    if (!clean) return [];
+    return Array.from(
+      new Set([
+        clean,
+        clean.replace('-', ' - '),
+        clean.replace('-', ' – '),
+        clean.replace('-', ' — '),
+      ])
+    );
+  };
+
   const rawSY = String(
     payload?.schoolYear ?? payload?.school_year ?? ''
   ).trim();
-  let schoolYear =
-    typeof normalizeSchoolYear === 'function'
-      ? normalizeSchoolYear(rawSY)
-      : rawSY.replace(/\s*[–—-]\s*/g, '-');
+  let schoolYear = normalizeSYLocal(rawSY);
 
   const rawSem = String(payload?.semester ?? '').trim();
   let semester = rawSem.toLowerCase() === 'summer' ? '' : rawSem;
 
-  if (!schoolYear || !semester) {
-    const { data: activeTerm } = await dbClient
-      .from('academic_years')
-      .select('school_year, active_semester')
-      .eq('is_active', true)
-      .order('academic_year_id', { ascending: false })
-      .limit(1)
-      .maybeSingle();
+  const { data: activeTerm } = await dbClient
+    .from('academic_years')
+    .select('school_year, active_semester, is_active')
+    .eq('is_active', true)
+    .order('academic_year_id', { ascending: false })
+    .limit(1)
+    .maybeSingle();
 
-    if (!schoolYear && activeTerm?.school_year) {
-      schoolYear =
-        typeof normalizeSchoolYear === 'function'
-          ? normalizeSchoolYear(activeTerm.school_year)
-          : String(activeTerm.school_year).replace(/\s*[–—-]\s*/g, '-').trim();
-    }
-    if (!semester && activeTerm?.active_semester) {
-      const cleanSem = String(activeTerm.active_semester).trim();
-      semester = cleanSem.toLowerCase() === 'summer' ? '' : cleanSem;
-    }
+  const hasActiveAcademicYear = Boolean(activeTerm?.is_active);
+
+  if (!schoolYear && activeTerm?.school_year) {
+    schoolYear = normalizeSYLocal(activeTerm.school_year);
+  }
+  if (!semester && activeTerm?.active_semester) {
+    const cleanSem = String(activeTerm.active_semester).trim();
+    semester = cleanSem.toLowerCase() === 'summer' ? '' : cleanSem;
   }
 
   const parseYearNum = (val = '') => {
-    const raw = String(val || '').trim().toLowerCase();
+    const raw = String(val || '')
+      .trim()
+      .toLowerCase();
     if (!raw) return 1;
     if (/\b(4|4th|fourth|iv)\b/.test(raw) || /[^0-9]4$/.test(raw)) return 4;
     if (/\b(3|3rd|third|iii)\b/.test(raw) || /[^0-9]3$/.test(raw)) return 3;
@@ -29406,11 +29938,17 @@ if (action === 'getStudentFinesLedger') {
     .order('uploaded_at', { ascending: false });
 
   const dwccLower = dwccId.toLowerCase();
-  const emailLower = String(profile?.email || '').trim().toLowerCase();
+  const emailLower = String(profile?.email || '')
+    .trim()
+    .toLowerCase();
   for (const ml of activeLists || []) {
     const found = (ml?.masterlist_entries || []).find((entry) => {
-      const eDwcc = String(entry?.dwcc_id_number || '').trim().toLowerCase();
-      const eEmail = String(entry?.email || '').trim().toLowerCase();
+      const eDwcc = String(entry?.dwcc_id_number || '')
+        .trim()
+        .toLowerCase();
+      const eEmail = String(entry?.email || '')
+        .trim()
+        .toLowerCase();
       return (
         (dwccLower && eDwcc === dwccLower) ||
         (emailLower && eEmail === emailLower)
@@ -29431,6 +29969,8 @@ if (action === 'getStudentFinesLedger') {
     }
   }
 
+  const syVariants = buildSYVariantsLocal(schoolYear);
+
   let settingsQuery = dbClient
     .from('semester_fine_settings')
     .select(
@@ -29439,8 +29979,8 @@ if (action === 'getStudentFinesLedger') {
     .eq('department_id', departmentId)
     .order('setting_id', { ascending: false });
 
-  if (schoolYear && schoolYear !== 'ALL') {
-    settingsQuery = settingsQuery.eq('school_year', schoolYear);
+  if (schoolYear && schoolYear !== 'ALL' && syVariants.length > 0) {
+    settingsQuery = settingsQuery.in('school_year', syVariants);
   }
   if (semester && semester !== 'ALL') {
     settingsQuery = settingsQuery.eq('semester', semester);
@@ -29455,8 +29995,8 @@ if (action === 'getStudentFinesLedger') {
     .order('sort_order', { ascending: true })
     .order('min_percentage', { ascending: true });
 
-  if (schoolYear && schoolYear !== 'ALL') {
-    bracketsQuery = bracketsQuery.eq('school_year', schoolYear);
+  if (schoolYear && schoolYear !== 'ALL' && syVariants.length > 0) {
+    bracketsQuery = bracketsQuery.in('school_year', syVariants);
   }
   if (semester && semester !== 'ALL') {
     bracketsQuery = bracketsQuery.eq('semester', semester);
@@ -29468,8 +30008,8 @@ if (action === 'getStudentFinesLedger') {
     .eq('department_id', departmentId)
     .order('option_id', { ascending: true });
 
-  if (schoolYear && schoolYear !== 'ALL') {
-    inKindQuery = inKindQuery.eq('school_year', schoolYear);
+  if (schoolYear && schoolYear !== 'ALL' && syVariants.length > 0) {
+    inKindQuery = inKindQuery.in('school_year', syVariants);
   }
   if (semester && semester !== 'ALL') {
     inKindQuery = inKindQuery.eq('semester', semester);
@@ -29548,17 +30088,19 @@ if (action === 'getStudentFinesLedger') {
 
   // Filter required events for this student (exclude Optional and non-matching year levels)
   const requiredEvents = (eventsRows ?? []).filter((ev) => {
-    const semLower = String(ev?.semester || '').trim().toLowerCase();
+    const semLower = String(ev?.semester || '')
+      .trim()
+      .toLowerCase();
     if (semLower === 'summer') return false;
 
     if (schoolYear && schoolYear !== 'ALL') {
-      const evSY = String(ev?.school_year || '')
-        .replace(/\s*[–—-]\s*/g, '-')
-        .trim();
+      const evSY = normalizeSYLocal(ev?.school_year);
       if (evSY && evSY !== schoolYear) return false;
     }
     if (semester && semester !== 'ALL') {
-      const evSem = String(ev?.semester || '').trim().toLowerCase();
+      const evSem = String(ev?.semester || '')
+        .trim()
+        .toLowerCase();
       if (evSem && evSem !== semester.toLowerCase()) return false;
     }
 
@@ -29631,7 +30173,9 @@ if (action === 'getStudentFinesLedger') {
     evFineRes.forEach((r) => {
       (r?.data ?? []).forEach((row) => {
         if (!row?.event_id) return;
-        const st = String(row?.assessment_status || '').trim().toLowerCase();
+        const st = String(row?.assessment_status || '')
+          .trim()
+          .toLowerCase();
         if (st === 'excused' || st === 'waived') {
           excusedEventIds.add(row.event_id);
         } else if (
@@ -29653,8 +30197,8 @@ if (action === 'getStudentFinesLedger') {
       )
       .eq('department_id', departmentId);
 
-    if (schoolYear && schoolYear !== 'ALL') {
-      semQuery = semQuery.eq('school_year', schoolYear);
+    if (schoolYear && schoolYear !== 'ALL' && syVariants.length > 0) {
+      semQuery = semQuery.in('school_year', syVariants);
     }
     if (semester && semester !== 'ALL') {
       semQuery = semQuery.eq('semester', semester);
@@ -29717,6 +30261,55 @@ if (action === 'getStudentFinesLedger') {
       ? Math.min(100, Math.round((missedPoints / totalRequiredPoints) * 100))
       : 0;
 
+  // Resolve peso range (minPesos -> maxPesos) for a bracket
+  const resolveBracketRange = (b) => {
+    const minPct = Number(b?.min_percentage ?? 0);
+    const maxPct = Number(b?.max_percentage ?? 0);
+    const rate = Number(b?.rate_per_point ?? 0);
+
+    if (minPct >= 1 && maxPct <= 50) {
+      return {
+        minPesos: 50,
+        maxPesos: rate > 0 ? Math.max(50, Math.round(rate * 100)) : 280,
+      };
+    }
+    if (minPct >= 51 && maxPct <= 75) {
+      return {
+        minPesos: 280,
+        maxPesos: rate > 0 ? Math.max(280, Math.round(rate * 100)) : 400,
+      };
+    }
+    if (minPct >= 76 && maxPct <= 100) {
+      return {
+        minPesos: 400,
+        maxPesos: rate > 0 ? Math.max(400, Math.round(rate * 100)) : 500,
+      };
+    }
+
+    const fallbackMax = rate > 0 ? Math.round(rate * 100) : 0;
+    const fallbackMin =
+      rate > 0 && minPct > 0 ? Math.round((minPct / 100) * fallbackMax) : 0;
+    return {
+      minPesos: fallbackMin,
+      maxPesos: fallbackMax,
+    };
+  };
+
+  // Interpolate peso amount from percentage (1% - 100%) using the matching bracket range
+  const computePesosFromPct = (targetPct, bracket) => {
+    const cleanPct = Math.min(100, Math.max(0, Math.round(Number(targetPct) || 0)));
+    if (cleanPct <= 0 || !bracket) return 0;
+
+    const minPct = Number(bracket?.min_percentage ?? 0);
+    const maxPct = Number(bracket?.max_percentage ?? 100);
+    const { minPesos, maxPesos } = resolveBracketRange(bracket);
+
+    if (maxPct <= minPct) return Math.round(minPesos);
+    const clampedPct = Math.min(maxPct, Math.max(minPct, cleanPct));
+    const ratio = (clampedPct - minPct) / (maxPct - minPct);
+    return Math.round(minPesos + ratio * (maxPesos - minPesos));
+  };
+
   const sortedBrackets = [...brackets].sort(
     (a, b) => Number(a?.min_percentage ?? 0) - Number(b?.min_percentage ?? 0)
   );
@@ -29731,11 +30324,31 @@ if (action === 'getStudentFinesLedger') {
         null
       : null;
 
-  const ratePerPoint = Number(matchedBracket?.rate_per_point ?? 0);
+  const computedPesos =
+    missedPoints > 0 && matchedBracket
+      ? computePesosFromPct(pct, matchedBracket)
+      : 0;
+
   const totalFineAmount =
     isVisibleToStudents && missedPoints > 0 && matchedBracket
-      ? Number((missedPoints * ratePerPoint).toFixed(2))
+      ? computedPesos
       : 0;
+
+  const normalizedBrackets = brackets.map((b) => {
+    const minPct = Number(b?.min_percentage ?? 0);
+    const maxPct = Number(b?.max_percentage ?? 0);
+    const rate = Number(b?.rate_per_point ?? 0);
+    const { minPesos, maxPesos } = resolveBracketRange(b);
+
+    return {
+      ...b,
+      minPct,
+      maxPct,
+      ratePerPoint: rate,
+      minAmount: minPesos,
+      maxAmount: maxPesos,
+    };
+  });
 
   const items = requiredEvents.map((ev) => {
     const attended = attendedEventIds.has(ev.event_id);
@@ -29752,7 +30365,7 @@ if (action === 'getStudentFinesLedger') {
       !isVisibleToStudents || attended || excused || totalFineAmount <= 0
         ? 0
         : missedPoints > 0
-          ? Number(((eventMissedPts / missedPoints) * totalFineAmount).toFixed(2))
+          ? Math.round((eventMissedPts / missedPoints) * totalFineAmount)
           : 0;
 
     return {
@@ -29780,6 +30393,11 @@ if (action === 'getStudentFinesLedger') {
         courseAndYear: studentCourseAndYear,
         yearNum: studentYearNum,
       },
+      term: {
+        schoolYear,
+        semester,
+        hasActiveAcademicYear,
+      },
       isVisibleToStudents,
       summary: {
         totalRequiredPoints,
@@ -29790,6 +30408,14 @@ if (action === 'getStudentFinesLedger') {
           isVisibleToStudents && missedPoints > 0
             ? matchedBracket?.sanction_type || 'Monetary'
             : 'None',
+        requiresPledge: Boolean(
+          isVisibleToStudents &&
+            missedPoints > 0 &&
+            (matchedBracket?.requires_pledge ||
+              /pledge/i.test(String(matchedBracket?.sanction_type || '')))
+        ),
+        serviceHoursRequired: Number(matchedBracket?.service_hours ?? 0),
+        writtenPagesRequired: 0,
         settlementStatus:
           missedPoints <= 0
             ? 'No Fines'
@@ -29799,7 +30425,7 @@ if (action === 'getStudentFinesLedger') {
         serviceHoursCompleted: Number(semFineRow?.service_hours_completed ?? 0),
       },
       items,
-      brackets: isVisibleToStudents ? brackets : [],
+      brackets: isVisibleToStudents ? normalizedBrackets : [],
       inKindOptions: isVisibleToStudents
         ? (inKindRows ?? []).map((r) => r.item_label).filter(Boolean)
         : [],
@@ -29957,10 +30583,143 @@ if (url.pathname === '/api/auth/login' && request.method === 'POST') {
       );
     }
 
+    // Check if there is currently an active academic year in academic_years
+    const { data: activeTerm, error: termErr } = await dbClient
+      .from('academic_years')
+      .select('academic_year_id, school_year, active_semester, is_active')
+      .eq('is_active', true)
+      .order('academic_year_id', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (termErr) {
+      await authClient.auth.signOut().catch(() => {});
+      return jsonResponse(
+        { error: `Failed to verify active academic year: ${termErr.message}` },
+        500,
+        {},
+        request
+      );
+    }
+
+    const hasActiveAcademicYear = Boolean(activeTerm);
+    const isInactiveStudent =
+      statusNorm === 'inactive' &&
+      String(profile?.role_name || profile?.roles?.role_name || 'student')
+        .trim()
+        .toLowerCase()
+        .includes('student');
+
+    // If there IS an active academic year and the student is Inactive,
+    // require reactivation via OTP ONLY if they are on the active masterlist for the active term.
+    if (isInactiveStudent && hasActiveAcademicYear) {
+      const normalizeSY = (v = '') =>
+        String(v || '')
+          .replace(/\s*[–—-]\s*/g, '-')
+          .replace(/\s+/g, '')
+          .trim();
+
+      const activeSY = normalizeSY(activeTerm.school_year);
+      const activeSem = String(activeTerm.active_semester || '')
+        .trim()
+        .toLowerCase();
+
+      let mlQuery = dbClient
+        .from('masterlists')
+        .select(
+          'masterlist_id, department_id, school_year, semester, is_active, uploaded_at, masterlist_entries ( entry_id, dwcc_id_number, email, verification_status )'
+        )
+        .eq('is_active', true)
+        .order('uploaded_at', { ascending: false });
+
+      if (profile.department_id) {
+        mlQuery = mlQuery.eq('department_id', profile.department_id);
+      }
+
+      const { data: activeMasterlists, error: mlErr } = await mlQuery;
+
+      if (mlErr) {
+        await authClient.auth.signOut().catch(() => {});
+        return jsonResponse(
+          { error: `Failed to check active masterlist: ${mlErr.message}` },
+          500,
+          {},
+          request
+        );
+      }
+
+      const termMasterlists = (activeMasterlists || []).filter((ml) => {
+        const mlSY = normalizeSY(ml?.school_year);
+        const mlSem = String(ml?.semester || '')
+          .trim()
+          .toLowerCase();
+        const matchesSY = !activeSY || !mlSY || mlSY === activeSY;
+        const matchesSem = !activeSem || !mlSem || mlSem === activeSem;
+        return matchesSY && matchesSem;
+      });
+
+      const targetDwccLower = String(profile.dwcc_id_number || '')
+        .trim()
+        .toLowerCase();
+
+      let matchedEntry = null;
+      for (const ml of termMasterlists) {
+        const found = (ml.masterlist_entries || []).find(
+          (entry) =>
+            String(entry.dwcc_id_number || '')
+              .trim()
+              .toLowerCase() === targetDwccLower
+        );
+        if (found) {
+          matchedEntry = found;
+          break;
+        }
+      }
+
+      await authClient.auth.signOut().catch(() => {});
+
+      if (!termMasterlists.length || !matchedEntry) {
+        return jsonResponse(
+          {
+            error:
+              'Your account is Inactive for the current academic year, and your DWCC ID was not found in the active masterlist for this term. Please contact your department officer.',
+            code: 'NOT_IN_ACTIVE_MASTERLIST',
+            account_status: profile.account_status || 'Inactive',
+            school_year: activeTerm.school_year,
+            active_semester: activeTerm.active_semester,
+            dwcc_id_number: profile.dwcc_id_number || '',
+            email: profile.email || email,
+          },
+          403,
+          {},
+          request
+        );
+      }
+
+      return jsonResponse(
+        {
+          error:
+            'Your account is Inactive for the active academic year. Please complete OTP verification to reactivate your account.',
+          code: 'ACCOUNT_REACTIVATION_OTP_REQUIRED',
+          account_status: profile.account_status || 'Inactive',
+          requiresOtp: true,
+          requiresActivationOtp: true,
+          school_year: activeTerm.school_year,
+          active_semester: activeTerm.active_semester,
+          dwcc_id_number: profile.dwcc_id_number || '',
+          email: profile.email || email,
+        },
+        403,
+        {},
+        request
+      );
+    }
+
+    // No active academic year (or non-student inactive account):
+    // allow sign-in with restricted access for inactive student accounts.
     const isInactiveStudentAccess = statusNorm === 'inactive';
     const token = signInData.session.access_token;
     const maxAge = signInData.session.expires_in || 60 * 60 * 24;
-
     const actorUserId = Number.isInteger(Number(profile?.user_id))
       ? Number(profile.user_id)
       : null;
@@ -29985,17 +30744,17 @@ if (url.pathname === '/api/auth/login' && request.method === 'POST') {
         profile,
         accessToken: token,
         expires_at: signInData.session.expires_at ?? null,
+        hasActiveAcademicYear,
         restrictedAccess: isInactiveStudentAccess,
         finesAndCertificatesOnly: isInactiveStudentAccess,
+        redirectTo:
+          isInactiveStudentAccess && !hasActiveAcademicYear
+            ? '/students/certificates'
+            : undefined,
       },
       200,
       {
-        'Set-Cookie': buildSessionCookie(
-          token,
-          maxAge,
-          isCrossOrigin,
-          isHttps
-        ),
+        'Set-Cookie': buildSessionCookie(token, maxAge, isCrossOrigin, isHttps),
       },
       request
     );

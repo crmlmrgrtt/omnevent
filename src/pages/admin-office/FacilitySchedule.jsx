@@ -4,6 +4,7 @@ import {
   Calendar,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
   Plus,
   X,
   Users,
@@ -154,6 +155,86 @@ function matchesAcademicTerm(
     return year === endYear && month >= 1 && month <= 5;
   }
   return true;
+}
+
+function extractAcademicYearRows(sourceObj = {}) {
+  if (Array.isArray(sourceObj?.academicYears)) return sourceObj.academicYears;
+  if (Array.isArray(sourceObj?.academic_years)) return sourceObj.academic_years;
+  return [];
+}
+
+function getNumericAcademicYearId(row) {
+  if (!row || typeof row !== 'object') return -Infinity;
+  const rawId = row.academic_year_id ?? row.id ?? row.academicYearId;
+  const num = Number(rawId);
+  return Number.isFinite(num) ? num : -Infinity;
+}
+
+function getLastAcademicYearRow(rawAcademicYears = []) {
+  if (!Array.isArray(rawAcademicYears) || rawAcademicYears.length === 0) {
+    return null;
+  }
+
+  const objectRows = rawAcademicYears.filter(
+    (row) => row && typeof row === 'object'
+  );
+  if (objectRows.length === 0) {
+    return rawAcademicYears[rawAcademicYears.length - 1];
+  }
+
+  const hasNumericIds = objectRows.some(
+    (row) => getNumericAcademicYearId(row) !== -Infinity
+  );
+
+  if (hasNumericIds) {
+    return objectRows.reduce((best, current) =>
+      getNumericAcademicYearId(current) >= getNumericAcademicYearId(best)
+        ? current
+        : best
+    );
+  }
+
+  return objectRows[objectRows.length - 1];
+}
+
+function extractSchoolYearOptionsFromRows(rawAcademicYears = []) {
+  if (!Array.isArray(rawAcademicYears) || rawAcademicYears.length === 0) {
+    return [];
+  }
+
+  const years = rawAcademicYears
+    .map((row) =>
+      typeof row === 'string'
+        ? row
+        : row?.school_year || row?.schoolYear || ''
+    )
+    .map(normalizeSchoolYear)
+    .filter(Boolean);
+
+  return Array.from(new Set(years));
+}
+
+function pickLastAcademicYearTermFromRows(rawAcademicYears = []) {
+  const lastRow = getLastAcademicYearRow(rawAcademicYears);
+  if (!lastRow) {
+    return { schoolYear: '', semester: '' };
+  }
+
+  if (typeof lastRow === 'string') {
+    return {
+      schoolYear: normalizeSchoolYear(lastRow),
+      semester: '',
+    };
+  }
+
+  return {
+    schoolYear: normalizeSchoolYear(
+      lastRow?.school_year || lastRow?.schoolYear || ''
+    ),
+    semester: normalizeSemester(
+      lastRow?.active_semester ?? lastRow?.semester ?? lastRow?.activeSemester ?? ''
+    ),
+  };
 }
 
 const DEPARTMENT_PALETTE = [
@@ -314,45 +395,48 @@ export default function FacilitySchedule() {
   useEffect(() => {
     let active = true;
 
-    async function loadAcademicTerms() {
+    async function loadAcademicYearsOnly() {
       try {
         const res = await callProxy('getAcademicTerms', {
           departmentId: profile?.department_id ?? 0,
+          includeAllAcademicYears: true,
+          sourceTable: 'academic_years',
         });
         const termData = res?.data || res || {};
-        const years = Array.isArray(termData.schoolYears)
-          ? termData.schoolYears.map(normalizeSchoolYear).filter(Boolean)
-          : [];
+        const rawAyList = extractAcademicYearRows(termData);
+        const years = extractSchoolYearOptionsFromRows(rawAyList);
+        const lastTerm = pickLastAcademicYearTermFromRows(rawAyList);
+
         const sems = Array.isArray(termData.semesters)
           ? termData.semesters.map(normalizeSemester).filter(Boolean)
           : [];
 
         if (!active) return;
-        setSchoolYearOptions(Array.from(new Set(years)));
+        setSchoolYearOptions(years);
         setSemesterOptions(
           Array.from(new Set([...DEFAULT_SEMESTERS, ...sems]))
         );
-        setSchoolYear(
-          normalizeSchoolYear(termData.activeSchoolYear || years[0] || '')
-        );
-        setSemester(normalizeSemester(termData.activeSemester || ''));
+        setSchoolYear(lastTerm.schoolYear);
+        setSemester(lastTerm.semester);
       } catch {
         if (!active) return;
         setSchoolYearOptions([]);
         setSemesterOptions(DEFAULT_SEMESTERS);
+        setSchoolYear('');
+        setSemester('');
       } finally {
         if (active) setTermsLoaded(true);
       }
     }
 
-    loadAcademicTerms();
+    loadAcademicYearsOnly();
     return () => {
       active = false;
     };
   }, [profile?.department_id]);
 
   const fetchScheduleData = useCallback(
-    async (isManualRefresh = false) => {
+    async (isManualRefresh = false, shouldApplyLastRowTerm = false) => {
       if (isManualRefresh) setRefreshing(true);
       else setLoading(true);
 
@@ -372,6 +456,18 @@ export default function FacilitySchedule() {
           ? payload.clearances
           : [];
         const eventsData = Array.isArray(payload?.events) ? payload.events : [];
+
+        const rawAyRows = extractAcademicYearRows(payload);
+        if (rawAyRows.length > 0) {
+          const normalizedYears = extractSchoolYearOptionsFromRows(rawAyRows);
+          setSchoolYearOptions(normalizedYears);
+
+          if (shouldApplyLastRowTerm) {
+            const lastTerm = pickLastAcademicYearTermFromRows(rawAyRows);
+            setSchoolYear(lastTerm.schoolYear);
+            setSemester(lastTerm.semester);
+          }
+        }
 
         const physicalVenues = venuesData.filter(
           (v) => !String(v.venue_name || '').toLowerCase().includes('online')
@@ -393,24 +489,15 @@ export default function FacilitySchedule() {
 
   useEffect(() => {
     if (!termsLoaded) return;
-    fetchScheduleData(false);
+    fetchScheduleData(false, true);
   }, [termsLoaded, fetchScheduleData]);
 
   const combinedSchoolYearOptions = useMemo(() => {
     const set = new Set(schoolYearOptions);
-    allEvents.forEach((ev) => {
-      const sy = normalizeSchoolYear(ev?.school_year);
-      if (sy) set.add(sy);
-    });
-    allClearances.forEach((fc) => {
-      const evObj = Array.isArray(fc.events) ? fc.events[0] : fc.events;
-      const sy = normalizeSchoolYear(evObj?.school_year ?? fc?.school_year);
-      if (sy) set.add(sy);
-    });
     const current = normalizeSchoolYear(schoolYear);
     if (current) set.add(current);
     return Array.from(set);
-  }, [schoolYearOptions, allEvents, allClearances, schoolYear]);
+  }, [schoolYearOptions, schoolYear]);
 
   const combinedSemesterOptions = useMemo(() => {
     const set = new Set(DEFAULT_SEMESTERS);
@@ -418,19 +505,10 @@ export default function FacilitySchedule() {
       const clean = normalizeSemester(s);
       if (clean) set.add(clean);
     });
-    allEvents.forEach((ev) => {
-      const sem = normalizeSemester(ev?.semester);
-      if (sem) set.add(sem);
-    });
-    allClearances.forEach((fc) => {
-      const evObj = Array.isArray(fc.events) ? fc.events[0] : fc.events;
-      const sem = normalizeSemester(evObj?.semester ?? fc?.semester);
-      if (sem) set.add(sem);
-    });
     const current = normalizeSemester(semester);
     if (current) set.add(current);
     return Array.from(set);
-  }, [semesterOptions, allEvents, allClearances, semester]);
+  }, [semesterOptions, semester]);
 
   const termClearances = useMemo(
     () =>
@@ -677,7 +755,9 @@ export default function FacilitySchedule() {
   );
 
   const activeTermLabel = useMemo(() => {
-    const syLabel = schoolYear ? formatDisplaySY(schoolYear) : 'All School Years';
+    const syLabel = schoolYear
+      ? formatDisplaySY(schoolYear)
+      : 'All Academic Years';
     const semLabel = semester || 'All Semesters';
     return `${syLabel} · ${semLabel}`;
   }, [schoolYear, semester]);
@@ -743,7 +823,7 @@ export default function FacilitySchedule() {
       setNewVenueName('');
       setNewVenueCapacity(100);
       returnToVenueList();
-      await fetchScheduleData(true);
+      await fetchScheduleData(true, false);
     } catch (err) {
       setVenueFeedback({
         type: 'error',
@@ -776,7 +856,7 @@ export default function FacilitySchedule() {
         text: `Updated "${cleanName}" (${cleanCap} capacity).`,
       });
       returnToVenueList();
-      await fetchScheduleData(true);
+      await fetchScheduleData(true, false);
     } catch (err) {
       setVenueFeedback({
         type: 'error',
@@ -808,7 +888,7 @@ export default function FacilitySchedule() {
         text: `Deleted "${activeVenue.venue_name}" from campus venues.`,
       });
       returnToVenueList();
-      await fetchScheduleData(true);
+      await fetchScheduleData(true, false);
     } catch (err) {
       setVenueFeedback({
         type: 'error',
@@ -822,43 +902,57 @@ export default function FacilitySchedule() {
   };
 
   const headerSelectors = (
-    <div className="flex items-center gap-4 lg:gap-5 flex-wrap">
-      <div>
-        <p className="text-[10px] font-medium text-gray-400 leading-none">
-          School Year
-        </p>
-        <select
-          value={normalizeSchoolYear(schoolYear)}
-          onChange={(e) => setSchoolYear(normalizeSchoolYear(e.target.value))}
-          className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+    <div className="inline-flex items-center rounded-[18px] border border-[#DCE8E0] bg-[#F5F9F6] px-4 py-2 shadow-2xs">
+      <div className="pr-4">
+        <label
+          htmlFor="admin-schedule-academic-year"
+          className="block text-[10px] font-semibold tracking-wider uppercase text-slate-400 leading-none"
         >
-          <option value="">All School Years</option>
-          {combinedSchoolYearOptions.map((sy) => (
-            <option key={sy} value={sy}>
-              {formatDisplaySY(sy)}
-            </option>
-          ))}
-        </select>
+          ACADEMIC YEAR
+        </label>
+        <div className="relative mt-1 flex items-center">
+          <select
+            id="admin-schedule-academic-year"
+            value={normalizeSchoolYear(schoolYear)}
+            onChange={(e) => setSchoolYear(normalizeSchoolYear(e.target.value))}
+            className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none"
+          >
+            <option value="">All Academic Years</option>
+            {combinedSchoolYearOptions.map((sy) => (
+              <option key={sy} value={sy}>
+                {formatDisplaySY(sy)}
+              </option>
+            ))}
+          </select>
+          <ChevronDown className="w-3.5 h-3.5 text-slate-800 pointer-events-none -ml-4 shrink-0" />
+        </div>
       </div>
 
-      <div className="h-6 w-px bg-gray-200" />
+      <div className="h-7 w-px bg-[#D7E4DC]" />
 
-      <div>
-        <p className="text-[10px] font-medium text-gray-400 leading-none">
-          Semester
-        </p>
-        <select
-          value={semester}
-          onChange={(e) => setSemester(normalizeSemester(e.target.value))}
-          className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+      <div className="pl-4">
+        <label
+          htmlFor="admin-schedule-semester"
+          className="block text-[10px] font-semibold tracking-wider uppercase text-slate-400 leading-none"
         >
-          <option value="">All Semesters</option>
-          {combinedSemesterOptions.map((sem) => (
-            <option key={sem} value={sem}>
-              {sem}
-            </option>
-          ))}
-        </select>
+          SEMESTER
+        </label>
+        <div className="relative mt-1 flex items-center">
+          <select
+            id="admin-schedule-semester"
+            value={semester}
+            onChange={(e) => setSemester(normalizeSemester(e.target.value))}
+            className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none"
+          >
+            <option value="">All Semesters</option>
+            {combinedSemesterOptions.map((sem) => (
+              <option key={sem} value={sem}>
+                {sem}
+              </option>
+            ))}
+          </select>
+          <ChevronDown className="w-3.5 h-3.5 text-slate-800 pointer-events-none -ml-4 shrink-0" />
+        </div>
       </div>
     </div>
   );
@@ -900,7 +994,7 @@ export default function FacilitySchedule() {
             <div className="flex flex-wrap items-center gap-2.5 shrink-0">
               <button
                 type="button"
-                onClick={() => fetchScheduleData(true)}
+                onClick={() => fetchScheduleData(true, false)}
                 disabled={loading || refreshing}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-gray-200 bg-white hover:bg-[#F2F7F4] hover:border-[#C6DFCF] hover:text-[#1D4B2C] text-xs font-semibold text-gray-700 transition-colors disabled:opacity-50 cursor-pointer"
               >

@@ -49,6 +49,38 @@ function formatDisplaySY(sy = '') {
   return clean.includes('-') ? clean.replace('-', ' – ') : clean;
 }
 
+function getNumericAcademicYearId(row) {
+  if (!row || typeof row !== 'object') return -Infinity;
+  const rawId = row.academic_year_id ?? row.id ?? row.academicYearId;
+  const num = Number(rawId);
+  return Number.isFinite(num) ? num : -Infinity;
+}
+
+function extractAcademicYearRows(termPayload = {}) {
+  const rawList = Array.isArray(termPayload?.academicYears)
+    ? termPayload.academicYears
+    : Array.isArray(termPayload?.academic_years)
+      ? termPayload.academic_years
+      : [];
+
+  return rawList.filter((row) => row && typeof row === 'object');
+}
+
+function pickLastAcademicYearRow(ayRows = []) {
+  if (!Array.isArray(ayRows) || ayRows.length === 0) return null;
+  const hasNumericIds = ayRows.some(
+    (row) => getNumericAcademicYearId(row) !== -Infinity
+  );
+  if (hasNumericIds) {
+    return ayRows.reduce((best, current) =>
+      getNumericAcademicYearId(current) >= getNumericAcademicYearId(best)
+        ? current
+        : best
+    );
+  }
+  return ayRows[ayRows.length - 1];
+}
+
 function readSharedSchoolYears() {
   try {
     const years = new Set();
@@ -67,9 +99,7 @@ function readSharedSchoolYears() {
     );
     if (activeSY) years.add(activeSY);
 
-    return Array.from(years).sort((a, b) =>
-      b.localeCompare(a, undefined, { numeric: true })
-    );
+    return Array.from(years);
   } catch {
     return [];
   }
@@ -88,23 +118,6 @@ function getSchoolYearFromDate(dateStr) {
   const year = dt.getFullYear();
   const month = dt.getMonth() + 1;
   return month >= 8 ? `${year}-${year + 1}` : `${year - 1}-${year}`;
-}
-
-function resolveAssignedOfficerSchoolYear(profile) {
-  if (!profile || typeof profile !== 'object') return '';
-
-  const explicitSY = normalizeSchoolYear(
-    profile.school_year ??
-      profile.schoolYear ??
-      profile.academic_year ??
-      profile.assigned_school_year ??
-      profile.officer_school_year ??
-      profile.term_school_year ??
-      ''
-  );
-  if (explicitSY) return explicitSY;
-
-  return getSchoolYearFromDate(profile.created_at || '');
 }
 
 function resolveSemesterFromRecord(rowSem, dateStr) {
@@ -339,13 +352,15 @@ export default function Attendance() {
   const consoleSectionRef = useRef(null);
   const userSelectedSemRef = useRef(false);
 
-  const departmentId = Number(profile?.department_id ?? 0);
+  const departmentId = Number(
+    profile?.department_id ?? profile?.departments?.department_id ?? 0
+  );
   const departmentName =
     profile?.departments?.department_name || 'Department Workspace';
 
-  const assignedOfficerSY = useMemo(
-    () => resolveAssignedOfficerSchoolYear(profile),
-    [profile]
+  const officerAssignedSY = useMemo(
+    () => normalizeSchoolYear(profile?.school_year || ''),
+    [profile?.school_year]
   );
 
   // Active attendance mode driven by ?attend=<eventId> (or ?eventId=<eventId>) in URL
@@ -361,16 +376,12 @@ export default function Attendance() {
   // Published Events Table Search
   const [publishedSearch, setPublishedSearch] = useState('');
 
-  // Academic term options and assigned officer school year
-  const [schoolYear, setSchoolYear] = useState(() =>
-    resolveAssignedOfficerSchoolYear(profile)
-  );
+  // Academic term options loaded from public.academic_years (single academic year per officer)
+  const [schoolYear, setSchoolYear] = useState('');
   const [semester, setSemester] = useState('');
+  const [lastAcademicYearRow, setLastAcademicYearRow] = useState(null);
   const [activeAcademicYear, setActiveAcademicYear] = useState('');
   const [hasActiveAcademicYear, setHasActiveAcademicYear] = useState(false);
-  const [schoolYearOptions, setSchoolYearOptions] = useState(() =>
-    readSharedSchoolYears()
-  );
   const [semesterOptions, setSemesterOptions] = useState(DEFAULT_SEMESTERS);
   const [termsLoaded, setTermsLoaded] = useState(false);
 
@@ -410,21 +421,46 @@ export default function Attendance() {
   const [logSearch, setLogSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
 
-  useEffect(() => {
-    if (assignedOfficerSY) {
-      setSchoolYear(assignedOfficerSY);
-    }
-  }, [assignedOfficerSY]);
-
-  const effectiveOfficerSY = useMemo(
-    () => normalizeSchoolYear(assignedOfficerSY || schoolYear),
-    [assignedOfficerSY, schoolYear]
+  const lastRowSY = useMemo(
+    () =>
+      normalizeSchoolYear(
+        lastAcademicYearRow?.school_year ?? lastAcademicYearRow?.schoolYear ?? ''
+      ),
+    [lastAcademicYearRow]
   );
+
+  const lastRowSemester = useMemo(
+    () =>
+      normalizeSemester(
+        lastAcademicYearRow?.active_semester ??
+          lastAcademicYearRow?.semester ??
+          ''
+      ),
+    [lastAcademicYearRow]
+  );
+
+  const displayedSY = useMemo(() => {
+    const cleanSelected = normalizeSchoolYear(schoolYear);
+    if (cleanSelected) return cleanSelected;
+    if (officerAssignedSY) return officerAssignedSY;
+    if (lastRowSY) return lastRowSY;
+    return readSharedSchoolYears()[0] || '';
+  }, [schoolYear, officerAssignedSY, lastRowSY]);
 
   const isSchoolYearActive = useMemo(() => {
     const cleanActiveSY = normalizeSchoolYear(activeAcademicYear);
-    return Boolean(hasActiveAcademicYear && cleanActiveSY);
-  }, [hasActiveAcademicYear, activeAcademicYear]);
+    return Boolean(
+      (hasActiveAcademicYear && cleanActiveSY) ||
+        (lastAcademicYearRow && lastAcademicYearRow.is_active === true)
+    );
+  }, [hasActiveAcademicYear, activeAcademicYear, lastAcademicYearRow]);
+
+  const isDisplayedSYActiveBadge = useMemo(() => {
+    if (!displayedSY || !isSchoolYearActive) return false;
+    const cleanActiveSY = normalizeSchoolYear(activeAcademicYear);
+    if (cleanActiveSY) return displayedSY === cleanActiveSY;
+    return Boolean(lastAcademicYearRow?.is_active && displayedSY === lastRowSY);
+  }, [displayedSY, isSchoolYearActive, activeAcademicYear, lastAcademicYearRow, lastRowSY]);
 
   const scrollToAttendanceSummary = useCallback(() => {
     window.setTimeout(() => {
@@ -443,18 +479,6 @@ export default function Attendance() {
     }
   }, [attendingEventId, location.hash, scrollToAttendanceSummary]);
 
-  const handleSchoolYearChange = useCallback(
-    (val) => {
-      const nextSY = normalizeSchoolYear(val);
-      setSchoolYear(assignedOfficerSY || nextSY);
-      setStatusFilter('all');
-      setLastCheckInBanner(null);
-      setScanError(null);
-      setEvalBanner(null);
-    },
-    [assignedOfficerSY]
-  );
-
   const handleSemesterChange = useCallback((val) => {
     userSelectedSemRef.current = true;
     setSemester(normalizeSemester(val));
@@ -464,14 +488,12 @@ export default function Attendance() {
     setEvalBanner(null);
   }, []);
 
-  const activeSchoolYear = normalizeSchoolYear(
-    effectiveOfficerSY || schoolYear
-  );
+  const activeSchoolYear = normalizeSchoolYear(displayedSY);
 
   const scopeSummaryLabel = useMemo(() => {
     const syPart = activeSchoolYear
-      ? formatDisplaySY(activeSchoolYear)
-      : 'All Academic Years';
+      ? `SY ${formatDisplaySY(activeSchoolYear)}`
+      : 'No Academic Year';
     const semPart = semester || 'All Semesters';
     return `${syPart} · ${semPart}`;
   }, [activeSchoolYear, semester]);
@@ -511,32 +533,6 @@ export default function Attendance() {
     });
   }, [publishedEvents, publishedSearch]);
 
-  const combinedSchoolYearOptions = useMemo(() => {
-    if (effectiveOfficerSY) {
-      return [effectiveOfficerSY];
-    }
-
-    const derivedFromEvents = deptEvents
-      .filter(
-        (ev) => !isCompletedStatus(ev?.event_status ?? ev?.approval_status)
-      )
-      .map((ev) =>
-        normalizeSchoolYear(
-          ev?.school_year ||
-            getSchoolYearFromDate(getEventDateValue(ev) || ev?.created_at)
-        )
-      )
-      .filter(Boolean);
-
-    return Array.from(
-      new Set([
-        ...schoolYearOptions.map(normalizeSchoolYear).filter(Boolean),
-        ...derivedFromEvents,
-        ...readSharedSchoolYears(),
-      ])
-    ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-  }, [effectiveOfficerSY, schoolYearOptions, deptEvents]);
-
   const combinedSemesterOptions = useMemo(() => {
     const derivedFromEvents = deptEvents
       .filter(
@@ -554,12 +550,13 @@ export default function Attendance() {
       new Set(
         [
           ...DEFAULT_SEMESTERS,
+          ...(lastRowSemester ? [lastRowSemester] : []),
           ...semesterOptions.map(normalizeSemester).filter(Boolean),
           ...derivedFromEvents,
         ].filter(Boolean)
       )
     );
-  }, [semesterOptions, deptEvents]);
+  }, [semesterOptions, deptEvents, lastRowSemester]);
 
   const activeEvent = useMemo(() => {
     const targetId = attendingEventId || selectedEventId;
@@ -656,6 +653,7 @@ export default function Attendance() {
   const isCheckInDisabled =
     !isSchoolYearActive || !activeEvent || !isEventPublished;
 
+  // Fetch academic years from public.academic_years and resolve single academic year per officer
   useEffect(() => {
     let active = true;
 
@@ -663,27 +661,28 @@ export default function Attendance() {
       try {
         const res = await callProxy('getAcademicTerms', {
           departmentId: departmentId || 0,
+          department_id: departmentId || 0,
+          includeAllAcademicYears: true,
         });
         const termData = res?.data || res || {};
 
-        const ayRows = Array.isArray(termData.academicYears)
-          ? termData.academicYears
-          : [];
+        const ayRows = extractAcademicYearRows(termData);
+        const matchedOfficerRow = officerAssignedSY
+          ? ayRows.find(
+              (row) =>
+                normalizeSchoolYear(row?.school_year ?? row?.schoolYear) ===
+                officerAssignedSY
+            ) || null
+          : null;
+
+        const targetRow = matchedOfficerRow || pickLastAcademicYearRow(ayRows);
         const activeAyRow =
           ayRows.find((r) => Boolean(r?.is_active) && !r?.closed_at) || null;
 
-        const officerScopedSY = normalizeSchoolYear(
-          assignedOfficerSY ||
-            termData.officerSchoolYear ||
-            termData.officer_school_year ||
-            ''
-        );
+        const fallbackYears = Array.isArray(termData.schoolYears)
+          ? termData.schoolYears.map(normalizeSchoolYear).filter(Boolean)
+          : [];
 
-        const years = officerScopedSY
-          ? [officerScopedSY]
-          : Array.isArray(termData.schoolYears)
-            ? termData.schoolYears.map(normalizeSchoolYear).filter(Boolean)
-            : [];
         const sems = Array.isArray(termData.semesters)
           ? termData.semesters.map(normalizeSemester).filter(Boolean)
           : [];
@@ -708,35 +707,48 @@ export default function Attendance() {
             )
           : '';
 
+        const resolvedActiveSem = isTermActive
+          ? normalizeSemester(
+              activeAyRow?.active_semester ||
+                termData.activeSemester ||
+                termData.active_semester ||
+                ''
+            )
+          : '';
+
+        const resolvedTargetSY = normalizeSchoolYear(
+          officerAssignedSY ||
+            targetRow?.school_year ||
+            targetRow?.schoolYear ||
+            (fallbackYears.length > 0
+              ? fallbackYears[fallbackYears.length - 1]
+              : '') ||
+            resolvedActiveSY
+        );
+
+        const resolvedTargetSem = normalizeSemester(
+          targetRow?.active_semester ||
+            targetRow?.semester ||
+            resolvedActiveSem
+        );
+
         if (!active) return;
 
         const confirmedActive = Boolean(isTermActive && resolvedActiveSY);
+        setLastAcademicYearRow(targetRow);
         setHasActiveAcademicYear(confirmedActive);
         setActiveAcademicYear(confirmedActive ? resolvedActiveSY : '');
-
-        if (officerScopedSY) {
-          setSchoolYear(officerScopedSY);
-          setSchoolYearOptions([officerScopedSY]);
-        } else {
-          setSchoolYearOptions((prev) =>
-            Array.from(
-              new Set([
-                ...(confirmedActive && resolvedActiveSY
-                  ? [resolvedActiveSY]
-                  : []),
-                ...years,
-                ...prev,
-                ...readSharedSchoolYears(),
-              ])
-            ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
-          );
-        }
+        setSchoolYear(resolvedTargetSY);
 
         setSemesterOptions((prev) =>
           Array.from(
             new Set(
               [
                 ...DEFAULT_SEMESTERS,
+                ...(resolvedTargetSem ? [resolvedTargetSem] : []),
+                ...(confirmedActive && resolvedActiveSem
+                  ? [resolvedActiveSem]
+                  : []),
                 ...prev.map(normalizeSemester),
                 ...sems,
               ].filter(Boolean)
@@ -744,30 +756,18 @@ export default function Attendance() {
           )
         );
 
-        if (
-          confirmedActive &&
-          !userSelectedSemRef.current &&
-          termData.activeSemester
-        ) {
-          const nextSem = normalizeSemester(termData.activeSemester);
-          if (nextSem) {
-            setSemester((prev) => prev || nextSem);
-          }
+        if (!userSelectedSemRef.current && resolvedTargetSem) {
+          setSemester(resolvedTargetSem);
         }
       } catch {
         if (!active) return;
+        setLastAcademicYearRow(null);
         setHasActiveAcademicYear(false);
         setActiveAcademicYear('');
-        if (assignedOfficerSY) {
-          setSchoolYear(assignedOfficerSY);
-          setSchoolYearOptions([assignedOfficerSY]);
-        } else {
-          setSchoolYearOptions((prev) =>
-            Array.from(
-              new Set([...prev, ...readSharedSchoolYears()])
-            ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
-          );
-        }
+        const shared = readSharedSchoolYears();
+        setSchoolYear(
+          officerAssignedSY || (shared.length > 0 ? shared[shared.length - 1] : '')
+        );
       } finally {
         if (active) setTermsLoaded(true);
       }
@@ -777,7 +777,7 @@ export default function Attendance() {
     return () => {
       active = false;
     };
-  }, [departmentId, assignedOfficerSY]);
+  }, [departmentId, officerAssignedSY]);
 
   // 1. Fetch Department Events (excluding Completed events)
   const fetchDepartmentEvents = useCallback(async () => {
@@ -785,9 +785,7 @@ export default function Attendance() {
     setLoadingEvents(true);
 
     try {
-      const targetSY = normalizeSchoolYear(
-        effectiveOfficerSY || schoolYear
-      );
+      const targetSY = normalizeSchoolYear(activeSchoolYear);
       const targetSem = normalizeSemester(semester);
 
       const data = await callProxy('getOfficerDepartmentEvents', {
@@ -817,17 +815,6 @@ export default function Attendance() {
         }
       }
 
-      const lockedSY = normalizeSchoolYear(
-        assignedOfficerSY ||
-          payloadObj?.officerSchoolYear ||
-          payloadObj?.officer_school_year ||
-          ''
-      );
-      if (lockedSY) {
-        setSchoolYear(lockedSY);
-        setSchoolYearOptions([lockedSY]);
-      }
-
       const list = Array.isArray(data) ? data : payloadObj?.events || [];
       setDeptEvents(
         list
@@ -848,22 +835,14 @@ export default function Attendance() {
     } finally {
       setLoadingEvents(false);
     }
-  }, [
-    departmentId,
-    assignedOfficerSY,
-    effectiveOfficerSY,
-    schoolYear,
-    semester,
-  ]);
+  }, [departmentId, activeSchoolYear, semester]);
 
   // 2. Fetch Active Department Term Masterlist
   const fetchActiveMasterlist = useCallback(async () => {
     if (!departmentId) return;
 
     try {
-      const targetSY = normalizeSchoolYear(
-        effectiveOfficerSY || schoolYear
-      );
+      const targetSY = normalizeSchoolYear(activeSchoolYear);
       const targetSem = normalizeSemester(semester);
 
       const data = await callProxy('getOfficerMasterlistSnapshot', {
@@ -921,7 +900,7 @@ export default function Attendance() {
         entryByStudentId: new Map(),
       });
     }
-  }, [departmentId, effectiveOfficerSY, schoolYear, semester]);
+  }, [departmentId, activeSchoolYear, semester]);
 
   // 3. Fetch Event Registrations & Attendance Logs for Active Event
   const fetchEventAttendanceAndRegs = useCallback(
@@ -1485,40 +1464,22 @@ export default function Attendance() {
   const headerSelectors = (
     <div className="flex items-center gap-5 rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] px-3.5 py-1.5">
       <div>
-        <label
-          htmlFor="attendance-sy-select"
-          className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
+        <span className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none">
+          ACADEMIC YEAR
+        </span>
+        <div
+          id="attendance-sy-display"
+          className="text-xs font-bold text-gray-900 mt-1 pr-2 flex items-center gap-1.5"
         >
-          Academic Year
-        </label>
-        {effectiveOfficerSY ? (
-          <div
-            id="attendance-sy-select"
-            className="text-xs font-bold text-gray-900 mt-1 pr-2 flex items-center gap-1.5"
-          >
-            <span>{formatDisplaySY(effectiveOfficerSY)}</span>
-            {isSchoolYearActive &&
-              effectiveOfficerSY === activeAcademicYear && (
-                <span className="text-[10px] font-semibold text-[#1D4B2C]">
-                  (Active)
-                </span>
-              )}
-          </div>
-        ) : (
-          <select
-            id="attendance-sy-select"
-            value={normalizeSchoolYear(schoolYear)}
-            onChange={(e) => handleSchoolYearChange(e.target.value)}
-            className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
-          >
-            <option value="">All Academic Years</option>
-            {combinedSchoolYearOptions.map((sy) => (
-              <option key={sy} value={sy}>
-                {formatDisplaySY(sy)}
-              </option>
-            ))}
-          </select>
-        )}
+          <span>
+            {displayedSY ? formatDisplaySY(displayedSY) : 'No Academic Year'}
+          </span>
+          {isDisplayedSYActiveBadge && (
+            <span className="text-[10px] font-semibold text-[#1D4B2C]">
+              (Active)
+            </span>
+          )}
+        </div>
       </div>
 
       <div className="h-6 w-px bg-[#C6DFCF]" />
@@ -1528,7 +1489,7 @@ export default function Attendance() {
           htmlFor="attendance-sem-select"
           className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
         >
-          Semester
+          SEMESTER
         </label>
         <select
           id="attendance-sem-select"
@@ -1656,9 +1617,7 @@ export default function Attendance() {
           <div className="rounded-xl border border-amber-200 bg-amber-50/90 px-4 py-3 text-xs text-amber-900 font-medium flex items-start gap-2.5">
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
             <span>
-              Actions are disabled because the school year is not active. You can
-              still view published events, search records, and review
-              attendance logs.
+              Actions are disabled because the school year is not active. 
             </span>
           </div>
         )}
@@ -2081,21 +2040,19 @@ export default function Attendance() {
                 <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 flex items-center gap-2.5">
                   <Lock className="w-4 h-4 text-amber-700 shrink-0" />
                   <span>
-                    {!isSchoolYearActive
-                      ? 'Attendance check-in is disabled because the school year is not active.'
-                      : (
-                          <>
-                            Attendance check-in is disabled because{' '}
-                            <span className="font-bold">
-                              {activeEvent.title}
-                            </span>{' '}
-                            is currently{' '}
-                            <span className="font-semibold">
-                              {activeEventStatus}
-                            </span>
-                            . Publish the event first to enable live check-in.
-                          </>
-                        )}
+                    {!isSchoolYearActive ? (
+                      'Attendance check-in is disabled because the school year is not active.'
+                    ) : (
+                      <>
+                        Attendance check-in is disabled because{' '}
+                        <span className="font-bold">{activeEvent.title}</span>{' '}
+                        is currently{' '}
+                        <span className="font-semibold">
+                          {activeEventStatus}
+                        </span>
+                        . Publish the event first to enable live check-in.
+                      </>
+                    )}
                   </span>
                 </div>
               )}

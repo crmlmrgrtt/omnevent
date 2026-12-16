@@ -13,13 +13,28 @@ import {
   X,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
+import { supabase } from '../../lib/supabaseClient';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 import { ADVISER_NAV_ITEMS } from './Overview';
 
-const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
-const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
 const DEFAULT_SEMESTER_OPTIONS = ['1st Semester', '2nd Semester'];
+
+const ACADEMIC_YEAR_ROW_KEYS = [
+  'school_year',
+  'schoolYear',
+  'academic_year',
+  'academicYear',
+  'year_label',
+  'name',
+];
+
+const SEMESTER_ROW_KEYS = [
+  'active_semester',
+  'semester',
+  'default_semester',
+  'term',
+];
 
 function isSummerSemester(sem) {
   return String(sem || '').trim().toLowerCase().includes('summer');
@@ -27,7 +42,15 @@ function isSummerSemester(sem) {
 
 function sanitizeSemester(sem) {
   const clean = String(sem || '').trim();
-  return isSummerSemester(clean) ? '' : clean;
+  if (!clean || isSummerSemester(clean)) return '';
+  const lower = clean.toLowerCase();
+  if (lower === '1st' || lower === '1st sem' || lower === '1st semester') {
+    return '1st Semester';
+  }
+  if (lower === '2nd' || lower === '2nd sem' || lower === '2nd semester') {
+    return '2nd Semester';
+  }
+  return clean;
 }
 
 const normalizeSchoolYear = (sy) =>
@@ -39,33 +62,61 @@ const normalizeSchoolYear = (sy) =>
 const formatDisplaySchoolYear = (sy) => {
   const clean = normalizeSchoolYear(sy);
   const match = clean.match(/^(\d{4})-(\d{4})$/);
-  return match ? `${match[1]} – ${match[2]}` : clean || 'All School Years';
+  return match ? `${match[1]} – ${match[2]}` : clean || 'All Academic Years';
 };
 
-function readSharedSchoolYears() {
-  try {
-    const years = new Set();
-    const rawList = localStorage.getItem(SHARED_SY_STORAGE_KEY);
-    if (rawList) {
-      const parsed = JSON.parse(rawList);
-      if (Array.isArray(parsed)) {
-        parsed.forEach((y) => {
-          const norm = normalizeSchoolYear(y);
-          if (norm) years.add(norm);
-        });
+function extractSchoolYearFromRow(row) {
+  if (!row) return '';
+  if (typeof row === 'string') return normalizeSchoolYear(row);
+  if (typeof row === 'object') {
+    for (const key of ACADEMIC_YEAR_ROW_KEYS) {
+      if (row[key]) {
+        const normalized = normalizeSchoolYear(row[key]);
+        if (normalized) return normalized;
       }
     }
-    const activeSY = normalizeSchoolYear(
-      localStorage.getItem(SHARED_ACTIVE_SY_KEY) || ''
-    );
-    if (activeSY) years.add(activeSY);
-
-    return Array.from(years).sort((a, b) =>
-      b.localeCompare(a, undefined, { numeric: true })
-    );
-  } catch {
-    return [];
   }
+  return '';
+}
+
+function extractSemesterFromRow(row) {
+  if (!row || typeof row !== 'object') return '';
+  for (const key of SEMESTER_ROW_KEYS) {
+    if (row[key]) {
+      const clean = sanitizeSemester(row[key]);
+      if (clean) return clean;
+    }
+  }
+  return '';
+}
+
+function getNumericAcademicYearId(row) {
+  if (!row || typeof row !== 'object') return -Infinity;
+  const rawId = row.academic_year_id ?? row.id ?? row.sy_id ?? row.academicYearId;
+  const num = Number(rawId);
+  return Number.isFinite(num) ? num : -Infinity;
+}
+
+function sortAcademicYearRowsAsc(rows = []) {
+  const validRows = Array.isArray(rows)
+    ? rows.filter((row) => row && typeof row === 'object')
+    : [];
+
+  const hasNumericIds = validRows.some(
+    (row) => getNumericAcademicYearId(row) !== -Infinity
+  );
+
+  if (!hasNumericIds) return validRows;
+
+  return [...validRows].sort(
+    (a, b) => getNumericAcademicYearId(a) - getNumericAcademicYearId(b)
+  );
+}
+
+function compareAcademicYearsDesc(a, b) {
+  return String(b || '').localeCompare(String(a || ''), undefined, {
+    numeric: true,
+  });
 }
 
 function getSchoolYearFromDate(dateStr) {
@@ -174,12 +225,11 @@ export default function AdviserCertificates() {
   const userSelectedSYRef = useRef(false);
   const userSelectedSemRef = useRef(false);
 
-  // Academic term options and active selection
+  // Academic term options and active selection sourced strictly from `academic_years`
   const [schoolYear, setSchoolYear] = useState('');
   const [semester, setSemester] = useState('');
-  const [availableSchoolYears, setAvailableSchoolYears] = useState(() =>
-    readSharedSchoolYears()
-  );
+  const [availableSchoolYears, setAvailableSchoolYears] = useState([]);
+  const [semesterBySchoolYear, setSemesterBySchoolYear] = useState({});
   const [availableSemesters, setAvailableSemesters] = useState(
     DEFAULT_SEMESTER_OPTIONS
   );
@@ -209,89 +259,135 @@ export default function AdviserCertificates() {
     profile?.departments?.department_name ||
     'School of Information Technology';
 
-  const handleSchoolYearFilterChange = useCallback((nextVal) => {
-    userSelectedSYRef.current = true;
-    setSchoolYear(normalizeSchoolYear(nextVal));
-  }, []);
+  const handleSchoolYearFilterChange = useCallback(
+    (nextVal) => {
+      userSelectedSYRef.current = true;
+      const cleanSY = normalizeSchoolYear(nextVal);
+      setSchoolYear(cleanSY);
+
+      if (!userSelectedSemRef.current && cleanSY) {
+        const sySemesters = semesterBySchoolYear[cleanSY] || [];
+        const nextSem =
+          sySemesters[sySemesters.length - 1] ||
+          availableSemesters.filter((s) => !isSummerSemester(s)).slice(-1)[0] ||
+          DEFAULT_SEMESTER_OPTIONS[DEFAULT_SEMESTER_OPTIONS.length - 1];
+        if (nextSem) {
+          setSemester(nextSem);
+        }
+      }
+    },
+    [availableSemesters, semesterBySchoolYear]
+  );
 
   const handleSemesterChange = useCallback((val) => {
     userSelectedSemRef.current = true;
     setSemester(sanitizeSemester(val));
   }, []);
 
+  // Fetch academic years strictly from `academic_years`, sort dropdown descending, and default to the last row
   useEffect(() => {
     let active = true;
 
-    async function loadAcademicTerms() {
+    async function loadAcademicTermsFromTable() {
       try {
-        const res = await callProxy('getAcademicTerms', {
-          departmentId,
-        });
-        const termData = res?.data || res || {};
-        const fromRows = Array.isArray(termData.academicYears)
-          ? termData.academicYears.map((row) =>
-              normalizeSchoolYear(row?.school_year)
-            )
-          : [];
-        const years = Array.isArray(termData.schoolYears)
-          ? termData.schoolYears.map(normalizeSchoolYear).filter(Boolean)
-          : [];
-        const validYears = Array.from(
-          new Set([...fromRows, ...years].filter(Boolean))
-        ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+        let ayRows = [];
 
-        const sems = Array.isArray(termData.semesters)
-          ? termData.semesters.map(sanitizeSemester).filter(Boolean)
-          : [];
-        const activeRow = Array.isArray(termData.academicYears)
-          ? termData.academicYears.find((r) => Boolean(r?.is_active))
-          : null;
-        const activeFromApi = normalizeSchoolYear(
-          termData.activeSchoolYear || activeRow?.school_year || ''
+        if (supabase) {
+          const { data: tableData, error: tableError } = await supabase
+            .from('academic_years')
+            .select(
+              'academic_year_id, school_year, active_semester, is_active, created_at'
+            )
+            .order('academic_year_id', { ascending: true });
+
+          if (!tableError && Array.isArray(tableData)) {
+            ayRows = tableData;
+          }
+        }
+
+        if (ayRows.length === 0) {
+          const res = await callProxy('getAcademicTerms', {
+            departmentId,
+            table: 'academic_years',
+            sourceTable: 'academic_years',
+            includeAllAcademicYears: true,
+          });
+          const termData = res?.data || res || {};
+          ayRows = Array.isArray(termData.academic_years)
+            ? termData.academic_years
+            : Array.isArray(termData.academicYears)
+              ? termData.academicYears
+              : Array.isArray(termData.rows)
+                ? termData.rows
+                : [];
+        }
+
+        // Preserve ascending table order so the last row in `academic_years` is at the end
+        const orderedRowsAsc = sortAcademicYearRowsAsc(ayRows);
+
+        const sySet = new Set();
+        const semSet = new Set(DEFAULT_SEMESTER_OPTIONS);
+        const perYearSems = {};
+
+        orderedRowsAsc.forEach((row) => {
+          const sy = extractSchoolYearFromRow(row);
+          const sem = extractSemesterFromRow(row);
+          if (sy) {
+            sySet.add(sy);
+            if (sem) {
+              perYearSems[sy] = perYearSems[sy] || [];
+              if (!perYearSems[sy].includes(sem)) {
+                perYearSems[sy].push(sem);
+              }
+            }
+          }
+          if (sem) semSet.add(sem);
+        });
+
+        // Arrange academic years in descending order for the dropdown
+        const descendingSchoolYears = Array.from(sySet).sort(
+          compareAcademicYearsDesc
         );
+
+        // Pick the last row from the `academic_years` table as the default
+        const lastRow =
+          orderedRowsAsc.length > 0
+            ? orderedRowsAsc[orderedRowsAsc.length - 1]
+            : null;
+        const defaultSY =
+          extractSchoolYearFromRow(lastRow) ||
+          descendingSchoolYears[0] ||
+          '';
+        const defaultSem =
+          extractSemesterFromRow(lastRow) ||
+          (defaultSY &&
+            perYearSems[defaultSY]?.[perYearSems[defaultSY].length - 1]) ||
+          DEFAULT_SEMESTER_OPTIONS[DEFAULT_SEMESTER_OPTIONS.length - 1];
 
         if (!active) return;
-        setAvailableSchoolYears((prev) =>
-          Array.from(
-            new Set([...validYears, ...prev, ...readSharedSchoolYears()])
-          ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+
+        setAvailableSchoolYears(descendingSchoolYears);
+        setSemesterBySchoolYear(perYearSems);
+        setAvailableSemesters(
+          Array.from(semSet).filter((s) => !isSummerSemester(s))
         );
-        if (sems.length > 0) {
-          setAvailableSemesters(
-            Array.from(new Set([...DEFAULT_SEMESTER_OPTIONS, ...sems]))
-          );
-        }
 
         if (!userSelectedSYRef.current) {
-          const nextSY = normalizeSchoolYear(
-            activeFromApi || validYears[0] || ''
-          );
-          if (nextSY) {
-            setSchoolYear((prev) => prev || nextSY);
-          }
+          setSchoolYear(defaultSY);
         }
 
-        if (!userSelectedSemRef.current) {
-          const nextSem = sanitizeSemester(
-            termData.activeSemester || activeRow?.active_semester || ''
-          );
-          if (nextSem) {
-            setSemester((prev) => prev || nextSem);
-          }
+        if (!userSelectedSemRef.current && defaultSem) {
+          setSemester(defaultSem);
         }
       } catch {
         if (!active) return;
-        setAvailableSchoolYears((prev) =>
-          Array.from(new Set([...prev, ...readSharedSchoolYears()])).sort(
-            (a, b) => b.localeCompare(a, undefined, { numeric: true })
-          )
-        );
+        setAvailableSchoolYears([]);
       } finally {
         if (active) setTermsLoaded(true);
       }
     }
 
-    loadAcademicTerms();
+    loadAcademicTermsFromTable();
     return () => {
       active = false;
     };
@@ -376,15 +472,6 @@ export default function AdviserCertificates() {
   useEffect(() => {
     setCurrentPage(1);
   }, [searchQuery, eventFilter, deliveryFilter, pageSize]);
-
-  const combinedSchoolYearOptions = useMemo(() => {
-    return Array.from(
-      new Set([
-        ...availableSchoolYears.map(normalizeSchoolYear).filter(Boolean),
-        ...readSharedSchoolYears(),
-      ])
-    ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-  }, [availableSchoolYears]);
 
   const semesterOptions = useMemo(() => {
     const base =
@@ -486,7 +573,9 @@ export default function AdviserCertificates() {
     filteredCertificates.length === 0 ? 0 : (safePage - 1) * pageSize + 1;
   const rangeEnd = Math.min(filteredCertificates.length, safePage * pageSize);
 
-  const displaySY = formatDisplaySchoolYear(normalizedSchoolYear);
+  const displaySY = normalizedSchoolYear
+    ? formatDisplaySchoolYear(normalizedSchoolYear)
+    : 'All Academic Years';
   const displaySem = sanitizeSemester(semester) || 'All Semesters';
   const activeTermLabel = `${displaySY} · ${displaySem}`;
 
@@ -513,57 +602,57 @@ export default function AdviserCertificates() {
 
   const headerSelectors = (
     <div className="flex items-center gap-4 lg:gap-5 flex-wrap">
-            <div className="flex items-center gap-5 rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] px-3.5 py-1.5">
-              <div>
-                <label
-                  htmlFor="adviser-school-year"
-                  className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
-                >
-                  ACADEMIC YEAR
-                </label>
-                <select
-                  id="adviser-school-year"
-                  value={normalizedSchoolYear}
-                  onChange={(e) => handleSchoolYearFilterChange(e.target.value)}
-                  className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
-                >
-                  <option value="">All School Years</option>
-                  {availableSchoolYears.map((yr) => {
-                    const norm = normalizeSchoolYear(yr);
-                    return (
-                      <option key={norm} value={norm}>
-                        {formatDisplaySchoolYear(norm)}
-                      </option>
-                    );
-                  })}
-                </select>
-              </div>
-    
-              <div className="h-6 w-px bg-[#C6DFCF]" />
-    
-              <div>
-                <label
-                  htmlFor="adviser-semester"
-                  className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
-                >
-                  SEMESTER
-                </label>
-                <select
-                  id="adviser-semester"
-                  value={semester}
-                  onChange={(e) => handleSemesterFilterChange(e.target.value)}
-                  className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
-                >
-                  <option value="">All Semesters</option>
-                  {semesterOptions.map((sem) => (
-                    <option key={sem} value={sem}>
-                      {sem}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-          </div>
+      <div className="flex items-center gap-5 rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] px-3.5 py-1.5">
+        <div>
+          <label
+            htmlFor="adviser-school-year"
+            className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
+          >
+            ACADEMIC YEAR
+          </label>
+          <select
+            id="adviser-school-year"
+            value={normalizedSchoolYear}
+            onChange={(e) => handleSchoolYearFilterChange(e.target.value)}
+            className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+          >
+            <option value="">All Academic Years</option>
+            {availableSchoolYears.map((yr) => {
+              const norm = normalizeSchoolYear(yr);
+              return (
+                <option key={norm} value={norm}>
+                  {formatDisplaySchoolYear(norm)}
+                </option>
+              );
+            })}
+          </select>
+        </div>
+
+        <div className="h-6 w-px bg-[#C6DFCF]" />
+
+        <div>
+          <label
+            htmlFor="adviser-semester"
+            className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
+          >
+            SEMESTER
+          </label>
+          <select
+            id="adviser-semester"
+            value={semester}
+            onChange={(e) => handleSemesterChange(e.target.value)}
+            className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
+          >
+            <option value="">All Semesters</option>
+            {semesterOptions.map((sem) => (
+              <option key={sem} value={sem}>
+                {sem}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+    </div>
   );
 
   return (
@@ -577,7 +666,7 @@ export default function AdviserCertificates() {
       footerTagline={`Department-scoped access · ${departmentName}`}
     >
       <div className="space-y-6">
-        {/* INSTITUTIONAL BANNER HEADER (Aligned with AdminReports) */}
+        {/* INSTITUTIONAL BANNER HEADER */}
         <div className="rounded-2xl border border-[#C5D9CE] bg-[#F7FAF8] p-5 sm:p-6 shadow-2xs">
           <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4 border-b border-[#DCE8E0] pb-4">
             <div>
@@ -659,7 +748,7 @@ export default function AdviserCertificates() {
           </div>
         )}
 
-        {/* 3-CARD KPI SUMMARY STRIP (Aligned with AdminReports) */}
+        {/* 3-CARD KPI SUMMARY STRIP */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           {/* Card 1: Certificates Issued */}
           <button
@@ -745,7 +834,7 @@ export default function AdviserCertificates() {
           </button>
         </div>
 
-        {/* CERTIFICATES LOG TABLE CARD (Aligned with AdminReports) */}
+        {/* CERTIFICATES LOG TABLE CARD */}
         <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-gray-100 pb-4">
             <div>
@@ -818,7 +907,7 @@ export default function AdviserCertificates() {
             </div>
           </div>
 
-          {/* Certificates Table (Aligned with AdminReports) */}
+          {/* Certificates Table */}
           <div className="overflow-x-auto border border-gray-200/90 rounded-xl shadow-2xs">
             <table className="w-full text-left border-collapse text-xs">
               <thead>

@@ -12,6 +12,7 @@ import {
   Filter,
   Gift,
   HeartHandshake,
+  Lock,
   Plus,
   Printer,
   RotateCcw,
@@ -22,12 +23,11 @@ import {
   X,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
+import { supabase } from '../../lib/supabaseClient';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 import { OFFICER_NAV_ITEMS } from './Overview';
 
-const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
-const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
 const DEFAULT_SEMESTERS = ['1st Semester', '2nd Semester'];
 
 const SETTLEMENT_STATUSES = {
@@ -56,6 +56,11 @@ const YEAR_LEVEL_TABS = [
   { label: 'Second Year', yearNum: 2 },
   { label: 'Third Year', yearNum: 3 },
   { label: 'Fourth Year', yearNum: 4 },
+];
+
+const YEAR_FILTER_OPTIONS = [
+  { label: 'All Years', yearNum: null },
+  ...YEAR_LEVEL_TABS,
 ];
 
 const EXPORT_SCOPE_OPTIONS = [
@@ -97,14 +102,67 @@ function normalizeSchoolYear(sy = '') {
     .trim();
 }
 
-function normalizeSemester(sem = '') {
+function buildSchoolYearVariants(sy = '') {
+  const clean = normalizeSchoolYear(sy);
+  if (!clean) return [];
+  return Array.from(
+    new Set([
+      clean,
+      clean.replace('-', ' - '),
+      clean.replace('-', ' – '),
+      clean.replace('-', ' — '),
+    ])
+  );
+}
+
+function normalizeSemesterLabel(sem = '') {
   const clean = String(sem || '').trim();
-  return clean.toLowerCase() === 'summer' ? '' : clean;
+  if (!clean) return '';
+  const lower = clean.toLowerCase();
+  if (lower === '1st' || lower === '1st sem' || lower === '1st semester') {
+    return '1st Semester';
+  }
+  if (lower === '2nd' || lower === '2nd sem' || lower === '2nd semester') {
+    return '2nd Semester';
+  }
+  return clean;
 }
 
 function formatDisplaySY(sy = '') {
   const clean = normalizeSchoolYear(sy);
   return clean.includes('-') ? clean.replace('-', ' – ') : clean;
+}
+
+function getNumericAcademicYearId(row) {
+  if (!row || typeof row !== 'object') return -Infinity;
+  const rawId = row.academic_year_id ?? row.id ?? row.academicYearId;
+  const num = Number(rawId);
+  return Number.isFinite(num) ? num : -Infinity;
+}
+
+function extractAcademicYearRows(termPayload = {}) {
+  const rawList = Array.isArray(termPayload?.academicYears)
+    ? termPayload.academicYears
+    : Array.isArray(termPayload?.academic_years)
+      ? termPayload.academic_years
+      : [];
+
+  return rawList.filter((row) => row && typeof row === 'object');
+}
+
+function pickLastAcademicYearRow(ayRows = []) {
+  if (!Array.isArray(ayRows) || ayRows.length === 0) return null;
+  const hasNumericIds = ayRows.some(
+    (row) => getNumericAcademicYearId(row) !== -Infinity
+  );
+  if (hasNumericIds) {
+    return ayRows.reduce((best, current) =>
+      getNumericAcademicYearId(current) >= getNumericAcademicYearId(best)
+        ? current
+        : best
+    );
+  }
+  return ayRows[ayRows.length - 1];
 }
 
 function escapeCsvCell(value) {
@@ -208,34 +266,13 @@ function hasSanctionPart(sanctionType = '', targetPart = '') {
   return parts.includes(String(targetPart || '').trim().toLowerCase());
 }
 
-function readSharedSchoolYears() {
-  try {
-    const years = new Set();
-    const rawList = localStorage.getItem(SHARED_SY_STORAGE_KEY);
-    if (rawList) {
-      const parsed = JSON.parse(rawList);
-      asArray(parsed).forEach((y) => {
-        const norm = normalizeSchoolYear(y);
-        if (norm) years.add(norm);
-      });
-    }
-    const activeSY = normalizeSchoolYear(
-      localStorage.getItem(SHARED_ACTIVE_SY_KEY) || ''
-    );
-    if (activeSY) years.add(activeSY);
-    return Array.from(years).sort((a, b) =>
-      b.localeCompare(a, undefined, { numeric: true })
-    );
-  } catch {
-    return [];
-  }
-}
-
 function isCompletedEvent(event = {}) {
-  const approval = String(event?.approval_status ?? '')
+  const status = String(
+    event?.event_status ?? event?.approval_status ?? ''
+  )
     .trim()
     .toLowerCase();
-  return approval === 'completed';
+  return status === 'completed';
 }
 
 function parseYearNumFromCourseAndYear(courseAndYear = '') {
@@ -332,9 +369,52 @@ function normalizeYearLevelLabel(st = {}) {
   return match ? match.label : 'First Year';
 }
 
+function getDefaultWrittenPagesForBracket(minPct = 0, maxPct = 0) {
+  const min = Number(minPct) || 0;
+  const max = Number(maxPct) || 0;
+  if (min >= 76 || max >= 100) return 10;
+  if (min >= 51 || max >= 75) return 5;
+  return 0;
+}
+
+function resolveBracketPesoBounds(bracket = {}) {
+  const minPct = Number(bracket.minPct ?? bracket.min_percentage ?? 0);
+  const maxPct = Number(bracket.maxPct ?? bracket.max_percentage ?? 0);
+  const ratePerPoint = Number(
+    bracket.ratePerPoint ?? bracket.rate_per_point ?? 0
+  );
+
+  let minAmt = Number(bracket.minAmount ?? bracket.min_amount ?? 0);
+  let maxAmt = Number(bracket.maxAmount ?? bracket.max_amount ?? 0);
+
+  if (minAmt <= 0 && maxAmt <= 0) {
+    if (minPct >= 76 || maxPct >= 100) {
+      minAmt = 400;
+      maxAmt = ratePerPoint > 0 ? Math.max(400, Math.round(ratePerPoint * 100)) : 500;
+    } else if (minPct >= 51 || maxPct >= 75) {
+      minAmt = 280;
+      maxAmt = ratePerPoint > 0 ? Math.max(280, Math.round(ratePerPoint * 100)) : 400;
+    } else if (minPct > 0 || maxPct > 0) {
+      minAmt = 50;
+      maxAmt = ratePerPoint > 0 ? Math.max(50, Math.round(ratePerPoint * 100)) : 280;
+    }
+  } else if (maxAmt <= 0 && ratePerPoint > 0) {
+    maxAmt = Math.max(minAmt, Math.round(ratePerPoint * 100));
+  }
+
+  return { minAmt, maxAmt, minPct, maxPct };
+}
+
 function calculatePesosFromPercentage(pct, bracket, missedPoints = 0) {
   const cleanPct = Math.min(100, Math.max(0, Math.round(Number(pct) || 0)));
   if (cleanPct <= 0 || !bracket) return 0;
+
+  const { minAmt, maxAmt, minPct, maxPct } = resolveBracketPesoBounds(bracket);
+
+  if (maxPct > minPct && (maxAmt > 0 || minAmt > 0)) {
+    const ratio = Math.max(0, Math.min(1, (cleanPct - minPct) / (maxPct - minPct)));
+    return Math.round(minAmt + ratio * (maxAmt - minAmt));
+  }
 
   const ratePerPoint = Number(
     bracket.ratePerPoint ?? bracket.rate_per_point ?? 0
@@ -343,14 +423,8 @@ function calculatePesosFromPercentage(pct, bracket, missedPoints = 0) {
     return Math.round(Number(missedPoints) * ratePerPoint);
   }
 
-  const minPct = Number(bracket.minPct ?? bracket.min_percentage ?? 0);
-  const maxPct = Number(bracket.maxPct ?? bracket.max_percentage ?? 0);
-  const minAmt = Number(bracket.minAmount ?? bracket.min_amount ?? 0);
-  const maxAmt = Number(bracket.maxAmount ?? bracket.max_amount ?? 0);
-
   if (maxPct <= minPct) return Math.round(minAmt);
-  const ratio = (cleanPct - minPct) / (maxPct - minPct);
-  return Math.round(minAmt + ratio * (maxAmt - minAmt));
+  return 0;
 }
 
 function computeStudentFine({
@@ -413,7 +487,13 @@ function computeStudentFine({
     ? calculatePesosFromPercentage(pct, matchedBracket, safeMissed)
     : 0;
   const serviceHours = Number(matchedBracket.serviceHours ?? 0);
-  const writtenPages = Number(matchedBracket.writtenPages ?? 0);
+  const writtenPages = Number(
+    matchedBracket.writtenPages ??
+      getDefaultWrittenPagesForBracket(
+        matchedBracket.minPct,
+        matchedBracket.maxPct
+      )
+  );
 
   const detailParts = [];
   if (includesMonetary) {
@@ -450,22 +530,29 @@ function computeStudentFine({
 
 export default function Fines() {
   const { profile } = useAuth();
-  const userSelectedSYRef = useRef(false);
   const userSelectedSemRef = useRef(false);
+
+  const departmentId = useMemo(
+    () =>
+      Number(
+        profile?.department_id ??
+          profile?.departments?.department_id ??
+          0
+      ),
+    [profile]
+  );
 
   const officerAssignedSY = useMemo(
     () => normalizeSchoolYear(profile?.school_year || ''),
     [profile?.school_year]
   );
 
-  const [schoolYear, setSchoolYear] = useState(() =>
-    normalizeSchoolYear(profile?.school_year || '')
-  );
-  const [semester, setSemester] = useState('1st Semester');
-  const [schoolYearOptions, setSchoolYearOptions] = useState(() =>
-    readSharedSchoolYears()
-  );
+  const [schoolYear, setSchoolYear] = useState('');
+  const [semester, setSemester] = useState('');
+  const [academicYearsList, setAcademicYearsList] = useState([]);
+  const [lastAcademicYearRow, setLastAcademicYearRow] = useState(null);
   const [semesterOptions, setSemesterOptions] = useState(DEFAULT_SEMESTERS);
+  const [hasSecondSemesterData, setHasSecondSemesterData] = useState(false);
   const [termsLoaded, setTermsLoaded] = useState(false);
 
   // 'ledger' | 'equivalent'
@@ -482,7 +569,7 @@ export default function Fines() {
   const [newInKindItem, setNewInKindItem] = useState('');
 
   // Separated Filter Controls
-  const [yearFilter, setYearFilter] = useState('First Year');
+  const [yearFilter, setYearFilter] = useState('All Years');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [sanctionFilter, setSanctionFilter] = useState('ALL');
   const [pledgeFilter, setPledgeFilter] = useState('ALL');
@@ -491,6 +578,9 @@ export default function Fines() {
   const [searchQuery, setSearchQuery] = useState('');
   const [filtersExpanded, setFiltersExpanded] = useState(true);
   const [savingRowStatus, setSavingRowStatus] = useState(false);
+
+  // Pop-up modal state when clicking a table row
+  const [selectedRowDetail, setSelectedRowDetail] = useState(null);
 
   // Export Report Modal State
   const [exportModalOpen, setExportModalOpen] = useState(false);
@@ -524,100 +614,273 @@ export default function Fines() {
   const safeBrackets = useMemo(() => asArray(brackets), [brackets]);
   const safeInKindOptions = useMemo(() => asArray(inKindOptions), [inKindOptions]);
 
-  const safeYearOptions = useMemo(
-    () =>
-      Array.from(
-        new Set(
-          [
-            officerAssignedSY,
-            ...asArray(schoolYearOptions).map(normalizeSchoolYear),
-            ...readSharedSchoolYears(),
-          ].filter(Boolean)
-        )
-      ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true })),
-    [officerAssignedSY, schoolYearOptions]
-  );
-  const safeSemesterOptions = useMemo(
-    () => asArray(semesterOptions, DEFAULT_SEMESTERS),
-    [semesterOptions]
-  );
-
-  // Keep schoolYear synced to the officer's assigned school_year once AuthContext loads `profile`
+  // Close row detail modal on Escape
   useEffect(() => {
-    if (officerAssignedSY && !userSelectedSYRef.current) {
-      setSchoolYear(officerAssignedSY);
-    }
-  }, [officerAssignedSY]);
+    if (!selectedRowDetail) return undefined;
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setSelectedRowDetail(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [selectedRowDetail]);
 
+  // Determine whether ANY academic year in academic_years is currently active
+  const activeAcademicYearRow = useMemo(
+    () =>
+      asArray(academicYearsList).find((row) => row?.is_active === true) || null,
+    [academicYearsList]
+  );
+
+  const hasActiveAcademicYear = Boolean(activeAcademicYearRow);
+
+  const lastRowSY = useMemo(
+    () =>
+      normalizeSchoolYear(
+        lastAcademicYearRow?.school_year ?? lastAcademicYearRow?.schoolYear ?? ''
+      ),
+    [lastAcademicYearRow]
+  );
+
+  const lastRowSemester = useMemo(
+    () =>
+      normalizeSemesterLabel(
+        lastAcademicYearRow?.active_semester ??
+          lastAcademicYearRow?.semester ??
+          ''
+      ),
+    [lastAcademicYearRow]
+  );
+
+  const displayedSY = useMemo(() => {
+    const cleanSelected = normalizeSchoolYear(schoolYear);
+    if (cleanSelected) return cleanSelected;
+    if (officerAssignedSY) return officerAssignedSY;
+    if (lastRowSY) return lastRowSY;
+    return '';
+  }, [schoolYear, officerAssignedSY, lastRowSY]);
+
+  // All academic_years rows matching the displayed school year
+  const displayedSYRows = useMemo(() => {
+    const targetSY = normalizeSchoolYear(displayedSY);
+    if (!targetSY) return [];
+    return asArray(academicYearsList).filter(
+      (row) =>
+        normalizeSchoolYear(row?.school_year ?? row?.schoolYear) === targetSY
+    );
+  }, [academicYearsList, displayedSY]);
+
+  const isDisplayedSYActive = useMemo(
+    () => displayedSYRows.some((row) => row?.is_active === true),
+    [displayedSYRows]
+  );
+
+  // Check whether 2nd Semester is already present for the displayed academic year
+  const isSecondSemesterPresent = useMemo(() => {
+    const has2ndInAYRows = displayedSYRows.some(
+      (row) =>
+        normalizeSemesterLabel(row?.active_semester ?? row?.semester) ===
+        '2nd Semester'
+    );
+    return (
+      has2ndInAYRows ||
+      lastRowSemester === '2nd Semester' ||
+      hasSecondSemesterData
+    );
+  }, [displayedSYRows, lastRowSemester, hasSecondSemesterData]);
+
+  // Semesters the user is allowed to view for the displayed academic year
+  const availableViewSemesters = useMemo(() => {
+    if (!hasActiveAcademicYear) {
+      return isSecondSemesterPresent
+        ? ['1st Semester', '2nd Semester']
+        : ['1st Semester'];
+    }
+
+    return Array.from(
+      new Set(
+        [
+          ...DEFAULT_SEMESTERS,
+          ...(lastRowSemester ? [lastRowSemester] : []),
+          ...asArray(semesterOptions).map(normalizeSemesterLabel),
+        ].filter(Boolean)
+      )
+    );
+  }, [
+    hasActiveAcademicYear,
+    isSecondSemesterPresent,
+    lastRowSemester,
+    semesterOptions,
+  ]);
+
+  // Ensure selected semester stays within the permitted semesters when no academic year is active
+  useEffect(() => {
+    if (!termsLoaded) return;
+    if (!hasActiveAcademicYear) {
+      const normalizedCurrent = normalizeSemesterLabel(semester);
+      if (
+        !normalizedCurrent ||
+        !availableViewSemesters.includes(normalizedCurrent)
+      ) {
+        setSemester(availableViewSemesters[0] || '1st Semester');
+      }
+    }
+  }, [termsLoaded, hasActiveAcademicYear, availableViewSemesters, semester]);
+
+  // Fetch rows from public.academic_years so the officer's assigned / latest record displays in the table
   useEffect(() => {
     let active = true;
     async function loadTerms() {
       try {
-        const res = await callProxy('getAcademicTerms', {
-          departmentId: profile?.department_id ?? 0,
-        });
-        const data = res?.data && !Array.isArray(res.data) ? res.data : res || {};
-        const years = safeFilter(
-          asArray(data.schoolYears).map(normalizeSchoolYear),
-          Boolean
-        );
-        const sems = safeFilter(
-          asArray(data.semesters).map(normalizeSemester),
-          Boolean
-        );
-        if (!active) return;
+        let academicYearRows = [];
 
-        setSchoolYearOptions((prev) =>
-          Array.from(
-            new Set(
-              [
-                officerAssignedSY,
-                ...years,
-                ...asArray(prev).map(normalizeSchoolYear),
-                ...readSharedSchoolYears(),
-              ].filter(Boolean)
+        if (supabase) {
+          const { data: ayData, error: ayError } = await supabase
+            .from('academic_years')
+            .select(
+              'academic_year_id, school_year, active_semester, is_active, created_at'
             )
-          ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+            .order('academic_year_id', { ascending: true });
+
+          if (!ayError && Array.isArray(ayData)) {
+            academicYearRows = ayData;
+          }
+        }
+
+        let proxyData = {};
+        if (academicYearRows.length === 0) {
+          const res = await callProxy('getAcademicTerms', {
+            departmentId,
+            department_id: departmentId,
+            includeAllAcademicYears: true,
+          });
+          proxyData =
+            res?.data && !Array.isArray(res.data) ? res.data : res || {};
+          academicYearRows = extractAcademicYearRows(proxyData);
+        }
+
+        const activeRow =
+          academicYearRows.find((row) => row?.is_active === true) || null;
+
+        const matchedOfficerRow = officerAssignedSY
+          ? academicYearRows.find(
+              (row) =>
+                normalizeSchoolYear(row?.school_year ?? row?.schoolYear) ===
+                officerAssignedSY
+            ) || null
+          : null;
+
+        const targetRow =
+          activeRow ||
+          matchedOfficerRow ||
+          pickLastAcademicYearRow(academicYearRows);
+
+        const resolvedSY = normalizeSchoolYear(
+          activeRow?.school_year ||
+            activeRow?.schoolYear ||
+            officerAssignedSY ||
+            targetRow?.school_year ||
+            targetRow?.schoolYear ||
+            proxyData.activeSchoolYear ||
+            ''
         );
-        setSemesterOptions((prev) =>
-          safeFilter(
-            Array.from(
-              new Set([
-                ...DEFAULT_SEMESTERS,
-                ...asArray(prev).map(normalizeSemester),
-                ...sems,
-              ])
-            ),
-            Boolean
+
+        // Check if 2nd semester already exists for resolvedSY in academic_years or semester_fine_settings
+        const matchingSYRows = academicYearRows.filter(
+          (row) =>
+            normalizeSchoolYear(row?.school_year ?? row?.schoolYear) ===
+            resolvedSY
+        );
+        let detected2ndSem = matchingSYRows.some(
+          (row) =>
+            normalizeSemesterLabel(row?.active_semester ?? row?.semester) ===
+            '2nd Semester'
+        );
+
+        if (!detected2ndSem && supabase && resolvedSY && departmentId) {
+          const syVariants = buildSchoolYearVariants(resolvedSY);
+          const [{ data: semSettings }, { data: semEvents }] =
+            await Promise.all([
+              supabase
+                .from('semester_fine_settings')
+                .select('semester')
+                .eq('department_id', departmentId)
+                .in('school_year', syVariants)
+                .ilike('semester', '%2nd%')
+                .limit(1),
+              supabase
+                .from('events')
+                .select('event_id')
+                .eq('organizing_department_id', departmentId)
+                .in('school_year', syVariants)
+                .ilike('semester', '%2nd%')
+                .limit(1),
+            ]);
+
+          if (
+            (Array.isArray(semSettings) && semSettings.length > 0) ||
+            (Array.isArray(semEvents) && semEvents.length > 0)
+          ) {
+            detected2ndSem = true;
+          }
+        }
+
+        const resolvedSem = normalizeSemesterLabel(
+          targetRow?.active_semester ||
+            targetRow?.semester ||
+            proxyData.activeSemester ||
+            '1st Semester'
+        );
+
+        const sems = Array.from(
+          new Set(
+            [
+              ...DEFAULT_SEMESTERS,
+              ...(Array.isArray(proxyData.semesters)
+                ? proxyData.semesters.map(normalizeSemesterLabel)
+                : []),
+            ].filter(Boolean)
           )
         );
 
-        if (!userSelectedSYRef.current) {
-          const nextSY = normalizeSchoolYear(
-            officerAssignedSY || data.activeSchoolYear || years[0] || ''
+        if (!active) return;
+
+        setAcademicYearsList(academicYearRows);
+        setLastAcademicYearRow(targetRow);
+        setSchoolYear(resolvedSY);
+        setHasSecondSemesterData(detected2ndSem);
+
+        if (sems.length > 0 || resolvedSem) {
+          setSemesterOptions((prev) =>
+            Array.from(
+              new Set(
+                [
+                  ...DEFAULT_SEMESTERS,
+                  ...asArray(prev).map(normalizeSemesterLabel),
+                  ...sems,
+                  ...(resolvedSem ? [resolvedSem] : []),
+                ].filter(Boolean)
+              )
+            )
           );
-          if (nextSY) {
-            setSchoolYear(nextSY);
-          }
         }
-        if (!userSelectedSemRef.current && data.activeSemester) {
-          setSemester(normalizeSemester(data.activeSemester) || '1st Semester');
+
+        if (!userSelectedSemRef.current) {
+          if (!activeRow && !detected2ndSem) {
+            setSemester('1st Semester');
+          } else {
+            setSemester(resolvedSem || '1st Semester');
+          }
         }
       } catch {
         if (!active) return;
-        setSchoolYearOptions((prev) =>
-          Array.from(
-            new Set(
-              [
-                officerAssignedSY,
-                ...asArray(prev).map(normalizeSchoolYear),
-                ...readSharedSchoolYears(),
-              ].filter(Boolean)
-            )
-          ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
-        );
-        if (!userSelectedSYRef.current && officerAssignedSY) {
-          setSchoolYear(officerAssignedSY);
+        setAcademicYearsList([]);
+        setLastAcademicYearRow(null);
+        setSchoolYear(officerAssignedSY || '');
+        setHasSecondSemesterData(false);
+        if (!userSelectedSemRef.current) {
+          setSemester('1st Semester');
         }
       } finally {
         if (active) setTermsLoaded(true);
@@ -627,10 +890,10 @@ export default function Fines() {
     return () => {
       active = false;
     };
-  }, [profile?.department_id, officerAssignedSY]);
+  }, [departmentId, officerAssignedSY]);
 
   const loadFinesLedgerData = useCallback(async () => {
-    if (!profile?.department_id) {
+    if (!departmentId) {
       setStudents([]);
       setRawEvents([]);
       setBrackets([]);
@@ -638,69 +901,179 @@ export default function Fines() {
       setLoading(false);
       return;
     }
+
+    const targetSY = normalizeSchoolYear(displayedSY);
+    if (!hasActiveAcademicYear && !targetSY) {
+      setStudents([]);
+      setRawEvents([]);
+      setBrackets([]);
+      setInKindOptions([]);
+      setLoading(false);
+      return;
+    }
+
+    const permittedSemesters = hasActiveAcademicYear
+      ? availableViewSemesters
+      : isSecondSemesterPresent
+        ? ['1st Semester', '2nd Semester']
+        : ['1st Semester'];
+
+    const normalizedSelectedSem = normalizeSemesterLabel(semester);
+    const effectiveSem = !hasActiveAcademicYear
+      ? permittedSemesters.includes(normalizedSelectedSem)
+        ? normalizedSelectedSem
+        : permittedSemesters[0]
+      : normalizedSelectedSem;
+
     setLoading(true);
     setErrorMsg('');
     try {
-      const targetSY = normalizeSchoolYear(schoolYear || officerAssignedSY);
       const res = await callProxy('getOfficerFinesLedger', {
-        departmentId: profile.department_id,
+        departmentId,
         schoolYear: targetSY || undefined,
-        semester: normalizeSemester(semester) || undefined,
+        semester: effectiveSem || undefined,
       });
       const data = res?.data && !Array.isArray(res.data) ? res.data : res || {};
 
-      setSemesterPoints({
-        Departmental: Number(data.settings?.departmental_event_points ?? 0),
-        Institutional: Number(data.settings?.institutional_event_points ?? 0),
-      });
-      setStudentVisibility(Boolean(data.settings?.is_visible_to_students));
+      let resolvedSettings = data.settings || null;
+      let resolvedBrackets = asArray(data.brackets);
+      let resolvedInKind = asArray(data.inKindOptions);
 
-      const incomingBrackets = asArray(data.brackets);
+      // Direct fallback to semester_fine_settings, semester_fine_brackets, and semester_in_kind_options
+      if (
+        supabase &&
+        departmentId &&
+        (!resolvedSettings ||
+          resolvedBrackets.length === 0 ||
+          resolvedInKind.length === 0)
+      ) {
+        const syVariants = buildSchoolYearVariants(targetSY);
+
+        let settingsQuery = supabase
+          .from('semester_fine_settings')
+          .select('*')
+          .eq('department_id', departmentId);
+
+        let bracketsQuery = supabase
+          .from('semester_fine_brackets')
+          .select('*')
+          .eq('department_id', departmentId)
+          .order('sort_order', { ascending: true })
+          .order('min_percentage', { ascending: true });
+
+        let inKindQuery = supabase
+          .from('semester_in_kind_options')
+          .select('*')
+          .eq('department_id', departmentId);
+
+        if (syVariants.length > 0) {
+          settingsQuery = settingsQuery.in('school_year', syVariants);
+          bracketsQuery = bracketsQuery.in('school_year', syVariants);
+          inKindQuery = inKindQuery.in('school_year', syVariants);
+        }
+
+        if (effectiveSem) {
+          settingsQuery = settingsQuery.eq('semester', effectiveSem);
+          bracketsQuery = bracketsQuery.eq('semester', effectiveSem);
+          inKindQuery = inKindQuery.eq('semester', effectiveSem);
+        }
+
+        const [
+          { data: fbSettings },
+          { data: fbBrackets },
+          { data: fbInKind },
+        ] = await Promise.all([settingsQuery, bracketsQuery, inKindQuery]);
+
+        if (!resolvedSettings && Array.isArray(fbSettings) && fbSettings[0]) {
+          resolvedSettings = fbSettings[0];
+        }
+        if (resolvedBrackets.length === 0 && Array.isArray(fbBrackets)) {
+          resolvedBrackets = fbBrackets;
+        }
+        if (resolvedInKind.length === 0 && Array.isArray(fbInKind)) {
+          resolvedInKind = fbInKind;
+        }
+      }
+
+      if (
+        effectiveSem === '2nd Semester' &&
+        (asArray(data.events).length > 0 || resolvedBrackets.length > 0)
+      ) {
+        setHasSecondSemesterData(true);
+      }
+
+      setSemesterPoints({
+        Departmental: Number(
+          resolvedSettings?.departmental_event_points ?? 0
+        ),
+        Institutional: Number(
+          resolvedSettings?.institutional_event_points ?? 0
+        ),
+      });
+      setStudentVisibility(Boolean(resolvedSettings?.is_visible_to_students));
+
       setBrackets(
-        incomingBrackets.map((b, idx) => {
+        resolvedBrackets.map((b, idx) => {
           const rawSanction =
             b.sanction_type || b.sanctionType || SANCTION_TYPES.MONETARY;
           const normalizedSanction = formatSanctionCombination(rawSanction);
+          const minPctVal = Number(b.min_percentage ?? b.minPct ?? 0);
+          const maxPctVal = Number(b.max_percentage ?? b.maxPct ?? 0);
           const ratePerPoint = Number(
             b.rate_per_point ?? b.ratePerPoint ?? 0
           );
-          const rawMinAmt = Number(b.min_amount ?? b.minAmount ?? 0);
-          const rawMaxAmt = Number(b.max_amount ?? b.maxAmount ?? 0);
+          const { minAmt, maxAmt } = resolveBracketPesoBounds({
+            minPct: minPctVal,
+            maxPct: maxPctVal,
+            ratePerPoint,
+            minAmount: b.min_amount ?? b.minAmount ?? 0,
+            maxAmount: b.max_amount ?? b.maxAmount ?? 0,
+          });
+          const rawWrittenPages = Number(b.written_pages ?? b.writtenPages ?? 0);
+          const writtenPages =
+            rawWrittenPages > 0
+              ? rawWrittenPages
+              : getDefaultWrittenPagesForBracket(minPctVal, maxPctVal);
+          const requiresPledge = Boolean(
+            b.requires_pledge ??
+              b.requiresPledge ??
+              hasSanctionPart(normalizedSanction, 'Pledge')
+          );
 
           return {
             id: String(b.bracket_id ?? b.id ?? `br-${idx}`),
-            minPct: Number(b.min_percentage ?? b.minPct ?? 0),
-            maxPct: Number(b.max_percentage ?? b.maxPct ?? 0),
+            minPct: minPctVal,
+            maxPct: maxPctVal,
             sanctionType: normalizedSanction,
             ratePerPoint,
-            minAmount: rawMinAmt,
-            maxAmount:
-              rawMaxAmt > 0
-                ? rawMaxAmt
-                : ratePerPoint > 0
-                ? Math.round(ratePerPoint * 100)
-                : 0,
+            minAmount: minAmt,
+            maxAmount: maxAmt,
             serviceHours: Number(b.service_hours ?? b.serviceHours ?? 0),
-            writtenPages: Number(b.written_pages ?? b.writtenPages ?? 0),
-            requiresPledge: Boolean(
-              b.requires_pledge ??
-                b.requiresPledge ??
-                hasSanctionPart(normalizedSanction, 'Pledge')
-            ),
+            writtenPages,
+            requiresPledge,
             description: b.description || '',
           };
         })
       );
 
       const labels = safeFilter(
-        asArray(data.inKindOptions).map((o) =>
+        resolvedInKind.map((o) =>
           typeof o === 'string' ? o : o?.item_label
         ),
         Boolean
       );
       setInKindOptions(labels);
 
-      setRawEvents(safeFilter(data.events, isCompletedEvent));
+      // Filter events to completed events matching selected term
+      const filteredEvents = safeFilter(data.events, (ev) => {
+        if (!isCompletedEvent(ev)) return false;
+        const evSY = normalizeSchoolYear(ev?.school_year ?? ev?.schoolYear);
+        const evSem = normalizeSemesterLabel(ev?.semester);
+        if (targetSY && evSY && evSY !== targetSY) return false;
+        if (effectiveSem && evSem && evSem !== effectiveSem) return false;
+        return true;
+      });
+      setRawEvents(filteredEvents);
 
       const rawRoster = asArray(
         data.students ?? data.entries ?? data.masterlistEntries
@@ -728,8 +1101,8 @@ export default function Fines() {
             Number.isInteger(Number(st?.student_id)) && Number(st.student_id) > 0
               ? Number(st.student_id)
               : Number.isInteger(Number(st?.user_id)) && Number(st.user_id) > 0
-              ? Number(st.user_id)
-              : null;
+                ? Number(st.user_id)
+                : null;
 
           return {
             ...st,
@@ -759,7 +1132,14 @@ export default function Fines() {
     } finally {
       setLoading(false);
     }
-  }, [profile?.department_id, schoolYear, officerAssignedSY, semester]);
+  }, [
+    departmentId,
+    displayedSY,
+    semester,
+    hasActiveAcademicYear,
+    availableViewSemesters,
+    isSecondSemesterPresent,
+  ]);
 
   useEffect(() => {
     if (!termsLoaded) return;
@@ -779,10 +1159,10 @@ export default function Fines() {
         reqType === 'Optional'
           ? 0
           : ev?.fine_points !== null &&
-            ev?.fine_points !== undefined &&
-            ev?.fine_points !== ''
-          ? Number(ev.fine_points)
-          : Number(semesterPoints?.[category] ?? 0);
+              ev?.fine_points !== undefined &&
+              ev?.fine_points !== ''
+            ? Number(ev.fine_points)
+            : Number(semesterPoints?.[category] ?? 0);
 
       return {
         ...ev,
@@ -793,12 +1173,16 @@ export default function Fines() {
     });
   }, [completedEvents, semesterPoints]);
 
+  const isAllYearsSelected = yearFilter === 'All Years';
+
   const activeYearNum = useMemo(() => {
+    if (isAllYearsSelected) return null;
     const tab = YEAR_LEVEL_TABS.find((t) => t.label === yearFilter);
     return tab ? tab.yearNum : 1;
-  }, [yearFilter]);
+  }, [yearFilter, isAllYearsSelected]);
 
   const activeYearRequiredPoints = useMemo(() => {
+    if (isAllYearsSelected) return null;
     return safeFilter(computedEvents, (ev) => {
       if (ev.requirement_type === 'Optional') return false;
       if (ev.requirement_type === 'Year Level Required') {
@@ -806,7 +1190,7 @@ export default function Fines() {
       }
       return true;
     }).reduce((sum, ev) => sum + Number(ev.effectivePoints || 0), 0);
-  }, [computedEvents, activeYearNum]);
+  }, [computedEvents, activeYearNum, isAllYearsSelected]);
 
   const evaluateStudent = useCallback(
     (st = {}) => {
@@ -822,7 +1206,12 @@ export default function Fines() {
 
       const cells = asArray(computedEvents).map((ev) => {
         if (ev.requirement_type === 'Optional') {
-          return { eventId: ev.event_id, text: 'Optional', isMissed: false };
+          return {
+            eventId: ev.event_id,
+            title: ev.title,
+            text: 'Optional',
+            isMissed: false,
+          };
         }
 
         const appliesToStudent =
@@ -831,7 +1220,12 @@ export default function Fines() {
             Number(ev.required_year_level) === stYearNum);
 
         if (!appliesToStudent) {
-          return { eventId: ev.event_id, text: '—', isMissed: false };
+          return {
+            eventId: ev.event_id,
+            title: ev.title,
+            text: '—',
+            isMissed: false,
+          };
         }
 
         const pts = Number(ev.effectivePoints || 0);
@@ -841,17 +1235,35 @@ export default function Fines() {
           missedPoints += pts;
           return {
             eventId: ev.event_id,
+            title: ev.title,
             text: `+${pts} pts`,
             isMissed: true,
           };
         }
 
-        return { eventId: ev.event_id, text: 'Present', isMissed: false };
+        return {
+          eventId: ev.event_id,
+          title: ev.title,
+          text: 'Present',
+          isMissed: false,
+        };
       });
 
+      const backendMissed = Number(st?.missedPoints ?? st?.missed_points ?? 0);
+      const backendTotal = Number(
+        st?.totalRequiredPoints ?? st?.total_required_points ?? 0
+      );
+
+      const finalMissedPoints =
+        missedPoints > 0 ? missedPoints : backendMissed;
+      const finalTotalPoints =
+        studentTotalRequiredPoints > 0
+          ? studentTotalRequiredPoints
+          : backendTotal;
+
       const computed = computeStudentFine({
-        missedPoints,
-        totalRequiredPoints: studentTotalRequiredPoints,
+        missedPoints: finalMissedPoints,
+        totalRequiredPoints: finalTotalPoints,
         brackets: safeBrackets,
       });
 
@@ -946,11 +1358,13 @@ export default function Fines() {
     ]
   );
 
-  // Filter or search students for the active Year Level tab
+  // Filter or search students for the active Year Level tab (supports 'All Years')
   const visibleStudents = useMemo(() => {
     return safeFilter(students, (st) => {
-      const normalizedYear = normalizeYearLevelLabel(st);
-      if (yearFilter && normalizedYear !== yearFilter) return false;
+      if (yearFilter && yearFilter !== 'All Years') {
+        const normalizedYear = normalizeYearLevelLabel(st);
+        if (normalizedYear !== yearFilter) return false;
+      }
       const summary = evaluateStudent(st);
       return matchesNonYearFilters(st, summary);
     });
@@ -958,6 +1372,7 @@ export default function Fines() {
 
   const activeFilterCount = useMemo(() => {
     let count = 0;
+    if (yearFilter !== 'All Years') count += 1;
     if (statusFilter !== 'ALL') count += 1;
     if (sanctionFilter !== 'ALL') count += 1;
     if (pledgeFilter !== 'ALL') count += 1;
@@ -965,6 +1380,7 @@ export default function Fines() {
     if (searchQuery.trim()) count += 1;
     return count;
   }, [
+    yearFilter,
     statusFilter,
     sanctionFilter,
     pledgeFilter,
@@ -974,6 +1390,7 @@ export default function Fines() {
   ]);
 
   const handleResetFilters = () => {
+    setYearFilter('All Years');
     setStatusFilter('ALL');
     setSanctionFilter('ALL');
     setPledgeFilter('ALL');
@@ -1046,12 +1463,14 @@ export default function Fines() {
   ]);
 
   const openEditStudentStatus = (st, idx = 0) => {
-    const summary = evaluateStudent(st);
+    if (!hasActiveAcademicYear) return;
+    const summary = st?._summary || evaluateStudent(st);
     if (summary.effectiveStatus === SETTLEMENT_STATUSES.NO_FINES) return;
 
+    setSelectedRowDetail(null);
     setEditingStudent({
       ...st,
-      _rowKey: getStudentIdentityKey(st, idx),
+      _rowKey: st?._rowKey || getStudentIdentityKey(st, idx),
       _summary: summary,
     });
     setEditingStatus(summary.effectiveStatus);
@@ -1071,7 +1490,7 @@ export default function Fines() {
 
   const handleSaveStudentStatusModal = async (e) => {
     e.preventDefault();
-    if (!editingStudent) return;
+    if (!editingStudent || !hasActiveAcademicYear) return;
 
     const summary = editingStudent._summary || evaluateStudent(editingStudent);
     const nextStatus = normalizeSettlementStatus(
@@ -1084,9 +1503,9 @@ export default function Fines() {
       Number(editingStudent.numericStudentId) > 0
         ? Number(editingStudent.numericStudentId)
         : Number.isInteger(Number(editingStudent?.student_id)) &&
-          Number(editingStudent.student_id) > 0
-        ? Number(editingStudent.student_id)
-        : null;
+            Number(editingStudent.student_id) > 0
+          ? Number(editingStudent.student_id)
+          : null;
 
     const dwccId = String(
       editingStudent?.dwcc_id_number || editingStudent?.idNumber || ''
@@ -1125,13 +1544,13 @@ export default function Fines() {
     );
 
     try {
-      const targetSY = normalizeSchoolYear(schoolYear || officerAssignedSY);
+      const targetSY = normalizeSchoolYear(displayedSY);
       await callProxy('updateStudentFineSettlement', {
-        departmentId: profile?.department_id,
+        departmentId,
         studentId: numericId ?? undefined,
         dwccIdNumber: dwccId || undefined,
         schoolYear: targetSY,
-        semester: normalizeSemester(semester),
+        semester: normalizeSemesterLabel(semester),
         settlementStatus: nextStatus,
         inKindSubmitted: cleanInKind,
         serviceHoursCompleted: cleanHours,
@@ -1158,14 +1577,15 @@ export default function Fines() {
   };
 
   const handleToggleVisibility = async () => {
+    if (!hasActiveAcademicYear) return;
     const nextVal = !studentVisibility;
     setStudentVisibility(nextVal);
     try {
-      const targetSY = normalizeSchoolYear(schoolYear || officerAssignedSY);
+      const targetSY = normalizeSchoolYear(displayedSY);
       await callProxy('updateStudentFinesVisibility', {
-        departmentId: profile?.department_id,
+        departmentId,
         schoolYear: targetSY,
-        semester: normalizeSemester(semester),
+        semester: normalizeSemesterLabel(semester),
         isVisibleToStudents: nextVal,
       });
     } catch {
@@ -1175,6 +1595,7 @@ export default function Fines() {
 
   const handleAddInKindOption = (e) => {
     e.preventDefault();
+    if (!hasActiveAcademicYear) return;
     const trimmed = String(newInKindItem || '').trim();
     if (!trimmed) return;
     setInKindOptions((prev) =>
@@ -1184,12 +1605,14 @@ export default function Fines() {
   };
 
   const handleRemoveInKindOption = (indexToRemove) => {
+    if (!hasActiveAcademicYear) return;
     setInKindOptions((prev) =>
       asArray(prev).filter((_, idx) => idx !== indexToRemove)
     );
   };
 
   const handleToggleBracketChoice = (bracketId, choice) => {
+    if (!hasActiveAcademicYear) return;
     setBrackets((prev) =>
       asArray(prev).map((x) => {
         if (x.id !== bracketId) return x;
@@ -1213,21 +1636,22 @@ export default function Fines() {
   };
 
   const handleSaveEquivalentConfig = async () => {
+    if (!hasActiveAcademicYear) return;
     setSavingConfig(true);
     setNotice('');
     setErrorMsg('');
     try {
-      const targetSY = normalizeSchoolYear(schoolYear || officerAssignedSY);
+      const targetSY = normalizeSchoolYear(displayedSY);
       const normalizedBracketsPayload = safeBrackets.map((br, idx) => {
         const cleanSanction = formatSanctionCombination(br.sanctionType);
         const computedRate =
           Number(br.ratePerPoint ?? 0) > 0
             ? Number(br.ratePerPoint)
             : Number(br.maxAmount ?? 0) > 0
-            ? Number((Number(br.maxAmount) / 100).toFixed(2))
-            : Number(br.minAmount ?? 0) > 0
-            ? Number((Number(br.minAmount) / 100).toFixed(2))
-            : 0;
+              ? Number((Number(br.maxAmount) / 100).toFixed(2))
+              : Number(br.minAmount ?? 0) > 0
+                ? Number((Number(br.minAmount) / 100).toFixed(2))
+                : 0;
 
         return {
           ...br,
@@ -1247,9 +1671,9 @@ export default function Fines() {
       });
 
       await callProxy('saveSemesterFineConfig', {
-        departmentId: profile?.department_id,
+        departmentId,
         schoolYear: targetSY,
-        semester: normalizeSemester(semester),
+        semester: normalizeSemesterLabel(semester),
         departmentalEventPoints: Number(semesterPoints.Departmental || 0),
         institutionalEventPoints: Number(semesterPoints.Institutional || 0),
         isVisibleToStudents: studentVisibility,
@@ -1270,8 +1694,10 @@ export default function Fines() {
 
   // Build shared tabular report dataset for both CSV and PDF exports
   const buildReportDataset = useCallback(() => {
-    const syLabel = schoolYear ? formatDisplaySY(schoolYear) : 'All Academic Years';
-    const semLabel = semester || 'All Semesters';
+    const syLabel = displayedSY
+      ? formatDisplaySY(displayedSY)
+      : 'No Academic Year';
+    const semLabel = semester || '1st Semester';
     const generatedAt = new Date().toLocaleString('en-US', {
       year: 'numeric',
       month: 'short',
@@ -1490,14 +1916,14 @@ export default function Fines() {
           typeof st?.in_kind_submitted === 'string' && st.in_kind_submitted
             ? st.in_kind_submitted
             : st?.inKindSubmitted
-            ? 'Submitted'
-            : '—';
+              ? 'Submitted'
+              : '—';
 
         const pledgeLabel = !evSummary.requiresPledge
           ? 'Not Required'
           : st?.pledgeSubmitted
-          ? 'Submitted'
-          : 'Pending';
+            ? 'Submitted'
+            : 'Pending';
 
         const settlementCols = exportIncludeSettlementNotes
           ? [
@@ -1561,7 +1987,7 @@ export default function Fines() {
       totalRow,
     };
   }, [
-    schoolYear,
+    displayedSY,
     semester,
     exportScope,
     yearFilter,
@@ -1614,7 +2040,7 @@ export default function Fines() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     const scopeSlug = exportScope.toLowerCase().replace(/_/g, '-');
-    const termSlug = normalizeSchoolYear(schoolYear) || 'all-terms';
+    const termSlug = normalizeSchoolYear(displayedSY) || 'all-terms';
     link.href = url;
     link.download = `fines-report-${scopeSlug}-${termSlug}.csv`;
     link.click();
@@ -1843,33 +2269,27 @@ export default function Fines() {
   const headerSelectors = (
     <div className="flex items-center gap-5 rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] px-3.5 py-1.5">
       <div>
-        <label
-          htmlFor="fines-sy-select"
-          className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
+        <span className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none">
+          ACADEMIC YEAR
+        </span>
+        <div
+          id="fines-sy-display"
+          className="text-xs font-bold text-gray-900 mt-1 pr-2 flex items-center gap-1.5"
         >
-          Academic Year
-        </label>
-        <select
-          id="fines-sy-select"
-          value={normalizeSchoolYear(schoolYear)}
-          onChange={(e) => {
-            userSelectedSYRef.current = true;
-            setSchoolYear(normalizeSchoolYear(e.target.value));
-          }}
-          disabled={Boolean(officerAssignedSY)}
-          className={`text-xs font-bold text-gray-900 bg-transparent focus:outline-none mt-1 pr-2 ${
-            officerAssignedSY
-              ? 'cursor-not-allowed opacity-90'
-              : 'cursor-pointer'
-          }`}
-        >
-          {!officerAssignedSY && <option value="">All Academic Years</option>}
-          {safeYearOptions.map((sy) => (
-            <option key={sy} value={sy}>
-              {formatDisplaySY(sy)}
-            </option>
-          ))}
-        </select>
+          <span>
+            {displayedSY ? formatDisplaySY(displayedSY) : 'No Academic Year'}
+          </span>
+          {displayedSY &&
+            (isDisplayedSYActive ? (
+              <span className="text-[10px] font-semibold text-[#1D4B2C]">
+                (Active)
+              </span>
+            ) : (
+              <span className="text-[10px] font-semibold text-amber-700">
+                (Inactive · View Only)
+              </span>
+            ))}
+        </div>
       </div>
 
       <div className="h-6 w-px bg-[#C6DFCF]" />
@@ -1879,19 +2299,19 @@ export default function Fines() {
           htmlFor="fines-sem-select"
           className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
         >
-          Semester
+          SEMESTER
         </label>
         <select
           id="fines-sem-select"
           value={semester}
           onChange={(e) => {
             userSelectedSemRef.current = true;
-            setSemester(normalizeSemester(e.target.value));
+            setSemester(normalizeSemesterLabel(e.target.value));
           }}
           className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
         >
-          <option value="">All Semesters</option>
-          {safeSemesterOptions.map((sem) => (
+          {hasActiveAcademicYear && <option value="">All Semesters</option>}
+          {availableViewSemesters.map((sem) => (
             <option key={sem} value={sem}>
               {sem}
             </option>
@@ -1919,6 +2339,25 @@ export default function Fines() {
             <span>Back to Student Attendance &amp; Fines Ledger</span>
           </button>
 
+          {!hasActiveAcademicYear && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800 font-medium flex items-center gap-2">
+              <Lock className="w-4 h-4 shrink-0 text-amber-700" />
+              <span>
+                No active academic year found. Viewing fines for{' '}
+                <strong>
+                  {displayedSY
+                    ? formatDisplaySY(displayedSY)
+                    : 'this academic year'}
+                </strong>{' '}
+                (
+                {isSecondSemesterPresent
+                  ? '1st Semester & 2nd Semester'
+                  : '1st Semester only'}
+                ) in read-only mode.
+              </span>
+            </div>
+          )}
+
           {/* Header */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-2xl border border-[#DCE8E0] bg-white p-5 sm:p-6 shadow-2xs">
             <div>
@@ -1938,12 +2377,14 @@ export default function Fines() {
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
+                disabled={!hasActiveAcademicYear}
                 onClick={() => {
+                  if (!hasActiveAcademicYear) return;
                   setBrackets([]);
                   setSemesterPoints({ Departmental: 0, Institutional: 0 });
                   setInKindOptions([]);
                 }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-xs font-semibold text-gray-700 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-xs font-semibold text-gray-700 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 <span>Clear All</span>
@@ -1951,8 +2392,8 @@ export default function Fines() {
               <button
                 type="button"
                 onClick={handleSaveEquivalentConfig}
-                disabled={savingConfig}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                disabled={savingConfig || !hasActiveAcademicYear}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
               >
                 <Save className="w-3.5 h-3.5" />
                 <span>{savingConfig ? 'Saving...' : 'Save Settings'}</span>
@@ -1971,8 +2412,8 @@ export default function Fines() {
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-gray-100 pb-3">
               <div>
                 <h2 className="text-sm font-bold text-gray-900">
-                  1. Semester Point Allocation ({semester || 'All Semesters'} ·{' '}
-                  {schoolYear ? formatDisplaySY(schoolYear) : 'All Years'})
+                  1. Semester Point Allocation ({semester || '1st Semester'} ·{' '}
+                  {displayedSY ? formatDisplaySY(displayedSY) : 'No Academic Year'})
                 </h2>
                 <p className="text-xs text-gray-500">
                   Department-Only maps to Departmental points; Campus-Wide maps
@@ -1986,8 +2427,12 @@ export default function Fines() {
                 </span>
                 <button
                   type="button"
-                  onClick={() => setStudentVisibility((v) => !v)}
-                  className={`w-10 h-5 rounded-full transition-colors p-0.5 cursor-pointer ${
+                  disabled={!hasActiveAcademicYear}
+                  onClick={() => {
+                    if (!hasActiveAcademicYear) return;
+                    setStudentVisibility((v) => !v);
+                  }}
+                  className={`w-10 h-5 rounded-full transition-colors p-0.5 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${
                     studentVisibility ? 'bg-[#1D4B2C]' : 'bg-gray-300'
                   }`}
                   aria-label="Toggle student fines visibility"
@@ -2019,6 +2464,7 @@ export default function Fines() {
                     type="number"
                     min={0}
                     step="0.5"
+                    disabled={!hasActiveAcademicYear}
                     value={semesterPoints.Departmental}
                     onChange={(e) =>
                       setSemesterPoints((p) => ({
@@ -2026,7 +2472,7 @@ export default function Fines() {
                         Departmental: Number(e.target.value),
                       }))
                     }
-                    className="w-20 px-2.5 py-1.5 rounded-lg border border-gray-200 bg-white text-xs font-bold text-right"
+                    className="w-20 px-2.5 py-1.5 rounded-lg border border-gray-200 bg-white text-xs font-bold text-right disabled:opacity-60"
                   />
                   <span className="text-xs font-semibold text-gray-500">
                     pts
@@ -2048,6 +2494,7 @@ export default function Fines() {
                     type="number"
                     min={0}
                     step="0.5"
+                    disabled={!hasActiveAcademicYear}
                     value={semesterPoints.Institutional}
                     onChange={(e) =>
                       setSemesterPoints((p) => ({
@@ -2055,7 +2502,7 @@ export default function Fines() {
                         Institutional: Number(e.target.value),
                       }))
                     }
-                    className="w-20 px-2.5 py-1.5 rounded-lg border border-gray-200 bg-white text-xs font-bold text-right"
+                    className="w-20 px-2.5 py-1.5 rounded-lg border border-gray-200 bg-white text-xs font-bold text-right disabled:opacity-60"
                   />
                   <span className="text-xs font-semibold text-gray-500">
                     pts
@@ -2094,6 +2541,7 @@ export default function Fines() {
                       <input
                         type="number"
                         min={0}
+                        disabled={!hasActiveAcademicYear}
                         value={br.minAmount ?? 0}
                         onChange={(e) =>
                           setBrackets((prev) =>
@@ -2104,7 +2552,7 @@ export default function Fines() {
                             )
                           )
                         }
-                        className="w-full px-2.5 py-1.5 rounded-lg border border-gray-200 bg-[#FAFDFB] font-bold text-right"
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-gray-200 bg-[#FAFDFB] font-bold text-right disabled:opacity-60"
                       />
                     </div>
                     <div>
@@ -2114,6 +2562,7 @@ export default function Fines() {
                       <input
                         type="number"
                         min={0}
+                        disabled={!hasActiveAcademicYear}
                         value={br.maxAmount ?? 0}
                         onChange={(e) =>
                           setBrackets((prev) =>
@@ -2124,13 +2573,14 @@ export default function Fines() {
                             )
                           )
                         }
-                        className="w-full px-2.5 py-1.5 rounded-lg border border-gray-200 bg-[#FAFDFB] font-bold text-right"
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-gray-200 bg-[#FAFDFB] font-bold text-right disabled:opacity-60"
                       />
                     </div>
                   </div>
 
                   <textarea
                     rows={2}
+                    disabled={!hasActiveAcademicYear}
                     value={br.description || ''}
                     onChange={(e) =>
                       setBrackets((prev) =>
@@ -2142,7 +2592,7 @@ export default function Fines() {
                       )
                     }
                     placeholder="Sanction guidelines shown to officers and students..."
-                    className="w-full rounded-xl border border-gray-200 bg-[#FAFDFB] p-2.5 text-xs text-gray-700 focus:outline-none focus:border-[#1D4B2C]"
+                    className="w-full rounded-xl border border-gray-200 bg-[#FAFDFB] p-2.5 text-xs text-gray-700 focus:outline-none focus:border-[#1D4B2C] disabled:opacity-60"
                   />
                 </div>
               ))}
@@ -2164,7 +2614,9 @@ export default function Fines() {
                 </div>
                 <button
                   type="button"
-                  onClick={() =>
+                  disabled={!hasActiveAcademicYear}
+                  onClick={() => {
+                    if (!hasActiveAcademicYear) return;
                     setBrackets((prev) => [
                       ...asArray(prev),
                       {
@@ -2180,9 +2632,9 @@ export default function Fines() {
                         requiresPledge: false,
                         description: '',
                       },
-                    ])
-                  }
-                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] text-xs font-semibold cursor-pointer"
+                    ]);
+                  }}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   <span>Add Bracket</span>
@@ -2191,8 +2643,7 @@ export default function Fines() {
 
               {safeBrackets.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-gray-200 bg-[#FAFDFB] p-6 text-center text-xs text-gray-500">
-                  No sanction brackets configured for this term yet. Click{' '}
-                  <strong>Add Bracket</strong> to create one.
+                  No sanction brackets configured for this term yet.
                 </div>
               ) : (
                 <div className="space-y-2.5">
@@ -2219,6 +2670,7 @@ export default function Fines() {
                               type="number"
                               min={0}
                               max={100}
+                              disabled={!hasActiveAcademicYear}
                               value={br.minPct ?? 0}
                               onChange={(e) =>
                                 setBrackets((prev) =>
@@ -2229,13 +2681,14 @@ export default function Fines() {
                                   )
                                 )
                               }
-                              className="w-14 px-2 py-1 rounded-lg border border-gray-200 bg-white text-center font-bold"
+                              className="w-14 px-2 py-1 rounded-lg border border-gray-200 bg-white text-center font-bold disabled:opacity-60"
                             />
                             <span>% –</span>
                             <input
                               type="number"
                               min={0}
                               max={100}
+                              disabled={!hasActiveAcademicYear}
                               value={br.maxPct ?? 0}
                               onChange={(e) =>
                                 setBrackets((prev) =>
@@ -2246,13 +2699,14 @@ export default function Fines() {
                                   )
                                 )
                               }
-                              className="w-14 px-2 py-1 rounded-lg border border-gray-200 bg-white text-center font-bold"
+                              className="w-14 px-2 py-1 rounded-lg border border-gray-200 bg-white text-center font-bold disabled:opacity-60"
                             />
                             <span>%</span>
                           </div>
 
                           <input
                             type="text"
+                            disabled={!hasActiveAcademicYear}
                             value={br.sanctionType ?? ''}
                             onChange={(e) => {
                               const nextText = e.target.value;
@@ -2291,17 +2745,18 @@ export default function Fines() {
                               );
                             }}
                             placeholder="e.g. Monetary + Community Service + Pledge"
-                            className="flex-1 min-w-[210px] px-3 py-1.5 rounded-xl border border-gray-200 bg-white font-semibold text-gray-800 focus:outline-none focus:border-[#1D4B2C]"
+                            className="flex-1 min-w-[210px] px-3 py-1.5 rounded-xl border border-gray-200 bg-white font-semibold text-gray-800 focus:outline-none focus:border-[#1D4B2C] disabled:opacity-60"
                           />
 
                           <button
                             type="button"
+                            disabled={!hasActiveAcademicYear}
                             onClick={() =>
                               setBrackets((prev) =>
                                 safeFilter(prev, (x) => x.id !== br.id)
                               )
                             }
-                            className="p-1.5 rounded-lg border border-gray-200 bg-white text-gray-500 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                            className="p-1.5 rounded-lg border border-gray-200 bg-white text-gray-500 hover:text-red-600 hover:bg-red-50 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                             aria-label="Remove bracket"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -2319,10 +2774,11 @@ export default function Fines() {
                                 <button
                                   key={choice}
                                   type="button"
+                                  disabled={!hasActiveAcademicYear}
                                   onClick={() =>
                                     handleToggleBracketChoice(br.id, choice)
                                   }
-                                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer ${
                                     active
                                       ? 'bg-[#1D4B2C] text-white border-[#1D4B2C]'
                                       : 'bg-white text-gray-700 border-gray-200 hover:bg-[#F2F7F4]'
@@ -2341,6 +2797,7 @@ export default function Fines() {
                                 <input
                                   type="number"
                                   min={0}
+                                  disabled={!hasActiveAcademicYear}
                                   value={br.serviceHours ?? 0}
                                   onChange={(e) =>
                                     setBrackets((prev) =>
@@ -2356,7 +2813,7 @@ export default function Fines() {
                                       )
                                     )
                                   }
-                                  className="w-14 px-2 py-1 rounded-lg border border-gray-200 bg-white text-center font-bold"
+                                  className="w-14 px-2 py-1 rounded-lg border border-gray-200 bg-white text-center font-bold disabled:opacity-60"
                                 />
                                 <span className="text-[11px] text-gray-500">
                                   hrs
@@ -2368,6 +2825,7 @@ export default function Fines() {
                               <input
                                 type="number"
                                 min={0}
+                                disabled={!hasActiveAcademicYear}
                                 value={br.writtenPages ?? 0}
                                 onChange={(e) =>
                                   setBrackets((prev) =>
@@ -2381,7 +2839,7 @@ export default function Fines() {
                                     )
                                   )
                                 }
-                                className="w-14 px-2 py-1 rounded-lg border border-gray-200 bg-white text-center font-bold"
+                                className="w-14 px-2 py-1 rounded-lg border border-gray-200 bg-white text-center font-bold disabled:opacity-60"
                               />
                               <span className="text-[11px] text-gray-500">
                                 pages
@@ -2391,6 +2849,7 @@ export default function Fines() {
                             <label className="inline-flex items-center gap-1 px-2 py-1 rounded bg-purple-50 text-purple-800 border border-purple-200 text-[10px] font-semibold cursor-pointer">
                               <input
                                 type="checkbox"
+                                disabled={!hasActiveAcademicYear}
                                 checked={includesPledge}
                                 onChange={(e) =>
                                   setBrackets((prev) =>
@@ -2437,14 +2896,16 @@ export default function Fines() {
               >
                 <input
                   type="text"
+                  disabled={!hasActiveAcademicYear}
                   value={newInKindItem}
                   onChange={(e) => setNewInKindItem(e.target.value)}
                   placeholder="Enter approved item..."
-                  className="flex-1 px-3 py-2 rounded-xl border border-gray-200 bg-[#FAFDFB] text-xs text-gray-800 focus:outline-none focus:bg-white focus:border-[#1D4B2C]"
+                  className="flex-1 px-3 py-2 rounded-xl border border-gray-200 bg-[#FAFDFB] text-xs text-gray-800 focus:outline-none focus:bg-white focus:border-[#1D4B2C] disabled:opacity-60"
                 />
                 <button
                   type="submit"
-                  className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold cursor-pointer"
+                  disabled={!hasActiveAcademicYear}
+                  className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   <span>Add</span>
@@ -2465,8 +2926,9 @@ export default function Fines() {
                       <span className="truncate font-medium">{item}</span>
                       <button
                         type="button"
+                        disabled={!hasActiveAcademicYear}
                         onClick={() => handleRemoveInKindOption(idx)}
-                        className="p-1 rounded text-gray-400 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                        className="p-1 rounded text-gray-400 hover:text-red-600 hover:bg-red-50 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                         aria-label={`Remove ${item}`}
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -2505,10 +2967,34 @@ export default function Fines() {
                 className="inline-flex items-center justify-center gap-2 px-4 py-3 rounded-2xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold shadow-2xs transition-colors cursor-pointer"
               >
                 <SlidersHorizontal className="w-4 h-4" />
-                <span>Fines Settings &amp; Brackets</span>
+                <span>
+                  {hasActiveAcademicYear
+                    ? 'Fines Settings & Brackets'
+                    : 'View Fines Settings & Brackets'}
+                </span>
               </button>
             </div>
           </div>
+
+          {!hasActiveAcademicYear && termsLoaded && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800 font-medium flex items-center gap-2">
+              <Lock className="w-4 h-4 shrink-0 text-amber-700" />
+              <span>
+                No active academic year is currently set. You can only view
+                fines for{' '}
+                <strong>
+                  {displayedSY
+                    ? formatDisplaySY(displayedSY)
+                    : 'your assigned academic year'}
+                </strong>{' '}
+                (
+                {isSecondSemesterPresent
+                  ? '1st Semester and 2nd Semester'
+                  : '1st Semester only'}
+                ). Settlement edits are disabled.
+              </span>
+            </div>
+          )}
 
           {notice && (
             <div className="rounded-xl border border-[#C6DFCF] bg-[#F2F7F4] px-4 py-3 text-xs text-[#1D4B2C] font-medium">
@@ -2537,8 +3023,9 @@ export default function Fines() {
             <div className="flex items-center gap-2.5 shrink-0">
               <button
                 type="button"
+                disabled={!hasActiveAcademicYear}
                 onClick={handleToggleVisibility}
-                className={`w-10 h-5 rounded-full transition-colors p-0.5 cursor-pointer ${
+                className={`w-10 h-5 rounded-full transition-colors p-0.5 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${
                   studentVisibility ? 'bg-[#1D4B2C]' : 'bg-gray-300'
                 }`}
                 aria-label="Toggle student fines visibility"
@@ -2620,7 +3107,7 @@ export default function Fines() {
             {/* Cohort Segmented Bar + Search */}
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pt-3 border-t border-gray-100">
               <div className="inline-flex items-center p-1 rounded-xl bg-[#F2F7F4] border border-[#DCE8E0] flex-wrap gap-1">
-                {YEAR_LEVEL_TABS.map((tab) => {
+                {YEAR_FILTER_OPTIONS.map((tab) => {
                   const active = yearFilter === tab.label;
                   return (
                     <button
@@ -2774,13 +3261,18 @@ export default function Fines() {
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <h2 className="text-base font-bold text-gray-900">
-                  {yearFilter} Masterlist Ledger
+                  {isAllYearsSelected
+                    ? 'All Year Levels Masterlist Ledger'
+                    : `${yearFilter} Masterlist Ledger`}
                 </h2>
                 <p className="text-xs text-gray-500">
                   Showing {visibleStudents.length} of {students.length} total
-                  department students · Required Cohort Points:{' '}
+                  department students · Click any row for full details · Required
+                  Cohort Points:{' '}
                   <strong className="text-gray-800">
-                    {activeYearRequiredPoints} pts
+                    {isAllYearsSelected
+                      ? 'Varies by year level'
+                      : `${activeYearRequiredPoints} pts`}
                   </strong>
                 </p>
               </div>
@@ -2814,7 +3306,9 @@ export default function Fines() {
                       </th>
                     ))}
                     <th className="py-3 px-3 text-center">
-                      Total Points ({activeYearRequiredPoints})
+                      {isAllYearsSelected
+                        ? 'Total Points'
+                        : `Total Points (${activeYearRequiredPoints})`}
                     </th>
                     <th className="py-3 px-3 text-center">Percentage</th>
                     <th className="py-3 px-3">Fines Equivalent &amp; Sanction</th>
@@ -2852,15 +3346,24 @@ export default function Fines() {
                       const statusText = summary.effectiveStatus;
                       const isNoFines =
                         statusText === SETTLEMENT_STATUSES.NO_FINES;
+                      const isActionDisabled =
+                        isNoFines || !hasActiveAcademicYear;
 
                       return (
                         <tr
                           key={studentKey}
-                          className={
-                            idx % 2 === 1
-                              ? 'bg-[#FAFDFB]/70 hover:bg-[#F2F7F4]/70'
-                              : 'bg-white hover:bg-[#F2F7F4]/70'
+                          onClick={() =>
+                            setSelectedRowDetail({
+                              ...st,
+                              _rowKey: studentKey,
+                              _summary: summary,
+                            })
                           }
+                          className={`cursor-pointer transition-colors ${
+                            idx % 2 === 1
+                              ? 'bg-[#FAFDFB]/70 hover:bg-[#F2F7F4]'
+                              : 'bg-white hover:bg-[#F2F7F4]'
+                          }`}
                         >
                           <td className="py-3 px-3 text-gray-500 font-mono">
                             {idNum}
@@ -2887,6 +3390,12 @@ export default function Fines() {
                           ))}
                           <td className="py-3 px-3 text-center font-bold text-gray-900 tabular-nums">
                             {summary.missedPoints}
+                            {isAllYearsSelected && (
+                              <span className="text-[10px] font-normal text-gray-400">
+                                {' '}
+                                / {summary.totalRequiredPoints}
+                              </span>
+                            )}
                           </td>
                           <td className="py-3 px-3 text-center">
                             <span
@@ -2946,20 +3455,32 @@ export default function Fines() {
                               <span>{statusText}</span>
                             </span>
                           </td>
-                          <td className="py-3 px-3 text-center">
+                          <td
+                            className="py-3 px-3 text-center"
+                            onClick={(e) => e.stopPropagation()}
+                          >
                             <button
                               type="button"
-                              disabled={isNoFines}
+                              disabled={isActionDisabled}
+                              title={
+                                !hasActiveAcademicYear
+                                  ? 'Disabled because there is no active academic year'
+                                  : isNoFines
+                                    ? 'Student has no fines'
+                                    : 'Update fine settlement status'
+                              }
                               onClick={() => openEditStudentStatus(st, idx)}
                               className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold transition-colors ${
-                                isNoFines
+                                isActionDisabled
                                   ? 'border-gray-100 bg-gray-50 text-gray-400 cursor-not-allowed opacity-60'
                                   : 'border-gray-200 bg-white hover:bg-[#F2F7F4] hover:border-[#1D4B2C] text-gray-800 cursor-pointer'
                               }`}
                             >
                               <Edit3
                                 className={`w-3 h-3 ${
-                                  isNoFines ? 'text-gray-400' : 'text-[#1D4B2C]'
+                                  isActionDisabled
+                                    ? 'text-gray-400'
+                                    : 'text-[#1D4B2C]'
                                 }`}
                               />
                               <span>Update Status</span>
@@ -2981,11 +3502,237 @@ export default function Fines() {
               </span>
               <span>
                 Academic Term:{' '}
-                {schoolYear ? formatDisplaySY(schoolYear) : 'All Years'} ·{' '}
-                {semester || 'All Semesters'}
+                {displayedSY
+                  ? formatDisplaySY(displayedSY)
+                  : 'No Academic Year'}{' '}
+                · {semester || '1st Semester'}
               </span>
             </div>
           </section>
+        </div>
+      )}
+
+      {/* Row Click Pop-Up Detail Modal */}
+      {selectedRowDetail && (
+        <div
+          onClick={() => setSelectedRowDetail(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="student-row-detail-title"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-xl rounded-2xl border border-[#DCE8E0] bg-white p-5 sm:p-6 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto"
+          >
+            {(() => {
+              const detailSummary =
+                selectedRowDetail._summary || evaluateStudent(selectedRowDetail);
+              const detailId =
+                selectedRowDetail?.dwcc_id_number ||
+                selectedRowDetail?.idNumber ||
+                '—';
+              const detailName =
+                selectedRowDetail?.full_name ||
+                selectedRowDetail?.name ||
+                selectedRowDetail?.fullname ||
+                'Student';
+              const detailYearLabel = normalizeYearLevelLabel(selectedRowDetail);
+              const detailStatus = detailSummary.effectiveStatus;
+              const detailInKind =
+                typeof selectedRowDetail?.in_kind_submitted === 'string' &&
+                selectedRowDetail.in_kind_submitted
+                  ? selectedRowDetail.in_kind_submitted
+                  : selectedRowDetail?.inKindSubmitted
+                    ? 'Submitted'
+                    : '—';
+              const detailServiceHrs = Number(
+                selectedRowDetail?.serviceHoursCompleted ?? 0
+              );
+              const detailPledgeLabel = !detailSummary.requiresPledge
+                ? 'Not Required'
+                : selectedRowDetail?.pledgeSubmitted
+                  ? 'Submitted'
+                  : 'Pending';
+              const canEditFromModal =
+                hasActiveAcademicYear &&
+                detailStatus !== SETTLEMENT_STATUSES.NO_FINES;
+
+              return (
+                <>
+                  <div className="flex items-start justify-between gap-3 border-b border-gray-100 pb-3.5">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="inline-flex items-center rounded-full border border-[#C6DFCF] bg-[#E1EFE6]/70 px-2.5 py-0.5 text-[11px] font-semibold text-[#1D4B2C]">
+                          {detailYearLabel}
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${getStatusPillClass(
+                            detailStatus
+                          )}`}
+                        >
+                          {detailStatus === SETTLEMENT_STATUSES.SETTLED && (
+                            <CheckCircle2 className="w-3 h-3" />
+                          )}
+                          <span>{detailStatus}</span>
+                        </span>
+                      </div>
+                      <h2
+                        id="student-row-detail-title"
+                        className="text-lg font-bold text-gray-900 mt-1.5"
+                      >
+                        {detailName}
+                      </h2>
+                      <p className="text-xs text-gray-500 mt-0.5">
+                        ID: <span className="font-mono">{detailId}</span>
+                        {selectedRowDetail?.course_and_year
+                          ? ` · ${selectedRowDetail.course_and_year}`
+                          : ''}
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setSelectedRowDetail(null)}
+                      aria-label="Close student detail modal"
+                      className="p-1.5 rounded-lg text-gray-400 hover:bg-gray-100 hover:text-gray-700 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  {/* Points & Sanction Summary */}
+                  <div className="grid grid-cols-3 gap-2.5 rounded-xl border border-[#DCE8E0] bg-[#F2F7F4]/75 p-3.5 text-xs">
+                    <div>
+                      <span className="block text-[10px] font-bold uppercase tracking-wider text-gray-500">
+                        Missed / Max Pts
+                      </span>
+                      <p className="mt-1 text-sm font-bold text-gray-900 tabular-nums">
+                        {detailSummary.missedPoints} /{' '}
+                        {detailSummary.totalRequiredPoints} pts
+                      </p>
+                    </div>
+
+                    <div>
+                      <span className="block text-[10px] font-bold uppercase tracking-wider text-gray-500">
+                        Absence Rate
+                      </span>
+                      <p className="mt-1">
+                        <span
+                          className={`inline-block px-2 py-0.5 rounded text-xs font-bold ${getPctBadgeClass(
+                            detailSummary.pct
+                          )}`}
+                        >
+                          {detailSummary.pct}%
+                        </span>
+                      </p>
+                    </div>
+
+                    <div>
+                      <span className="block text-[10px] font-bold uppercase tracking-wider text-gray-500">
+                        Monetary Equivalent
+                      </span>
+                      <p className="mt-1 text-sm font-bold text-gray-900 tabular-nums">
+                        ₱{Number(detailSummary.fineAmount || 0).toLocaleString()}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Sanction & Settlement Details */}
+                  <div className="rounded-xl border border-gray-200/80 bg-[#FAFDFB] p-4 space-y-3 text-xs">
+                    <div>
+                      <span className="block text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                        Sanction &amp; Requirements
+                      </span>
+                      <p className="mt-1 font-semibold text-gray-900">
+                        {detailSummary.sanctionType || 'None'}
+                      </p>
+                      <p className="mt-0.5 text-gray-600">
+                        {detailSummary.sanctionDetails || 'No Fine'}
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2.5 border-t border-gray-200/70">
+                      <div>
+                        <span className="block text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                          Service Hours
+                        </span>
+                        <p className="mt-0.5 font-semibold text-gray-800 tabular-nums">
+                          {detailServiceHrs} hrs
+                        </p>
+                      </div>
+                      <div>
+                        <span className="block text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                          In-Kind Submitted
+                        </span>
+                        <p className="mt-0.5 font-semibold text-gray-800">
+                          {detailInKind}
+                        </p>
+                      </div>
+                      <div>
+                        <span className="block text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                          Pledge Status
+                        </span>
+                        <p className="mt-0.5 font-semibold text-gray-800">
+                          {detailPledgeLabel}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Event Breakdown */}
+                  {asArray(detailSummary.cells).length > 0 && (
+                    <div className="space-y-2 text-xs">
+                      <span className="block text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                        Completed Event Breakdown ({detailSummary.cells.length})
+                      </span>
+                      <div className="divide-y divide-gray-100 rounded-xl border border-gray-200/80 bg-white max-h-44 overflow-y-auto">
+                        {asArray(detailSummary.cells).map((cell) => (
+                          <div
+                            key={cell.eventId}
+                            className="flex items-center justify-between gap-3 px-3.5 py-2"
+                          >
+                            <span className="font-medium text-gray-800 truncate">
+                              {cell.title || cell.eventId}
+                            </span>
+                            <span
+                              className={`text-[11px] font-semibold shrink-0 ${
+                                cell.isMissed
+                                  ? 'text-red-700 font-bold'
+                                  : 'text-gray-500'
+                              }`}
+                            >
+                              {cell.text}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-end gap-2 pt-2 border-t border-gray-100">
+                    {canEditFromModal && (
+                      <button
+                        type="button"
+                        onClick={() => openEditStudentStatus(selectedRowDetail)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold cursor-pointer"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                        <span>Update Status</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setSelectedRowDetail(null)}
+                      className="px-3.5 py-2 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-xs font-semibold text-gray-700 cursor-pointer"
+                    >
+                      Close
+                    </button>
+                  </div>
+                </>
+              );
+            })()}
+          </div>
         </div>
       )}
 
@@ -3003,8 +3750,10 @@ export default function Fines() {
                 </h2>
                 <p className="text-xs text-gray-500 mt-0.5">
                   {departmentName} ·{' '}
-                  {schoolYear ? formatDisplaySY(schoolYear) : 'All Years'} ·{' '}
-                  {semester || 'All Semesters'}
+                  {displayedSY
+                    ? formatDisplaySY(displayedSY)
+                    : 'No Academic Year'}{' '}
+                  · {semester || '1st Semester'}
                 </p>
               </div>
               <button
@@ -3187,7 +3936,7 @@ export default function Fines() {
       )}
 
       {/* Row Action Status Editor Modal */}
-      {editingStudent && (
+      {editingStudent && hasActiveAcademicYear && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
           <div className="w-full max-w-md rounded-2xl border border-[#DCE8E0] bg-white p-5 sm:p-6 shadow-xl space-y-4">
             <div className="flex items-start justify-between gap-3 border-b border-gray-100 pb-3">

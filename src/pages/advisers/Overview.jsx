@@ -31,13 +31,15 @@ export const ADVISER_NAV_ITEMS = [
   { label: 'Reports', to: '/adviser/reports', icon: BarChart3 },
 ];
 
-const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
-const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
 const DEFAULT_SEMESTER_OPTIONS = ['1st Semester', '2nd Semester'];
+
+function isSummerSemester(sem) {
+  return String(sem || '').trim().toLowerCase().includes('summer');
+}
 
 function sanitizeSemester(sem) {
   const clean = String(sem || '').trim();
-  if (!clean) return '';
+  if (!clean || isSummerSemester(clean)) return '';
   const lower = clean.toLowerCase();
   if (lower === '1st' || lower === '1st sem' || lower === '1st semester') {
     return '1st Semester';
@@ -46,6 +48,84 @@ function sanitizeSemester(sem) {
     return '2nd Semester';
   }
   return clean;
+}
+
+export function normalizeSchoolYear(sy) {
+  return String(sy || '')
+    .replace(/\s*[–—-]\s*/g, '-')
+    .replace(/\s+/g, '')
+    .trim();
+}
+
+export function formatDisplaySchoolYear(sy) {
+  const clean = normalizeSchoolYear(sy);
+  const match = clean.match(/^(\d{4})-(\d{4})$/);
+  return match ? `${match[1]} – ${match[2]}` : clean || 'All School Years';
+}
+
+function compareAcademicYearsDesc(a, b) {
+  return String(b || '').localeCompare(String(a || ''), undefined, {
+    numeric: true,
+  });
+}
+
+function extractAcademicYearRowsFromDatabase(sourceObj = {}) {
+  if (!sourceObj || typeof sourceObj !== 'object') return [];
+  const rawRows = Array.isArray(sourceObj.academic_years)
+    ? sourceObj.academic_years
+    : Array.isArray(sourceObj.academicYears)
+      ? sourceObj.academicYears
+      : [];
+
+  return rawRows.filter(
+    (row) => row && typeof row === 'object' && Boolean(row.school_year)
+  );
+}
+
+function getNumericAcademicYearId(row) {
+  if (!row || typeof row !== 'object') return null;
+  const num = Number(row.academic_year_id);
+  return Number.isFinite(num) ? num : null;
+}
+
+function sortAcademicYearRowsByInsertionOrder(rows = []) {
+  return [...rows].sort((a, b) => {
+    const idA = getNumericAcademicYearId(a);
+    const idB = getNumericAcademicYearId(b);
+    if (idA !== null && idB !== null && idA !== idB) {
+      return idA - idB;
+    }
+    const createdA = a?.created_at ? new Date(a.created_at).getTime() : 0;
+    const createdB = b?.created_at ? new Date(b.created_at).getTime() : 0;
+    return createdA - createdB;
+  });
+}
+
+function getLastAcademicYearRow(rows = []) {
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  const ordered = sortAcademicYearRowsByInsertionOrder(rows);
+  return ordered[ordered.length - 1] || null;
+}
+
+function extractSchoolYearsFromRows(rows = []) {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  const years = rows
+    .map((row) => normalizeSchoolYear(row?.school_year || ''))
+    .filter(Boolean);
+
+  return Array.from(new Set(years)).sort(compareAcademicYearsDesc);
+}
+
+function pickLastAcademicYearAndSemester(rows = []) {
+  const lastRow = getLastAcademicYearRow(rows);
+  if (!lastRow) {
+    return { schoolYear: '', semester: '' };
+  }
+
+  return {
+    schoolYear: normalizeSchoolYear(lastRow.school_year || ''),
+    semester: sanitizeSemester(lastRow.active_semester || ''),
+  };
 }
 
 const EXCLUDED_EVENT_STATUSES = new Set([
@@ -118,18 +198,6 @@ function resolveEventDateValue(ev) {
   );
 }
 
-export function normalizeSchoolYear(sy) {
-  return String(sy || '')
-    .replace(/\s*[–—-]\s*/g, '-')
-    .trim();
-}
-
-export function formatDisplaySchoolYear(sy) {
-  const clean = normalizeSchoolYear(sy);
-  const match = clean.match(/^(\d{4})-(\d{4})$/);
-  return match ? `${match[1]} – ${match[2]}` : clean || 'All School Years';
-}
-
 function parseDateSafe(value) {
   if (!value) return null;
   const str = String(value).trim();
@@ -154,10 +222,23 @@ function getSchoolYearFromDate(dateInput) {
   return month >= 8 ? `${year}-${year + 1}` : `${year - 1}-${year}`;
 }
 
-function matchesTermFilter(item, targetSY, targetSemester) {
-  if (!item || typeof item !== 'object') return true;
+function resolveSemesterFromDate(dateInput) {
+  const d = parseDateSafe(dateInput);
+  if (!d) return '';
+  const month = d.getMonth() + 1;
+  if (month >= 8 && month <= 12) return '1st Semester';
+  if (month >= 1 && month <= 5) return '2nd Semester';
+  return '';
+}
 
-  if (targetSY) {
+function matchesTermFilter(item, targetSY, targetSemester) {
+  if (!item || typeof item !== 'object') return false;
+  if (isSummerSemester(item.semester ?? item.term)) return false;
+
+  const cleanTargetSY = normalizeSchoolYear(targetSY);
+  const cleanTargetSem = sanitizeSemester(targetSemester);
+
+  if (cleanTargetSY) {
     const explicitSY = normalizeSchoolYear(
       item.school_year ?? item.schoolYear ?? item.academic_year ?? ''
     );
@@ -167,87 +248,30 @@ function matchesTermFilter(item, targetSY, targetSemester) {
       item.created_at ||
       '';
     const derivedSY = explicitSY || getSchoolYearFromDate(dateRef);
-    if (derivedSY && derivedSY !== targetSY) {
+    if (!derivedSY || derivedSY !== cleanTargetSY) {
       return false;
     }
   }
 
-  if (targetSemester) {
+  if (cleanTargetSem) {
     const explicitSem = sanitizeSemester(
       item.semester ?? item.term ?? item.active_semester ?? ''
     );
+    const dateRef =
+      resolveEventDateValue(item) ||
+      item.logged_at ||
+      item.created_at ||
+      '';
+    const derivedSem = explicitSem || resolveSemesterFromDate(dateRef);
     if (
-      explicitSem &&
-      explicitSem.toLowerCase() !== targetSemester.toLowerCase()
+      !derivedSem ||
+      derivedSem.toLowerCase() !== cleanTargetSem.toLowerCase()
     ) {
       return false;
     }
   }
 
   return true;
-}
-
-function readSharedSchoolYears() {
-  try {
-    const years = new Set();
-    const rawList = localStorage.getItem(SHARED_SY_STORAGE_KEY);
-    if (rawList) {
-      const parsed = JSON.parse(rawList);
-      if (Array.isArray(parsed)) {
-        parsed.forEach((y) => {
-          const norm = normalizeSchoolYear(y);
-          if (norm) years.add(norm);
-        });
-      }
-    }
-    const activeSY = normalizeSchoolYear(
-      localStorage.getItem(SHARED_ACTIVE_SY_KEY) || ''
-    );
-    if (activeSY) years.add(activeSY);
-
-    return Array.from(years).sort((a, b) =>
-      b.localeCompare(a, undefined, { numeric: true })
-    );
-  } catch {
-    return [];
-  }
-}
-
-export function resolveAcademicTerm(
-  activeAcademicTerm,
-  fallbackYear = '',
-  fallbackSemester = ''
-) {
-  if (!activeAcademicTerm) {
-    return {
-      schoolYear: normalizeSchoolYear(fallbackYear),
-      semester: sanitizeSemester(fallbackSemester),
-    };
-  }
-
-  if (typeof activeAcademicTerm === 'string') {
-    const parts = activeAcademicTerm.split('·').map((s) => s.trim());
-    return {
-      schoolYear: normalizeSchoolYear(parts[0] || fallbackYear),
-      semester: sanitizeSemester(parts[1] || fallbackSemester),
-    };
-  }
-
-  const rawYear =
-    activeAcademicTerm.school_year ??
-    activeAcademicTerm.schoolYear ??
-    activeAcademicTerm.year ??
-    fallbackYear;
-
-  const rawSemester =
-    activeAcademicTerm.semester ??
-    activeAcademicTerm.term ??
-    fallbackSemester;
-
-  return {
-    schoolYear: normalizeSchoolYear(rawYear),
-    semester: sanitizeSemester(rawSemester),
-  };
 }
 
 function formatDateBadge(dateInput) {
@@ -332,11 +356,9 @@ function formatAuditEntry(raw, index = 0) {
   };
 }
 
-export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) {
+export default function Overview() {
   const authContext = useAuth();
   const profile = authContext?.profile || null;
-  const effectiveAcademicTerm =
-    propAcademicTerm ?? authContext?.activeAcademicTerm ?? null;
 
   const navigate = useNavigate();
 
@@ -347,30 +369,31 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
 
   const userSelectedSYRef = useRef(false);
   const userSelectedSemRef = useRef(false);
+  const lastAcademicYearAppliedRef = useRef(false);
 
-  const [availableSchoolYears, setAvailableSchoolYears] = useState(() =>
-    readSharedSchoolYears()
-  );
+  const [availableSchoolYears, setAvailableSchoolYears] = useState([]);
+  const [semesterBySchoolYear, setSemesterBySchoolYear] = useState({});
   const [availableSemesters, setAvailableSemesters] = useState(
     DEFAULT_SEMESTER_OPTIONS
   );
   const [termsLoaded, setTermsLoaded] = useState(false);
   const [notifRefreshKey] = useState(0);
 
-  const initialTerm = useMemo(
-    () => resolveAcademicTerm(effectiveAcademicTerm, '', ''),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    []
+  const [schoolYear, setSchoolYear] = useState('');
+  const [semester, setSemester] = useState('');
+
+  const handleSchoolYearFilterChange = useCallback(
+    (nextVal) => {
+      userSelectedSYRef.current = true;
+      const cleanSY = normalizeSchoolYear(nextVal);
+      setSchoolYear(cleanSY);
+
+      if (!userSelectedSemRef.current && cleanSY && semesterBySchoolYear[cleanSY]) {
+        setSemester(semesterBySchoolYear[cleanSY]);
+      }
+    },
+    [semesterBySchoolYear]
   );
-
-  const [schoolYear, setSchoolYear] = useState(initialTerm.schoolYear);
-  const [semester, setSemester] = useState(initialTerm.semester);
-
-  const handleSchoolYearFilterChange = useCallback((nextVal) => {
-    userSelectedSYRef.current = true;
-    const cleanSY = normalizeSchoolYear(nextVal);
-    setSchoolYear(cleanSY);
-  }, []);
 
   const handleSemesterFilterChange = useCallback((nextVal) => {
     userSelectedSemRef.current = true;
@@ -381,75 +404,74 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
   useEffect(() => {
     let active = true;
 
-    async function loadAcademicTerms() {
+    async function loadAcademicYearsFromTable() {
       try {
         const res = await callProxy('getAcademicTerms', {
           departmentId,
+          table: 'academic_years',
+          sourceTable: 'academic_years',
         });
         const termData = res?.data || res || {};
-        const years = Array.isArray(termData.schoolYears)
-          ? termData.schoolYears.map(normalizeSchoolYear).filter(Boolean)
-          : [];
-        const sems = Array.isArray(termData.semesters)
-          ? termData.semesters.map(sanitizeSemester).filter(Boolean)
-          : [];
+        const ayRows = extractAcademicYearRowsFromDatabase(termData);
+        const yearsFromTable = extractSchoolYearsFromRows(ayRows);
+        const lastTerm = pickLastAcademicYearAndSemester(ayRows);
+
+        const semMap = {};
+        const semsFromTable = [];
+        sortAcademicYearRowsByInsertionOrder(ayRows).forEach((row) => {
+          const sy = normalizeSchoolYear(row?.school_year || '');
+          const sem = sanitizeSemester(row?.active_semester || '');
+          if (sy && sem) {
+            semMap[sy] = sem;
+          }
+          if (sem && !semsFromTable.includes(sem)) {
+            semsFromTable.push(sem);
+          }
+        });
 
         if (!active) return;
 
-        setAvailableSchoolYears((prev) =>
-          Array.from(
-            new Set([...years, ...prev, ...readSharedSchoolYears()])
-          ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
-        );
-        if (sems.length > 0) {
+        setAvailableSchoolYears(yearsFromTable);
+        setSemesterBySchoolYear(semMap);
+        if (semsFromTable.length > 0 || lastTerm.semester) {
           setAvailableSemesters(
-            Array.from(new Set([...DEFAULT_SEMESTER_OPTIONS, ...sems]))
+            Array.from(
+              new Set([
+                ...DEFAULT_SEMESTER_OPTIONS,
+                ...(lastTerm.semester ? [lastTerm.semester] : []),
+                ...semsFromTable,
+              ])
+            )
           );
         }
 
-        if (!userSelectedSYRef.current) {
-          const nextSY = normalizeSchoolYear(
-            termData.activeSchoolYear || years[0] || ''
-          );
-          if (nextSY) {
-            setSchoolYear((prev) => prev || nextSY);
+        if (!lastAcademicYearAppliedRef.current) {
+          lastAcademicYearAppliedRef.current = true;
+          if (!userSelectedSYRef.current) {
+            setSchoolYear(lastTerm.schoolYear);
           }
-        }
-
-        if (!userSelectedSemRef.current) {
-          const nextSem = sanitizeSemester(termData.activeSemester);
-          if (nextSem) {
-            setSemester((prev) => prev || nextSem);
+          if (!userSelectedSemRef.current) {
+            setSemester(lastTerm.semester);
           }
         }
       } catch {
         if (!active) return;
-        setAvailableSchoolYears((prev) =>
-          Array.from(new Set([...prev, ...readSharedSchoolYears()])).sort(
-            (a, b) => b.localeCompare(a, undefined, { numeric: true })
-          )
-        );
+        setAvailableSchoolYears([]);
+        if (!lastAcademicYearAppliedRef.current) {
+          lastAcademicYearAppliedRef.current = true;
+          if (!userSelectedSYRef.current) setSchoolYear('');
+          if (!userSelectedSemRef.current) setSemester('');
+        }
       } finally {
         if (active) setTermsLoaded(true);
       }
     }
 
-    loadAcademicTerms();
+    loadAcademicYearsFromTable();
     return () => {
       active = false;
     };
   }, [departmentId]);
-
-  useEffect(() => {
-    if (!effectiveAcademicTerm) return;
-    const resolved = resolveAcademicTerm(effectiveAcademicTerm, '', '');
-    if (!userSelectedSYRef.current && resolved.schoolYear) {
-      setSchoolYear(resolved.schoolYear);
-    }
-    if (!userSelectedSemRef.current && resolved.semester) {
-      setSemester(resolved.semester);
-    }
-  }, [effectiveAcademicTerm]);
 
   const semesterOptions = useMemo(() => {
     const base =
@@ -488,12 +510,13 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
       }
 
       try {
+        const cleanSem = sanitizeSemester(semester);
         const data = await callProxy('getAdviserOverviewData', {
           department_id: departmentId || undefined,
           departmentId: departmentId || undefined,
           school_year: normalizedSchoolYear || undefined,
           schoolYear: normalizedSchoolYear || undefined,
-          semester: semester || undefined,
+          semester: cleanSem || undefined,
         });
         if (seq !== fetchSeqRef.current) return;
 
@@ -501,37 +524,29 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
         setOverviewData(payload);
         setLastUpdatedAt(new Date());
 
-        if (
-          Array.isArray(payload?.availableSchoolYears) &&
-          payload.availableSchoolYears.length > 0
-        ) {
-          setAvailableSchoolYears((prev) =>
-            Array.from(
-              new Set([
-                ...prev,
-                ...payload.availableSchoolYears
-                  .map(normalizeSchoolYear)
-                  .filter(Boolean),
-              ])
-            ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
-          );
-        }
+        const payloadAyRows = extractAcademicYearRowsFromDatabase(payload);
+        if (payloadAyRows.length > 0) {
+          const yearsFromPayload = extractSchoolYearsFromRows(payloadAyRows);
+          setAvailableSchoolYears(yearsFromPayload);
 
-        if (
-          Array.isArray(payload?.availableSemesters) &&
-          payload.availableSemesters.length > 0
-        ) {
-          setAvailableSemesters((prev) =>
-            Array.from(
-              new Set([
-                ...DEFAULT_SEMESTER_OPTIONS,
-                ...prev.map(sanitizeSemester).filter(Boolean),
-                ...payload.availableSemesters
-                  .map(sanitizeSemester)
-                  .filter(Boolean),
-              ])
-            )
-          );
+          const semMap = {};
+          sortAcademicYearRowsByInsertionOrder(payloadAyRows).forEach((row) => {
+            const sy = normalizeSchoolYear(row?.school_year || '');
+            const sem = sanitizeSemester(row?.active_semester || '');
+            if (sy && sem) semMap[sy] = sem;
+          });
+          setSemesterBySchoolYear((prev) => ({ ...prev, ...semMap }));
+
+          if (!lastAcademicYearAppliedRef.current) {
+            const lastTerm = pickLastAcademicYearAndSemester(payloadAyRows);
+            lastAcademicYearAppliedRef.current = true;
+            if (!userSelectedSYRef.current) {
+              setSchoolYear(lastTerm.schoolYear);
+            }
+            if (!userSelectedSemRef.current) {
+              setSemester(lastTerm.semester);
+            }
+          }
         }
 
         hasLoadedOnceRef.current = true;
@@ -675,7 +690,7 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
   );
 
   const displaySchoolYearLabel = formatDisplaySchoolYear(normalizedSchoolYear);
-  const displaySemesterLabel = semester || 'All Semesters';
+  const displaySemesterLabel = sanitizeSemester(semester) || 'All Semesters';
   const activeTermLabel = `${displaySchoolYearLabel} · ${displaySemesterLabel}`;
 
   const syncedTimestampText = useMemo(() => {
@@ -706,7 +721,7 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
               onChange={(e) => handleSchoolYearFilterChange(e.target.value)}
               className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
             >
-              <option value="">All School Years</option>
+              <option value="">All Academic Years</option>
               {availableSchoolYears.map((yr) => {
                 const norm = normalizeSchoolYear(yr);
                 return (
@@ -729,7 +744,7 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
             </label>
             <select
               id="adviser-semester"
-              value={semester}
+              value={sanitizeSemester(semester)}
               onChange={(e) => handleSemesterFilterChange(e.target.value)}
               className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
             >
@@ -745,7 +760,6 @@ export default function Overview({ activeAcademicTerm: propAcademicTerm } = {}) 
       </div>
     ),
     [
-      departmentName,
       normalizedSchoolYear,
       handleSchoolYearFilterChange,
       availableSchoolYears,

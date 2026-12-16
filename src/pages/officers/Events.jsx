@@ -23,24 +23,10 @@ import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 import { OFFICER_NAV_ITEMS } from './Overview';
 
-const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
-const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
-const DEFAULT_SEMESTERS = ['1st Semester', '2nd Semester'];
 const MIN_FACILITY_MINUTES = 7 * 60; // 07:00
 const MAX_FACILITY_MINUTES = 22 * 60; // 22:00
 
-const PENDING_STATUSES = new Set([
-    'pending',
-    'pending queue',
-    'pending review',
-    'pending proposal',
-    'unpublished',
-]);
-
-const CANCELLED_STATUSES = new Set([
-    'cancelled',
-    'canceled',
-]);
+const CANCELLED_STATUSES = new Set(['cancelled', 'canceled']);
 
 const REJECTED_STATUSES = new Set([
     'rejected',
@@ -158,85 +144,45 @@ function formatDisplaySY(sy = '') {
     return clean.includes('-') ? clean.replace('-', ' – ') : clean;
 }
 
-function readSharedSchoolYears() {
-    try {
-        const years = new Set();
-        const rawList = localStorage.getItem(SHARED_SY_STORAGE_KEY);
-        if (rawList) {
-            const parsed = JSON.parse(rawList);
-            if (Array.isArray(parsed)) {
-                parsed.forEach((y) => {
-                    const norm = normalizeSchoolYear(y);
-                    if (norm) years.add(norm);
-                });
-            }
-        }
-        const activeSY = normalizeSchoolYear(
-            localStorage.getItem(SHARED_ACTIVE_SY_KEY) || ''
-        );
-        if (activeSY) years.add(activeSY);
-
-        return Array.from(years).sort((a, b) =>
-            b.localeCompare(a, undefined, { numeric: true })
-        );
-    } catch {
-        return [];
-    }
+function getNumericAcademicYearId(row) {
+    if (!row || typeof row !== 'object') return -Infinity;
+    const rawId = row.academic_year_id ?? row.id ?? row.academicYearId;
+    const num = Number(rawId);
+    return Number.isFinite(num) ? num : -Infinity;
 }
 
-function getSchoolYearFromDate(dateStr) {
-    if (!dateStr) return '';
-    const match = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
-    if (match) {
-        const year = Number(match[1]);
-        const month = Number(match[2]);
-        return month >= 8 ? `${year}-${year + 1}` : `${year - 1}-${year}`;
-    }
-    const dt = new Date(dateStr);
-    if (Number.isNaN(dt.getTime())) return '';
-    const year = dt.getFullYear();
-    const month = dt.getMonth() + 1;
-    return month >= 8 ? `${year}-${year + 1}` : `${year - 1}-${year}`;
-}
+function pickLastAcademicYearRow(rawRows = []) {
+    if (!Array.isArray(rawRows) || rawRows.length === 0) return null;
+    const objectRows = rawRows.filter((row) => row && typeof row === 'object');
+    if (objectRows.length === 0) return null;
 
-function resolveAssignedOfficerSchoolYear(profile) {
-    if (!profile || typeof profile !== 'object') return '';
-
-    const explicitSY = normalizeSchoolYear(
-        profile.school_year ??
-            profile.schoolYear ??
-            profile.academic_year ??
-            profile.assigned_school_year ??
-            profile.officer_school_year ??
-            profile.term_school_year ??
-            ''
+    const hasNumericIds = objectRows.some(
+        (row) => getNumericAcademicYearId(row) !== -Infinity
     );
-    if (explicitSY) return explicitSY;
 
-    return getSchoolYearFromDate(profile.created_at || '');
+    if (hasNumericIds) {
+        return objectRows.reduce((best, current) =>
+            getNumericAcademicYearId(current) >= getNumericAcademicYearId(best)
+                ? current
+                : best
+        );
+    }
+
+    return objectRows[objectRows.length - 1];
 }
 
-function resolveSemesterFromRecord(rowSem, dateStr) {
-    const explicit = normalizeSemester(rowSem);
-    if (explicit) return explicit;
-
-    if (!dateStr) return '';
-    const match = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
-    const month = match
-        ? Number(match[2])
-        : (() => {
-              const dt = new Date(dateStr);
-              return Number.isNaN(dt.getTime()) ? 0 : dt.getMonth() + 1;
-          })();
-
-    if (month >= 8 && month <= 12) return '1st Semester';
-    if (month >= 1 && month <= 5) return '2nd Semester';
-    if (month >= 6 && month <= 7) return 'Summer';
-    return '';
+function extractAcademicYearRows(source = {}) {
+    if (!source || typeof source !== 'object') return [];
+    const list = Array.isArray(source.academicYears)
+        ? source.academicYears
+        : Array.isArray(source.academic_years)
+            ? source.academic_years
+            : [];
+    return list.filter((row) => row && typeof row === 'object');
 }
 
 function formatDateShort(dateStr) {
-    if (!dateStr) return 'Date TBA';
+    if (!dateStr) return '—';
     const clean = String(dateStr).trim();
     const match = clean.match(/^(\d{4})-(\d{2})-(\d{2})/);
     const dt = match
@@ -251,7 +197,7 @@ function formatDateShort(dateStr) {
 }
 
 function formatDeadlineDisplay(val) {
-    if (!val) return 'Not set';
+    if (!val) return '—';
     const str = String(val).trim();
     const dateOnlyMatch = str.match(/^(\d{4})-(\d{2})-(\d{2})$/);
     if (dateOnlyMatch) {
@@ -357,7 +303,7 @@ function hasApprovedFacilityForPublish(ev, clearances = []) {
 }
 
 function formatTimeRange(start, end) {
-    if (!start || !end) return 'Schedule TBA';
+    if (!start || !end) return '—';
     const fmt = (t) => {
         const [h, m] = String(t).split(':');
         const hour = Number(h);
@@ -383,12 +329,13 @@ function formatFeeBadge(ev) {
     };
 }
 
-function extractRejectionReason(ev, logs = []) {
+function extractRejectionReason(ev, primaryFc = null, logs = []) {
     const direct =
+        primaryFc?.remarks ??
+        ev?.remarks ??
         ev?.rejection_reason ??
         ev?.admin_rejection_reason ??
         ev?.rejectionReason ??
-        ev?.remarks ??
         '';
     if (String(direct).trim()) {
         return String(direct).trim();
@@ -400,6 +347,7 @@ function extractRejectionReason(ev, logs = []) {
             text.startsWith(`EVENT_REJECTED|${ev?.event_id}|`) ||
             text.startsWith(`EVENT_PROPOSAL_REJECTED|${ev?.event_id}|`) ||
             text.startsWith(`ADMIN_OFFICE_EVENT_REJECTED|${ev?.event_id}|`) ||
+            text.startsWith(`FACILITY_CLEARANCE_REJECTED|${ev?.event_id}|`) ||
             text.startsWith(`ADVISER_EVENT_REJECTED|${ev?.event_id}|`)
         );
     });
@@ -410,7 +358,7 @@ function extractRejectionReason(ev, logs = []) {
         if (reasonText) return reasonText;
     }
 
-    return 'Reason required by Admin Office (no reason text recorded).';
+    return '';
 }
 
 function extractCancellationReason(ev, logs = []) {
@@ -433,52 +381,44 @@ function extractCancellationReason(ev, logs = []) {
     return '';
 }
 
+// Strictly aligned with public.events.event_status ('Unpublished', 'Published', 'Completed', 'Cancelled')
+// and public.facility_clearances.clearance_status ('Pending', 'Approved', 'Rejected', 'Superseded')
 function resolveExactDbStatus(ev, clearances = []) {
-    const rawApproval = String(ev?.approval_status ?? '').trim();
     const rawEventStatus = String(ev?.event_status ?? '').trim();
-    const approvalLower = rawApproval.toLowerCase();
     const eventStatusLower = rawEventStatus.toLowerCase();
 
-    if (
-        CANCELLED_STATUSES.has(eventStatusLower) ||
-        CANCELLED_STATUSES.has(approvalLower)
-    ) {
+    if (CANCELLED_STATUSES.has(eventStatusLower)) {
         return 'Cancelled';
     }
-    if (
-        REJECTED_STATUSES.has(approvalLower) ||
-        REJECTED_STATUSES.has(eventStatusLower)
-    ) {
-        return 'Rejected';
-    }
-    if (eventStatusLower === 'completed' || approvalLower === 'completed') {
+    if (eventStatusLower === 'completed') {
         return 'Completed';
     }
-    if (eventStatusLower === 'published' || approvalLower === 'published') {
+    if (eventStatusLower === 'published') {
         return 'Published';
     }
 
-    if (approvalLower === 'approved') {
-        const isCampus = extractModalityFromEv(ev) === 'Campus Facility';
-        if (isCampus && !hasApprovedFacilityForPublish(ev, clearances)) {
-            return 'Pending';
-        }
+    const latestClearance = getLatestActiveClearance(clearances);
+    const clearanceLower = String(latestClearance?.clearance_status || '')
+        .trim()
+        .toLowerCase();
+
+    if (REJECTED_STATUSES.has(clearanceLower)) {
+        return 'Rejected';
+    }
+
+    if (isOnlineModality(ev)) {
+        return clearanceLower === 'pending' ? 'Pending' : 'Approved';
+    }
+
+    if (clearanceLower === 'approved') {
         return 'Approved';
     }
 
-    const raw = rawApproval || rawEventStatus;
-    if (!raw) return 'Pending';
-
-    const lower = raw.toLowerCase();
-    if (PENDING_STATUSES.has(lower)) {
-        return 'Pending';
-    }
-
-    return raw;
+    return 'Pending';
 }
 
 function matchesAcademicTerm(
-    { schoolYear: rowSY, semester: rowSem, dateStr },
+    { schoolYear: rowSY, semester: rowSem },
     selectedSY,
     selectedSem
 ) {
@@ -487,19 +427,14 @@ function matchesAcademicTerm(
 
     if (!targetSY && !targetSem) return true;
 
-    const cleanRowSY =
-        normalizeSchoolYear(rowSY) || getSchoolYearFromDate(dateStr);
-    const cleanRowSem = resolveSemesterFromRecord(rowSem, dateStr);
+    const cleanRowSY = normalizeSchoolYear(rowSY);
+    const cleanRowSem = normalizeSemester(rowSem);
 
-    if (targetSY && cleanRowSY && cleanRowSY !== targetSY) {
+    if (targetSY && cleanRowSY !== targetSY) {
         return false;
     }
 
-    if (
-        targetSem &&
-        cleanRowSem &&
-        cleanRowSem.toLowerCase() !== targetSem.toLowerCase()
-    ) {
+    if (targetSem && cleanRowSem.toLowerCase() !== targetSem.toLowerCase()) {
         return false;
     }
 
@@ -512,40 +447,32 @@ export default function Events() {
     const location = useLocation();
 
     const userSelectedSemRef = useRef(false);
+    const shouldApplyLastRowDefaultRef = useRef(true);
 
-    const assignedOfficerSY = useMemo(
-        () => resolveAssignedOfficerSchoolYear(profile),
-        [profile]
-    );
-
-    // Academic term options and officer-assigned school year
-    const [schoolYear, setSchoolYear] = useState(() =>
-        resolveAssignedOfficerSchoolYear(profile)
-    );
+    // Academic term state sourced strictly from public.academic_years
+    const [lastAcademicYearRow, setLastAcademicYearRow] = useState(null);
+    const [schoolYear, setSchoolYear] = useState('');
     const [semester, setSemester] = useState('');
     const [activeAcademicYear, setActiveAcademicYear] = useState('');
     const [hasActiveAcademicYear, setHasActiveAcademicYear] = useState(false);
-    const [schoolYearOptions, setSchoolYearOptions] = useState(() =>
-        readSharedSchoolYears()
-    );
-    const [semesterOptions, setSemesterOptions] = useState(DEFAULT_SEMESTERS);
+    const [semesterOptions, setSemesterOptions] = useState([]);
     const [termsLoaded, setTermsLoaded] = useState(false);
 
-    // Events & Venues State via Proxy
+    // Events & Venues State via Proxy (public.events, public.facility_clearances, public.venues, public.event_registrations, public.attendance_logs)
     const [events, setEvents] = useState([]);
     const [venues, setVenues] = useState([]);
     const [loading, setLoading] = useState(true);
 
-    // Read-only Event Details Modal State (for non-rejected events)
+    // Read-only Event Details Modal State
     const [detailTarget, setDetailTarget] = useState(null);
 
-    // Inline Reschedule Modal State (no tab/page redirect)
+    // Inline Reschedule Modal State
     const [rescheduleTarget, setRescheduleTarget] = useState(null);
     const [rescheduleForm, setRescheduleForm] = useState({
         venueId: '',
         eventDate: '',
-        startTime: '08:00',
-        endTime: '10:00',
+        startTime: '',
+        endTime: '',
         reason: '',
     });
     const [reschedulingEventId, setReschedulingEventId] = useState(null);
@@ -563,7 +490,7 @@ export default function Events() {
     const [searchQuery, setSearchQuery] = useState('');
 
     const departmentName =
-        profile?.departments?.department_name || 'Department Workspace';
+        profile?.departments?.department_name || '';
 
     useEffect(() => {
         if (location.state?.resubmitNotice) {
@@ -571,15 +498,30 @@ export default function Events() {
         }
     }, [location.state?.resubmitNotice]);
 
-    useEffect(() => {
-        if (assignedOfficerSY) {
-            setSchoolYear(assignedOfficerSY);
-        }
-    }, [assignedOfficerSY]);
+    const lastRowSY = useMemo(
+        () =>
+            normalizeSchoolYear(
+                lastAcademicYearRow?.school_year ??
+                    lastAcademicYearRow?.schoolYear ??
+                    ''
+            ),
+        [lastAcademicYearRow]
+    );
 
-    const effectiveOfficerSY = useMemo(
-        () => normalizeSchoolYear(assignedOfficerSY || schoolYear),
-        [assignedOfficerSY, schoolYear]
+    const lastRowSemester = useMemo(
+        () =>
+            normalizeSemester(
+                lastAcademicYearRow?.active_semester ??
+                    lastAcademicYearRow?.semester ??
+                    lastAcademicYearRow?.activeSemester ??
+                    ''
+            ),
+        [lastAcademicYearRow]
+    );
+
+    const displayedSY = useMemo(
+        () => normalizeSchoolYear(schoolYear || lastRowSY),
+        [schoolYear, lastRowSY]
     );
 
     const isAcademicYearActive = useMemo(() => {
@@ -587,17 +529,86 @@ export default function Events() {
         return Boolean(hasActiveAcademicYear && cleanActiveSY);
     }, [hasActiveAcademicYear, activeAcademicYear]);
 
-    const handleSchoolYearChange = useCallback(
-        (val) => {
-            const nextSY = normalizeSchoolYear(val);
-            setSchoolYear(assignedOfficerSY || nextSY);
-            setStatusFilter('all');
-        },
-        [assignedOfficerSY]
-    );
+    const applyAcademicYearsFromDb = useCallback((termSource = {}) => {
+        const ayRows = extractAcademicYearRows(termSource);
+        const lastRow = pickLastAcademicYearRow(ayRows);
+        setLastAcademicYearRow(lastRow);
+
+        const semsFromDb = Array.from(
+            new Set(
+                ayRows
+                    .map((r) =>
+                        normalizeSemester(
+                            r?.active_semester ??
+                                r?.semester ??
+                                r?.activeSemester ??
+                                ''
+                        )
+                    )
+                    .filter(Boolean)
+            )
+        );
+        setSemesterOptions(semsFromDb);
+
+        const activeAyRow =
+            ayRows.find((r) => Boolean(r?.is_active) && !r?.closed_at) || null;
+
+        const isTermActive =
+            termSource?.termDeactivated !== true &&
+            termSource?.hasActiveTerm !== false &&
+            Boolean(
+                activeAyRow ||
+                    (lastRow && Boolean(lastRow.is_active) && !lastRow.closed_at) ||
+                    termSource?.isActive === true ||
+                    termSource?.is_active === true ||
+                    (termSource?.hasActiveTerm === true &&
+                        (termSource?.activeSchoolYear ||
+                            termSource?.active_school_year))
+            );
+
+        const resolvedActiveSY = isTermActive
+            ? normalizeSchoolYear(
+                  activeAyRow?.school_year ||
+                      (lastRow?.is_active
+                          ? lastRow?.school_year ?? lastRow?.schoolYear
+                          : '') ||
+                      termSource?.activeSchoolYear ||
+                      termSource?.active_school_year ||
+                      ''
+              )
+            : '';
+
+        const confirmedActive = Boolean(isTermActive && resolvedActiveSY);
+        setHasActiveAcademicYear(confirmedActive);
+        setActiveAcademicYear(confirmedActive ? resolvedActiveSY : '');
+
+        const resolvedLastSY = normalizeSchoolYear(
+            lastRow?.school_year ?? lastRow?.schoolYear ?? ''
+        );
+        const resolvedLastSem = normalizeSemester(
+            lastRow?.active_semester ??
+                lastRow?.semester ??
+                lastRow?.activeSemester ??
+                ''
+        );
+
+        if (resolvedLastSY) {
+            setSchoolYear(resolvedLastSY);
+        } else if (resolvedActiveSY) {
+            setSchoolYear(resolvedActiveSY);
+        }
+
+        if (shouldApplyLastRowDefaultRef.current && ayRows.length > 0) {
+            if (!userSelectedSemRef.current && resolvedLastSem) {
+                setSemester(resolvedLastSem);
+            }
+            shouldApplyLastRowDefaultRef.current = false;
+        }
+    }, []);
 
     const handleSemesterChange = useCallback((val) => {
         userSelectedSemRef.current = true;
+        shouldApplyLastRowDefaultRef.current = false;
         setSemester(normalizeSemester(val));
         setStatusFilter('all');
     }, []);
@@ -609,120 +620,18 @@ export default function Events() {
             try {
                 const res = await callProxy('getAcademicTerms', {
                     departmentId: profile?.department_id ?? 0,
+                    department_id: profile?.department_id ?? 0,
+                    includeAllAcademicYears: true,
                 });
                 const termData = res?.data || res || {};
-
-                const ayRows = Array.isArray(termData.academicYears)
-                    ? termData.academicYears
-                    : [];
-                const activeAyRow =
-                    ayRows.find(
-                        (r) => Boolean(r?.is_active) && !r?.closed_at
-                    ) || null;
-
-                const officerScopedSY = normalizeSchoolYear(
-                    assignedOfficerSY ||
-                        termData.officerSchoolYear ||
-                        termData.officer_school_year ||
-                        ''
-                );
-
-                const years = officerScopedSY
-                    ? [officerScopedSY]
-                    : Array.isArray(termData.schoolYears)
-                        ? termData.schoolYears
-                              .map(normalizeSchoolYear)
-                              .filter(Boolean)
-                        : [];
-                const sems = Array.isArray(termData.semesters)
-                    ? termData.semesters.map(normalizeSemester).filter(Boolean)
-                    : [];
-
-                const isTermActive =
-                    termData?.termDeactivated !== true &&
-                    termData?.hasActiveTerm !== false &&
-                    Boolean(
-                        activeAyRow ||
-                            termData?.isActive === true ||
-                            termData?.is_active === true ||
-                            (termData?.hasActiveTerm === true &&
-                                (termData.activeSchoolYear ||
-                                    termData.active_school_year))
-                    );
-
-                const resolvedActiveSY = isTermActive
-                    ? normalizeSchoolYear(
-                          activeAyRow?.school_year ||
-                              termData.activeSchoolYear ||
-                              termData.active_school_year ||
-                              ''
-                      )
-                    : '';
-
                 if (!active) return;
-
-                const confirmedActive = Boolean(isTermActive && resolvedActiveSY);
-                setHasActiveAcademicYear(confirmedActive);
-                setActiveAcademicYear(confirmedActive ? resolvedActiveSY : '');
-
-                if (officerScopedSY) {
-                    setSchoolYear(officerScopedSY);
-                    setSchoolYearOptions([officerScopedSY]);
-                } else {
-                    setSchoolYearOptions((prev) =>
-                        Array.from(
-                            new Set([
-                                ...(confirmedActive && resolvedActiveSY
-                                    ? [resolvedActiveSY]
-                                    : []),
-                                ...years,
-                                ...prev,
-                                ...readSharedSchoolYears(),
-                            ])
-                        ).sort((a, b) =>
-                            b.localeCompare(a, undefined, { numeric: true })
-                        )
-                    );
-                }
-
-                setSemesterOptions((prev) =>
-                    Array.from(
-                        new Set(
-                            [
-                                ...DEFAULT_SEMESTERS,
-                                ...prev.map(normalizeSemester),
-                                ...sems,
-                            ].filter(Boolean)
-                        )
-                    )
-                );
-
-                if (
-                    confirmedActive &&
-                    !userSelectedSemRef.current &&
-                    termData.activeSemester
-                ) {
-                    const nextSem = normalizeSemester(termData.activeSemester);
-                    if (nextSem) {
-                        setSemester((prev) => prev || nextSem);
-                    }
-                }
+                applyAcademicYearsFromDb(termData);
             } catch {
                 if (!active) return;
+                setLastAcademicYearRow(null);
+                setSchoolYear('');
                 setHasActiveAcademicYear(false);
                 setActiveAcademicYear('');
-                if (assignedOfficerSY) {
-                    setSchoolYear(assignedOfficerSY);
-                    setSchoolYearOptions([assignedOfficerSY]);
-                } else {
-                    setSchoolYearOptions((prev) =>
-                        Array.from(
-                            new Set([...prev, ...readSharedSchoolYears()])
-                        ).sort((a, b) =>
-                            b.localeCompare(a, undefined, { numeric: true })
-                        )
-                    );
-                }
             } finally {
                 if (active) setTermsLoaded(true);
             }
@@ -732,7 +641,7 @@ export default function Events() {
         return () => {
             active = false;
         };
-    }, [profile?.department_id, assignedOfficerSY]);
+    }, [profile?.department_id, applyAcademicYearsFromDb]);
 
     const fetchSemesterEvents = useCallback(async () => {
         if (!profile?.department_id) {
@@ -743,9 +652,7 @@ export default function Events() {
         setActionError('');
 
         try {
-            const targetSY = normalizeSchoolYear(
-                effectiveOfficerSY || schoolYear
-            );
+            const targetSY = normalizeSchoolYear(displayedSY);
             const targetSem = normalizeSemester(semester);
             const requestParams = {
                 departmentId: profile.department_id,
@@ -769,8 +676,10 @@ export default function Events() {
             setVenues(venueList);
 
             const data = payload?.data || payload || {};
-
-            if (
+            const ayRowsFromPayload = extractAcademicYearRows(data);
+            if (ayRowsFromPayload.length > 0) {
+                applyAcademicYearsFromDb(data);
+            } else if (
                 data?.hasActiveTerm === false ||
                 data?.termDeactivated === true
             ) {
@@ -784,17 +693,6 @@ export default function Events() {
                     setHasActiveAcademicYear(true);
                     setActiveAcademicYear(serverActiveSY);
                 }
-            }
-
-            const lockedSY = normalizeSchoolYear(
-                assignedOfficerSY ||
-                    data?.officerSchoolYear ||
-                    data?.officer_school_year ||
-                    ''
-            );
-            if (lockedSY) {
-                setSchoolYear(lockedSY);
-                setSchoolYearOptions([lockedSY]);
             }
 
             const deptEvents = Array.isArray(data?.events) ? data.events : [];
@@ -822,18 +720,60 @@ export default function Events() {
                     ? primaryFc.venues[0]
                     : primaryFc?.venues;
 
-                const regCount = (ev.event_registrations || []).filter((r) =>
-                    ['Registered', 'Walk-In Pre-Added'].includes(
-                        r.registration_status
+                // Strictly match rows belonging to ev.event_id from public.event_registrations
+                const hasRegArray = Array.isArray(ev.event_registrations);
+                const activeRegs = hasRegArray
+                    ? ev.event_registrations.filter(
+                          (r) =>
+                              (!r?.event_id ||
+                                  String(r.event_id) === String(ev.event_id)) &&
+                              ['Registered', 'Walk-In Pre-Added'].includes(
+                                  String(r?.registration_status || '').trim()
+                              )
+                      )
+                    : [];
+                const uniqueRegKeys = new Set(
+                    activeRegs.map((r) =>
+                        r?.student_id != null
+                            ? `stu-${r.student_id}`
+                            : `reg-${r.registration_id}`
                     )
-                ).length;
-                const attCount = (ev.attendance_logs || []).length;
+                );
+                const regCount = hasRegArray
+                    ? uniqueRegKeys.size
+                    : Number(
+                          ev?.metrics?.registered_count ??
+                              ev?.registrations_count ??
+                              0
+                      );
 
-                const resolvedEventDate =
-                    primaryFc?.event_date ||
-                    ev.proposed_event_date ||
-                    ev.event_date ||
-                    null;
+                // Strictly match rows belonging to ev.event_id from public.attendance_logs
+                const hasAttArray = Array.isArray(ev.attendance_logs);
+                const rawAtt = hasAttArray
+                    ? ev.attendance_logs.filter(
+                          (a) =>
+                              !a?.event_id ||
+                              String(a.event_id) === String(ev.event_id)
+                      )
+                    : [];
+                const uniqueAttKeys = new Set(
+                    rawAtt.map((a) =>
+                        a?.student_id != null
+                            ? `stu-${a.student_id}`
+                            : a?.dwcc_id_number
+                              ? `id-${String(a.dwcc_id_number).trim().toLowerCase()}`
+                              : `att-${a.attendance_id}`
+                    )
+                );
+                const attCount = hasAttArray
+                    ? uniqueAttKeys.size
+                    : Number(
+                          ev?.metrics?.attendance_count ??
+                              ev?.attendance_count ??
+                              0
+                      );
+
+                const resolvedEventDate = primaryFc?.event_date || null;
 
                 const anchorDate =
                     resolvedEventDate ||
@@ -855,7 +795,7 @@ export default function Events() {
                 );
                 const rejectionReason =
                     dbStatus === 'Rejected'
-                        ? extractRejectionReason(ev, allLogs)
+                        ? extractRejectionReason(ev, primaryFc, allLogs)
                         : '';
                 const cancellationReason =
                     dbStatus === 'Cancelled'
@@ -864,23 +804,23 @@ export default function Events() {
 
                 return {
                     ...ev,
-                    description: String(ev.description ?? ev.event_description ?? ''),
+                    description: String(ev.description ?? ''),
                     letter_of_intent_url: ev.letter_of_intent_url || '',
                     modality,
                     isOnline,
                     eventDate: resolvedEventDate,
-                    startTime: primaryFc?.start_time || ev.start_time || null,
-                    endTime: primaryFc?.end_time || ev.end_time || null,
+                    startTime: primaryFc?.start_time || null,
+                    endTime: primaryFc?.end_time || null,
                     venueId:
                         primaryFc?.venue_id ??
                         venueObj?.venue_id ??
-                        ev.venue_id ??
                         '',
                     venueName:
                         venueObj?.venue_name ||
-                        (isOnline ? 'Online / Virtual' : 'Campus Facility'),
+                        (isOnline ? 'Online' : '—'),
                     clearanceId: primaryFc?.clearance_id ?? null,
                     clearanceStatus: primaryFc?.clearance_status || null,
+                    clearanceRemarks: primaryFc?.remarks || '',
                     regCount,
                     attCount,
                     isPublished,
@@ -895,17 +835,21 @@ export default function Events() {
             });
 
             setEvents(mapped);
-        } catch {
+        } catch (err) {
             setEvents([]);
+            setActionError(
+                err instanceof Error
+                    ? err.message
+                    : 'Failed to load events from database.'
+            );
         } finally {
             setLoading(false);
         }
     }, [
         profile?.department_id,
-        assignedOfficerSY,
-        effectiveOfficerSY,
-        schoolYear,
+        displayedSY,
         semester,
+        applyAcademicYearsFromDb,
     ]);
 
     useEffect(() => {
@@ -913,44 +857,22 @@ export default function Events() {
         fetchSemesterEvents();
     }, [termsLoaded, fetchSemesterEvents]);
 
-    const combinedSchoolYearOptions = useMemo(() => {
-        if (effectiveOfficerSY) {
-            return [effectiveOfficerSY];
-        }
-        const derivedFromEvents = events
-            .map((ev) =>
-                normalizeSchoolYear(
-                    ev.school_year || getSchoolYearFromDate(ev.anchorDate)
-                )
-            )
-            .filter(Boolean);
-        return Array.from(
-            new Set([
-                ...schoolYearOptions.map(normalizeSchoolYear).filter(Boolean),
-                ...derivedFromEvents,
-                ...readSharedSchoolYears(),
-            ])
-        ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-    }, [effectiveOfficerSY, schoolYearOptions, events]);
-
+    // Semester dropdown options strictly derived from public.academic_years and public.events rows
     const combinedSemesterOptions = useMemo(() => {
-        const derivedFromEvents = events
-            .map((ev) => resolveSemesterFromRecord(ev.semester, ev.anchorDate))
-            .filter(Boolean);
         return Array.from(
             new Set(
                 [
-                    ...DEFAULT_SEMESTERS,
+                    ...(lastRowSemester ? [lastRowSemester] : []),
                     ...semesterOptions.map(normalizeSemester).filter(Boolean),
-                    ...derivedFromEvents,
+                    ...events
+                        .map((ev) => normalizeSemester(ev.semester))
+                        .filter(Boolean),
                 ].filter(Boolean)
             )
         );
-    }, [semesterOptions, events]);
+    }, [semesterOptions, lastRowSemester, events]);
 
-    const activeSchoolYear = normalizeSchoolYear(
-        effectiveOfficerSY || schoolYear
-    );
+    const activeSchoolYear = normalizeSchoolYear(displayedSY);
 
     const semesterScopedEvents = useMemo(
         () =>
@@ -959,7 +881,6 @@ export default function Events() {
                     {
                         schoolYear: ev.school_year,
                         semester: ev.semester,
-                        dateStr: ev.anchorDate,
                     },
                     activeSchoolYear,
                     semester
@@ -1061,18 +982,26 @@ export default function Events() {
         setDetailTarget(null);
         setRescheduleTarget(ev);
 
-        const defaultVenueId =
-            ev.venueId ||
-            availableRescheduleVenues[0]?.venue_id ||
-            '';
+        const defaultVenue =
+            availableRescheduleVenues.find(
+                (v) => Number(v?.venue_id) === Number(ev.venueId)
+            ) ||
+            availableRescheduleVenues[0] ||
+            null;
+
+        const defaultVenueId = ev.venueId || defaultVenue?.venue_id || '';
 
         setRescheduleForm({
             venueId: defaultVenueId ? String(defaultVenueId) : '',
-            eventDate: toDateInputValue(
-                ev.eventDate || ev.proposed_event_date || ev.event_date
-            ),
-            startTime: toTimeInputValue(ev.startTime) || '08:00',
-            endTime: toTimeInputValue(ev.endTime) || '10:00',
+            eventDate: toDateInputValue(ev.eventDate),
+            startTime:
+                toTimeInputValue(ev.startTime) ||
+                toTimeInputValue(defaultVenue?.operating_hours_start) ||
+                '',
+            endTime:
+                toTimeInputValue(ev.endTime) ||
+                toTimeInputValue(defaultVenue?.operating_hours_end) ||
+                '',
             reason: '',
         });
     };
@@ -1313,9 +1242,9 @@ export default function Events() {
 
     const scopeSummaryLabel = useMemo(() => {
         const syPart = activeSchoolYear
-            ? formatDisplaySY(activeSchoolYear)
-            : 'All Academic Years';
-        const semPart = semester || 'All Terms';
+            ? `SY ${formatDisplaySY(activeSchoolYear)}`
+            : 'No Academic Year';
+        const semPart = semester || 'All Semesters';
         return `${semPart} · ${syPart}`;
     }, [activeSchoolYear, semester]);
 
@@ -1323,39 +1252,26 @@ export default function Events() {
         <div className="flex items-center gap-5 rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] px-3.5 py-1.5">
             <div>
                 <label
-                    htmlFor="events-sy-select"
+                    htmlFor="events-sy-display"
                     className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
                 >
                     Academic Year
                 </label>
-                {effectiveOfficerSY ? (
-                    <div
-                        id="events-sy-select"
-                        className="text-xs font-bold text-gray-900 mt-1 pr-2 flex items-center gap-1.5"
-                    >
-                        <span>{formatDisplaySY(effectiveOfficerSY)}</span>
-                        {isAcademicYearActive &&
-                            effectiveOfficerSY === activeAcademicYear && (
-                                <span className="text-[10px] font-semibold text-[#1D4B2C]">
-                                    (Active)
-                                </span>
-                            )}
-                    </div>
-                ) : (
-                    <select
-                        id="events-sy-select"
-                        value={normalizeSchoolYear(schoolYear)}
-                        onChange={(e) => handleSchoolYearChange(e.target.value)}
-                        className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
-                    >
-                        <option value="">All Academic Years</option>
-                        {combinedSchoolYearOptions.map((sy) => (
-                            <option key={sy} value={sy}>
-                                {formatDisplaySY(sy)}
-                            </option>
-                        ))}
-                    </select>
-                )}
+                <div
+                    id="events-sy-display"
+                    className="text-xs font-bold text-gray-900 mt-1 pr-2 flex items-center gap-1.5"
+                >
+                    <span>
+                        {displayedSY ? formatDisplaySY(displayedSY) : 'No Academic Year'}
+                    </span>
+                    {isAcademicYearActive &&
+                        displayedSY &&
+                        displayedSY === normalizeSchoolYear(activeAcademicYear) && (
+                            <span className="text-[10px] font-semibold text-[#1D4B2C]">
+                                (Active)
+                            </span>
+                        )}
+                </div>
             </div>
 
             <div className="h-6 w-px bg-[#C6DFCF]" />
@@ -1373,7 +1289,7 @@ export default function Events() {
                     onChange={(e) => handleSemesterChange(e.target.value)}
                     className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
                 >
-                    <option value="">All Terms</option>
+                    <option value="">All Semesters</option>
                     {combinedSemesterOptions.map((sem) => (
                         <option key={sem} value={sem}>
                             {sem}
@@ -1408,7 +1324,7 @@ export default function Events() {
                         <div className="inline-flex items-center gap-2">
                             <span className="h-2 w-2 rounded-full bg-[#1D4B2C]" />
                             <p className="text-[11px] font-bold tracking-wider uppercase text-[#1D4B2C]">
-                                {departmentName}
+                                {departmentName || `Department #${profile?.department_id ?? '—'}`}
                             </p>
                         </div>
                         <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900 mt-1">
@@ -1682,15 +1598,15 @@ export default function Events() {
                                                     <div className="flex items-center gap-1.5 text-gray-700">
                                                         <Users className="w-3.5 h-3.5 text-[#1D4B2C]/70" />
                                                         <span className="font-bold text-gray-900">
-                                                            {ev.regCount}
+                                                            {ev.attCount} / {ev.regCount}
                                                         </span>
                                                         <span className="text-gray-400">
-                                                            / {ev.max_registration_limit || '∞'} reg
+                                                            attended / reg.
                                                         </span>
                                                     </div>
-                                                    {ev.attCount > 0 && (
-                                                        <p className="text-[11px] font-semibold text-[#1D4B2C] mt-0.5">
-                                                            {ev.attCount} checked in
+                                                    {ev.max_registration_limit != null && (
+                                                        <p className="text-[11px] text-gray-400 mt-0.5 pl-5">
+                                                            {ev.regCount} / {ev.max_registration_limit} max slots
                                                         </p>
                                                     )}
                                                 </td>
@@ -1822,7 +1738,7 @@ export default function Events() {
                 </section>
             </div>
 
-            {/* READ-ONLY EVENT DETAILS MODAL (FOR NON-REJECTED EVENTS) */}
+            {/* READ-ONLY EVENT DETAILS MODAL */}
             {detailTarget && (
                 <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-xs p-4">
                     <div className="w-full max-w-lg rounded-2xl border border-gray-200 bg-white p-6 shadow-2xl space-y-4 max-h-[88vh] overflow-y-auto">
@@ -1866,21 +1782,28 @@ export default function Events() {
                             </div>
                         )}
 
-                        {detailTarget.remarks && detailTarget.dbStatus !== 'Cancelled' && (
-                            <div className="rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] px-4 py-2.5 text-xs text-gray-700">
-                                <span className="font-semibold text-[#1D4B2C]">Remarks: </span>
-                                <span>{detailTarget.remarks}</span>
+                        {detailTarget.dbStatus === 'Rejected' && detailTarget.rejectionReason && (
+                            <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-800">
+                                <span className="font-semibold">Rejection Remarks: </span>
+                                <span>{detailTarget.rejectionReason}</span>
                             </div>
                         )}
+
+                        {detailTarget.clearanceRemarks &&
+                            detailTarget.dbStatus !== 'Cancelled' &&
+                            detailTarget.dbStatus !== 'Rejected' && (
+                                <div className="rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] px-4 py-2.5 text-xs text-gray-700">
+                                    <span className="font-semibold text-[#1D4B2C]">Facility Remarks: </span>
+                                    <span>{detailTarget.clearanceRemarks}</span>
+                                </div>
+                            )}
 
                         <div className="space-y-1">
                             <p className="text-[11px] font-semibold uppercase tracking-wider text-gray-400">
                                 Description
                             </p>
                             <p className="text-xs text-gray-700 whitespace-pre-line rounded-xl border border-gray-100 bg-[#FAFDFB] p-3">
-                                {detailTarget.description ||
-                                    detailTarget.event_description ||
-                                    'No description provided.'}
+                                {detailTarget.description || '—'}
                             </p>
                         </div>
 
@@ -1930,7 +1853,7 @@ export default function Events() {
                                     Audience Scope
                                 </dt>
                                 <dd className="font-semibold text-gray-900 mt-0.5">
-                                    {detailTarget.audience_scope || 'Not specified'}
+                                    {detailTarget.audience_scope || '—'}
                                 </dd>
                             </div>
 
@@ -1960,7 +1883,7 @@ export default function Events() {
                                         </a>
                                     ) : (
                                         <span className="text-gray-400 font-normal">
-                                            No letter of intent URL attached
+                                            —
                                         </span>
                                     )}
                                 </dd>
@@ -1968,13 +1891,12 @@ export default function Events() {
 
                             <div className="rounded-xl border border-gray-100 bg-[#FAFDFB] p-3 sm:col-span-2">
                                 <dt className="text-[11px] font-medium text-gray-400">
-                                    Participation
+                                    Participation (Attendance / Registration)
                                 </dt>
                                 <dd className="font-semibold text-gray-900 mt-0.5 tabular-nums">
-                                    {detailTarget.regCount} /{' '}
-                                    {detailTarget.max_registration_limit || '∞'} registered
-                                    {detailTarget.attCount > 0
-                                        ? ` · ${detailTarget.attCount} checked in`
+                                    {detailTarget.attCount} / {detailTarget.regCount} attended / registered
+                                    {detailTarget.max_registration_limit != null
+                                        ? ` · ${detailTarget.regCount} / ${detailTarget.max_registration_limit} max slots`
                                         : ''}
                                 </dd>
                             </div>

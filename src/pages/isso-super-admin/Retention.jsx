@@ -20,6 +20,8 @@ import {
 import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
+import { exportSystemReportPdf, ROLE_IDS } from '../../utils/ExportReportsPdf';
+import { exportSystemReportCsv } from '../../utils/ExportReportsCsv';
 
 export const ISSO_NAV_ITEMS = [
   { label: 'Overview', to: '/isso/overview', icon: LayoutGrid },
@@ -156,344 +158,16 @@ function formatCutoffDate(isoString) {
   });
 }
 
-function escapeCsvCell(value) {
-  const str =
-    value === null || value === undefined
-      ? ''
-      : String(value).replace(/\r\n|\r|\n/g, ' ');
-  if (/[",\n]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
-}
-
-function escapeHtml(value) {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function downloadCsvFile(filename, headers, rows) {
-  const csvLines = [
-    headers.map(escapeCsvCell).join(','),
-    ...rows.map((row) => row.map(escapeCsvCell).join(',')),
-  ];
-  const blob = new Blob([`\uFEFF${csvLines.join('\r\n')}`], {
-    type: 'text/csv;charset=utf-8;',
-  });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.setAttribute('download', filename);
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-function openPrintableRetentionPdf({
-  tabLabel,
-  cutoffLabel,
-  generatedBy,
-  headers,
-  rows,
-  purgeableCount,
-  restrictedCount,
-}) {
-  const printWindow = window.open('', '_blank', 'width=1100,height=800');
-  if (!printWindow) {
-    throw new Error(
-      'Pop-up blocked by browser. Please allow pop-ups to export as PDF.'
-    );
-  }
-
-  const generatedAt = new Date().toLocaleString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-
-  const theadHtml = headers
-    .map((h) => `<th>${escapeHtml(h)}</th>`)
-    .join('');
-
-  const tbodyHtml = rows
-    .map(
-      (row) =>
-        `<tr>${row
-          .map((cell) => `<td>${escapeHtml(cell)}</td>`)
-          .join('')}</tr>`
-    )
-    .join('');
-
-  const html = `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <title>ISSO 5-Year Data Retention Report — ${escapeHtml(tabLabel)}</title>
-  <style>
-    @page {
-      size: A4 landscape;
-      margin: 14mm;
-    }
-    *, *::before, *::after {
-      box-sizing: border-box;
-    }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
-      color: #111827;
-      margin: 0;
-      padding: 0;
-      font-size: 10.5px;
-      line-height: 1.4;
-    }
-    .header {
-      border-bottom: 2px solid #1D4B2C;
-      padding-bottom: 10px;
-      margin-bottom: 14px;
-      display: flex;
-      justify-content: space-between;
-      align-items: flex-end;
-      gap: 16px;
-    }
-    .eyebrow {
-      font-size: 9px;
-      font-weight: 700;
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
-      color: #1D4B2C;
-      margin: 0 0 3px 0;
-    }
-    h1 {
-      font-size: 18px;
-      margin: 0;
-      color: #111827;
-    }
-    .subtitle {
-      margin: 3px 0 0 0;
-      color: #4B5563;
-      font-size: 10.5px;
-    }
-    .meta {
-      text-align: right;
-      font-size: 9.5px;
-      color: #374151;
-    }
-    .meta div {
-      margin-bottom: 2px;
-    }
-    .summary {
-      display: flex;
-      gap: 12px;
-      margin-bottom: 12px;
-    }
-    .pill {
-      background: #F2F7F4;
-      border: 1px solid #C5D9CE;
-      border-radius: 6px;
-      padding: 6px 10px;
-      font-size: 10px;
-    }
-    .pill strong {
-      color: #1D4B2C;
-    }
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      margin-top: 4px;
-    }
-    th {
-      background: #1D4B2C;
-      color: #FFFFFF;
-      text-align: left;
-      font-size: 9px;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      padding: 7px 8px;
-      border: 1px solid #1D4B2C;
-    }
-    td {
-      padding: 6px 8px;
-      border: 1px solid #D1D5DB;
-      vertical-align: top;
-      word-break: break-word;
-    }
-    tr:nth-child(even) td {
-      background: #F9FAFB;
-    }
-    .footer {
-      margin-top: 14px;
-      padding-top: 8px;
-      border-top: 1px solid #E5E7EB;
-      font-size: 9px;
-      color: #6B7280;
-      display: flex;
-      justify-content: space-between;
-    }
-  </style>
-</head>
-<body>
-  <div class="header">
-    <div>
-      <p class="eyebrow">Divine Word College of Calapan · Information Systems &amp; Security Office</p>
-      <h1>5-Year Data Retention Archive — ${escapeHtml(tabLabel)}</h1>
-      <p class="subtitle">Retention Cutoff Date: Records dated before <strong>${escapeHtml(cutoffLabel)}</strong></p>
-    </div>
-    <div class="meta">
-      <div><strong>Generated At:</strong> ${escapeHtml(generatedAt)}</div>
-      <div><strong>Generated By:</strong> ${escapeHtml(generatedBy)}</div>
-      <div><strong>Total Exported:</strong> ${rows.length.toLocaleString()} record(s)</div>
-    </div>
-  </div>
-
-  <div class="summary">
-    <div class="pill"><strong>Eligible to Purge (&gt;5 yrs):</strong> ${purgeableCount.toLocaleString()}</div>
-    <div class="pill"><strong>Protected / Restricted:</strong> ${restrictedCount.toLocaleString()}</div>
-    <div class="pill"><strong>Compliance Standard:</strong> Data Privacy Act of 2012 (RA 10173)</div>
-  </div>
-
-  <table>
-    <thead>
-      <tr>${theadHtml}</tr>
-    </thead>
-    <tbody>
-      ${tbodyHtml}
-    </tbody>
-  </table>
-
-  <div class="footer">
-    <span>OmnEvent DWCC · Institutional Governance &amp; Retention Report</span>
-    <span>Confidential — For Authorized ISSO Audit Use Only</span>
-  </div>
-
-  <script>
-    window.onload = function () {
-      setTimeout(function () {
-        window.focus();
-        window.print();
-      }, 250);
-    };
-  </script>
-</body>
-</html>`;
-
-  printWindow.document.open();
-  printWindow.document.write(html);
-  printWindow.document.close();
-}
-
-async function exportRetentionPdf({
-  filename,
-  tabLabel,
-  cutoffLabel,
-  generatedBy,
-  headers,
-  rows,
-  purgeableCount,
-  restrictedCount,
-}) {
-  try {
-    const [{ jsPDF }, { default: autoTable }] = await Promise.all([
-      import('jspdf'),
-      import('jspdf-autotable'),
-    ]);
-
-    const doc = new jsPDF({
-      orientation: 'landscape',
-      unit: 'pt',
-      format: 'a4',
-    });
-
-    const generatedAt = new Date().toLocaleString('en-US', {
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-
-    doc.setFontSize(8.5);
-    doc.setTextColor(29, 75, 44);
-    doc.text(
-      'DIVINE WORD COLLEGE OF CALAPAN · INFORMATION SYSTEMS & SECURITY OFFICE',
-      40,
-      34
-    );
-
-    doc.setFontSize(15);
-    doc.setTextColor(17, 24, 39);
-    doc.text(`5-Year Data Retention Archive — ${tabLabel}`, 40, 54);
-
-    doc.setFontSize(9.5);
-    doc.setTextColor(75, 85, 99);
-    doc.text(
-      `Cutoff Date: Before ${cutoffLabel}   |   Generated: ${generatedAt}   |   By: ${generatedBy}`,
-      40,
-      70
-    );
-    doc.text(
-      `Exported: ${rows.length.toLocaleString()} record(s)   |   Eligible to Purge (>5 yrs): ${purgeableCount.toLocaleString()}   |   Protected/Restricted: ${restrictedCount.toLocaleString()}`,
-      40,
-      84
-    );
-
-    autoTable(doc, {
-      startY: 96,
-      head: [headers],
-      body: rows.map((r) => r.map((c) => (c == null ? '' : String(c)))),
-      styles: {
-        fontSize: 8,
-        cellPadding: 5,
-        textColor: [17, 24, 39],
-        overflow: 'linebreak',
-      },
-      headStyles: {
-        fillColor: [29, 75, 44],
-        textColor: [255, 255, 255],
-        fontStyle: 'bold',
-      },
-      alternateRowStyles: {
-        fillColor: [249, 250, 251],
-      },
-      margin: { left: 40, right: 40, bottom: 32 },
-      didDrawPage: (data) => {
-        const pageCount = doc.internal.getNumberOfPages();
-        const pageHeight = doc.internal.pageSize.getHeight();
-        doc.setFontSize(8);
-        doc.setTextColor(107, 114, 128);
-        doc.text(
-          'OmnEvent DWCC · Data Privacy Act of 2012 (RA 10173) — Confidential',
-          40,
-          pageHeight - 16
-        );
-        doc.text(
-          `Page ${data.pageNumber} of ${pageCount}`,
-          doc.internal.pageSize.getWidth() - 40,
-          pageHeight - 16,
-          { align: 'right' }
-        );
-      },
-    });
-
-    doc.save(filename);
-    return { mode: 'download' };
-  } catch {
-    openPrintableRetentionPdf({
-      tabLabel,
-      cutoffLabel,
-      generatedBy,
-      headers,
-      rows,
-      purgeableCount,
-      restrictedCount,
-    });
-    return { mode: 'print' };
-  }
+function parseDateInputBound(dateStr, endOfDay = false) {
+  if (!dateStr) return null;
+  const parts = dateStr.split('-').map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return null;
+  const [year, month, day] = parts;
+  const d = endOfDay
+    ? new Date(year, month - 1, day, 23, 59, 59, 999)
+    : new Date(year, month - 1, day, 0, 0, 0, 0);
+  const time = d.getTime();
+  return Number.isNaN(time) ? null : time;
 }
 
 // Evaluates whether a >5-year-old record is restricted from purge due to active account,
@@ -620,6 +294,8 @@ export default function Retention() {
 
   const [categoryFilter, setCategoryFilter] = useState('ALL');
   const [restrictionFilter, setRestrictionFilter] = useState('ALL');
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
 
   const [loading, setLoading] = useState(true);
@@ -788,6 +464,9 @@ export default function Retention() {
   }, [currentRecords]);
 
   const filteredRecords = useMemo(() => {
+    const startMs = parseDateInputBound(startDate, false);
+    const endMs = parseDateInputBound(endDate, true);
+
     return currentRecords.filter((rec) => {
       if (categoryFilter !== 'ALL' && rec.category !== categoryFilter) {
         return false;
@@ -800,9 +479,23 @@ export default function Retention() {
         return false;
       }
 
+      if (startMs !== null || endMs !== null) {
+        if (!rec.record_date) return false;
+        const recMs = new Date(rec.record_date).getTime();
+        if (Number.isNaN(recMs)) return false;
+        if (startMs !== null && recMs < startMs) return false;
+        if (endMs !== null && recMs > endMs) return false;
+      }
+
       return true;
     });
-  }, [currentRecords, categoryFilter, restrictionFilter]);
+  }, [
+    currentRecords,
+    categoryFilter,
+    restrictionFilter,
+    startDate,
+    endDate,
+  ]);
 
   const expiredInTabCount = useMemo(
     () => currentRecords.filter((r) => r.is_expired).length,
@@ -839,7 +532,10 @@ export default function Retention() {
   const rangeEnd = Math.min(safePage * PAGE_SIZE, filteredRecords.length);
 
   const hasActiveFilters =
-    categoryFilter !== 'ALL' || restrictionFilter !== 'ALL';
+    categoryFilter !== 'ALL' ||
+    restrictionFilter !== 'ALL' ||
+    Boolean(startDate) ||
+    Boolean(endDate);
   const isPurgeConfirmed = purgeConfirmText === 'PURGE';
   const hasExportedCurrentTab = exportedTabs.has(activeTab);
   const cutoffLabel = formatCutoffDate(cutoffDate);
@@ -849,6 +545,8 @@ export default function Retention() {
   const resetFilters = () => {
     setCategoryFilter('ALL');
     setRestrictionFilter('ALL');
+    setStartDate('');
+    setEndDate('');
     setCurrentPage(1);
   };
 
@@ -899,6 +597,42 @@ export default function Retention() {
     return { rowsToExport, headers, rows };
   };
 
+  const getExportMetadata = (rowsToExport) => {
+    const purgeableExportCount = rowsToExport.filter(
+      (r) => r.is_purge_eligible
+    ).length;
+    const restrictedExportCount = rowsToExport.filter(
+      (r) => r.is_expired && r.is_purge_restricted
+    ).length;
+
+    const filterParts = [`Cutoff < ${cutoffLabel}`];
+    if (startDate || endDate) {
+      filterParts.push(`Dates: ${startDate || 'Start'} to ${endDate || 'End'}`);
+    }
+    if (categoryFilter !== 'ALL') {
+      filterParts.push(`Category: ${categoryFilter}`);
+    }
+    if (restrictionFilter !== 'ALL') {
+      filterParts.push(`Status: ${restrictionFilter}`);
+    }
+    filterParts.push(
+      `Eligible (>5 yrs): ${purgeableExportCount.toLocaleString()} · Protected: ${restrictedExportCount.toLocaleString()}`
+    );
+
+    const preparerName =
+      profile?.fullname ||
+      profile?.full_name ||
+      profile?.email ||
+      'ISSO System Admin';
+
+    return {
+      reportTitle: `5-Year Data Retention Archive — ${currentTabMeta.label}`,
+      reportSubtitle: currentTabMeta.description,
+      scopeLabel: `${currentTabMeta.label} · ${filterParts.join(' · ')}`,
+      generatedBy: preparerName,
+    };
+  };
+
   const handleExportCsv = async () => {
     if (exportingFormat) return;
     const { rowsToExport, headers, rows } = buildExportTableData();
@@ -909,11 +643,17 @@ export default function Retention() {
 
     try {
       const stamp = new Date().toISOString().slice(0, 10);
-      downloadCsvFile(
-        `ISSO_Retention_${activeTab}_${stamp}.csv`,
+      const filename = `ISSO_Retention_${activeTab}_${stamp}.csv`;
+      const meta = getExportMetadata(rowsToExport);
+
+      exportSystemReportCsv({
+        profile,
+        role: ROLE_IDS.ISSO_SYSTEM_ADMIN,
+        filename,
+        ...meta,
         headers,
-        rows
-      );
+        rows,
+      });
 
       setExportedTabs((prev) => {
         const next = new Set(prev);
@@ -955,22 +695,17 @@ export default function Retention() {
 
     try {
       const stamp = new Date().toISOString().slice(0, 10);
-      const purgeableExportCount = rowsToExport.filter(
-        (r) => r.is_purge_eligible
-      ).length;
-      const restrictedExportCount = rowsToExport.filter(
-        (r) => r.is_expired && r.is_purge_restricted
-      ).length;
+      const filename = `ISSO_Retention_${activeTab}_${stamp}.pdf`;
+      const meta = getExportMetadata(rowsToExport);
 
-      const result = await exportRetentionPdf({
-        filename: `ISSO_Retention_${activeTab}_${stamp}.pdf`,
-        tabLabel: currentTabMeta.label,
-        cutoffLabel,
-        generatedBy: profile?.fullname || profile?.email || 'ISSO System Admin',
+      exportSystemReportPdf({
+        profile,
+        role: ROLE_IDS.ISSO_SYSTEM_ADMIN,
+        filename,
+        ...meta,
         headers,
         rows,
-        purgeableCount: purgeableExportCount,
-        restrictedCount: restrictedExportCount,
+        orientation: 'landscape',
       });
 
       setExportedTabs((prev) => {
@@ -989,10 +724,7 @@ export default function Retention() {
 
       setBanner({
         type: 'success',
-        text:
-          result?.mode === 'download'
-            ? `Downloaded PDF report with ${rowsToExport.length.toLocaleString()} ${currentTabMeta.label.toLowerCase()} record(s) and logged the export in the audit trail.`
-            : `Prepared PDF report for ${rowsToExport.length.toLocaleString()} ${currentTabMeta.label.toLowerCase()} record(s) (choose "Save as PDF" in the print dialog) and logged the export in the audit trail.`,
+        text: `Downloaded PDF report with ${rowsToExport.length.toLocaleString()} ${currentTabMeta.label.toLowerCase()} record(s) and logged the export in the audit trail.`,
       });
 
       setNotifRefreshKey((k) => k + 1);
@@ -1305,6 +1037,8 @@ export default function Retention() {
                     setActiveTab(tab.key);
                     setCategoryFilter('ALL');
                     setRestrictionFilter('ALL');
+                    setStartDate('');
+                    setEndDate('');
                     setCurrentPage(1);
                   }}
                   className={`px-3 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer tabular-nums ${
@@ -1329,33 +1063,130 @@ export default function Retention() {
           </div>
 
           {/* Active Tab Header, Filters & Table Export Actions */}
-          <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <Database className="w-4 h-4 text-[#1D4B2C]" />
-                <h2 className="text-base font-bold text-gray-900">
-                  {currentTabMeta.label}
-                </h2>
-                <span className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-amber-50 text-amber-800 border border-amber-200/80 tabular-nums">
+          <div className="space-y-3.5">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div className="flex items-center gap-2">
+                  <Database className="w-4 h-4 text-[#1D4B2C] shrink-0" />
+                  <h2 className="text-base font-bold text-gray-900">
+                    {currentTabMeta.label}
+                  </h2>
+                </div>
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200/80 tabular-nums">
                   {expiredInTabCount.toLocaleString()} past 5-year limit
                 </span>
               </div>
-              <p className="text-xs text-gray-500 mt-1">
-                {currentTabMeta.description}
-              </p>
-            </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              {hasActiveFilters && (
+              <div className="flex flex-wrap items-center gap-2">
+                {hasActiveFilters && (
+                  <button
+                    type="button"
+                    onClick={resetFilters}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold text-[#1D4B2C] hover:bg-[#F2F7F4] transition-colors cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Reset filters</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  onClick={resetFilters}
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#1D4B2C] hover:underline cursor-pointer mr-1"
+                  onClick={handleExportCsv}
+                  disabled={
+                    loading || exportableCount === 0 || Boolean(exportingFormat)
+                  }
+                  title={`Export ${exportableCount.toLocaleString()} record(s) to CSV`}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#1D4B2C]/35 bg-[#F2F7F4] hover:bg-[#E1EFE6] text-[#1D4B2C] text-xs font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                 >
-                  <RotateCcw className="w-3 h-3" />
-                  <span>Reset filters</span>
+                  {exportingFormat === 'CSV' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {exportingFormat === 'CSV' ? 'Exporting...' : 'Export CSV'}
+                  </span>
                 </button>
-              )}
+
+                <button
+                  type="button"
+                  onClick={handleExportPdf}
+                  disabled={
+                    loading || exportableCount === 0 || Boolean(exportingFormat)
+                  }
+                  title={`Export ${exportableCount.toLocaleString()} record(s) as PDF`}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#1D4B2C] hover:bg-[#163B22] text-white text-xs font-semibold transition-colors shadow-2xs disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  {exportingFormat === 'PDF' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <FileText className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {exportingFormat === 'PDF' ? 'Exporting...' : 'Export PDF'}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            <p className="text-xs text-gray-500 max-w-4xl leading-relaxed">
+              {currentTabMeta.description}
+            </p>
+
+            {/* Filter Toolbar */}
+            <div className="flex flex-wrap items-center gap-2.5 pt-1">
+              <div className="inline-flex flex-wrap items-center gap-2 rounded-xl border border-gray-200 bg-[#FAFDFB] px-3 py-1.5 text-xs text-gray-700 focus-within:border-[#1D4B2C] focus-within:ring-2 focus-within:ring-[#1D4B2C]/15 focus-within:bg-white transition-all">
+                <label className="inline-flex items-center gap-1.5">
+                  <span className="text-[11px] font-semibold text-gray-500">
+                    From
+                  </span>
+                  <input
+                    type="date"
+                    value={startDate}
+                    max={endDate || undefined}
+                    onChange={(e) => {
+                      setStartDate(e.target.value);
+                      setCurrentPage(1);
+                    }}
+                    aria-label="Filter from record date"
+                    className="bg-transparent text-xs font-medium text-gray-900 focus:outline-none tabular-nums"
+                  />
+                </label>
+
+                <span className="text-gray-300 select-none">—</span>
+
+                <label className="inline-flex items-center gap-1.5">
+                  <span className="text-[11px] font-semibold text-gray-500">
+                    To
+                  </span>
+                  <input
+                    type="date"
+                    value={endDate}
+                    min={startDate || undefined}
+                    onChange={(e) => {
+                      setEndDate(e.target.value);
+                      setCurrentPage(1);
+                    }}
+                    aria-label="Filter to record date"
+                    className="bg-transparent text-xs font-medium text-gray-900 focus:outline-none tabular-nums"
+                  />
+                </label>
+
+                {(startDate || endDate) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStartDate('');
+                      setEndDate('');
+                      setCurrentPage(1);
+                    }}
+                    aria-label="Clear date range"
+                    className="ml-0.5 rounded-md p-0.5 text-gray-400 hover:bg-gray-200/70 hover:text-gray-700 transition-colors cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
 
               <select
                 value={categoryFilter}
@@ -1387,46 +1218,6 @@ export default function Retention() {
                 <option value="PURGEABLE">Eligible to Purge (&gt;5 yrs)</option>
                 <option value="RESTRICTED">Restricted (Protected)</option>
               </select>
-
-              <div className="h-5 w-px bg-gray-200 hidden sm:block mx-0.5" />
-
-              <button
-                type="button"
-                onClick={handleExportCsv}
-                disabled={
-                  loading || exportableCount === 0 || Boolean(exportingFormat)
-                }
-                title={`Export ${exportableCount.toLocaleString()} record(s) to CSV`}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#1D4B2C]/35 bg-[#F2F7F4] hover:bg-[#E1EFE6] text-[#1D4B2C] text-xs font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
-              >
-                {exportingFormat === 'CSV' ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Download className="w-3.5 h-3.5" />
-                )}
-                <span>
-                  {exportingFormat === 'CSV' ? 'Exporting...' : 'Export CSV'}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleExportPdf}
-                disabled={
-                  loading || exportableCount === 0 || Boolean(exportingFormat)
-                }
-                title={`Export ${exportableCount.toLocaleString()} record(s) as PDF`}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#1D4B2C] hover:bg-[#163B22] text-white text-xs font-semibold transition-colors shadow-2xs disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
-              >
-                {exportingFormat === 'PDF' ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <FileText className="w-3.5 h-3.5" />
-                )}
-                <span>
-                  {exportingFormat === 'PDF' ? 'Exporting...' : 'Export PDF'}
-                </span>
-              </button>
             </div>
           </div>
 
@@ -1439,7 +1230,7 @@ export default function Retention() {
               </h3>
               <p className="text-xs text-gray-500 mt-1">
                 {hasActiveFilters
-                  ? 'Try adjusting or resetting your active category or purge status filters.'
+                  ? 'Try adjusting or resetting your active date range, category, or purge status filters.'
                   : `There are currently no ${currentTabMeta.label.toLowerCase()} records queued for retention review.`}
               </p>
               {hasActiveFilters && (

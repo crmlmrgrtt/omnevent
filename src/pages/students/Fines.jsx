@@ -1,16 +1,77 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
   EyeOff,
   Gift,
   Lock,
+  Percent,
+  ShieldAlert,
   XCircle,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
+import { supabase } from '../../lib/supabaseClient';
 import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 import { STUDENT_NAV_ITEMS } from './BrowseEvents';
+
+const DEFAULT_SEMESTERS = ['1st Semester', '2nd Semester'];
+
+function normalizeSchoolYear(sy = '') {
+  return String(sy || '')
+    .replace(/\s*[–—-]\s*/g, '-')
+    .trim();
+}
+
+function normalizeSemesterLabel(sem = '') {
+  const clean = String(sem || '').trim();
+  if (!clean) return '';
+  const lower = clean.toLowerCase();
+  if (lower === '1st' || lower === '1st sem' || lower === '1st semester') {
+    return '1st Semester';
+  }
+  if (lower === '2nd' || lower === '2nd sem' || lower === '2nd semester') {
+    return '2nd Semester';
+  }
+  return clean;
+}
+
+function formatDisplaySY(sy = '') {
+  const clean = normalizeSchoolYear(sy);
+  return clean.includes('-') ? clean.replace('-', ' – ') : clean;
+}
+
+function getNumericAcademicYearId(row) {
+  if (!row || typeof row !== 'object') return -Infinity;
+  const rawId = row.academic_year_id ?? row.id ?? row.academicYearId;
+  const num = Number(rawId);
+  return Number.isFinite(num) ? num : -Infinity;
+}
+
+function extractAcademicYearRows(termPayload = {}) {
+  const rawList = Array.isArray(termPayload?.academicYears)
+    ? termPayload.academicYears
+    : Array.isArray(termPayload?.academic_years)
+      ? termPayload.academic_years
+      : [];
+
+  return rawList.filter((row) => row && typeof row === 'object');
+}
+
+function pickLastAcademicYearRow(ayRows = []) {
+  if (!Array.isArray(ayRows) || ayRows.length === 0) return null;
+  const hasNumericIds = ayRows.some(
+    (row) => getNumericAcademicYearId(row) !== -Infinity
+  );
+  if (hasNumericIds) {
+    return ayRows.reduce((best, current) =>
+      getNumericAcademicYearId(current) >= getNumericAcademicYearId(best)
+        ? current
+        : best
+    );
+  }
+  return ayRows[ayRows.length - 1];
+}
 
 function formatShortDate(rawDate = '') {
   if (!rawDate) return '—';
@@ -43,11 +104,42 @@ function interpolateBracketPeso(pct, bracket) {
   return Math.round(minAmt + ratio * (maxAmt - minAmt));
 }
 
+function getSanctionBadgeClass(sanctionLabel = '') {
+  const lower = String(sanctionLabel || '').toLowerCase();
+  if (!lower || lower === 'none' || lower === 'no fine') {
+    return 'bg-[#E8F5EC] text-[#1D4B2C] border border-[#C6DFCF]';
+  }
+  if (lower.includes('community service')) {
+    return 'bg-purple-50 text-purple-800 border border-purple-200';
+  }
+  if (lower.includes('in-kind') || lower.includes('in kind')) {
+    return 'bg-sky-50 text-sky-800 border border-sky-200';
+  }
+  if (lower.includes('pledge')) {
+    return 'bg-indigo-50 text-indigo-800 border border-indigo-200';
+  }
+  if (lower.includes('monetary')) {
+    return 'bg-amber-50 text-amber-800 border border-amber-200';
+  }
+  return 'bg-gray-100 text-gray-700 border border-gray-200';
+}
+
 export default function StudentFines() {
   const { profile } = useAuth();
+  const userSelectedSemRef = useRef(false);
+
   const [viewMode, setViewMode] = useState('ledger'); // 'ledger' | 'equivalent'
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
+
+  // Academic Year & Semester scoping state
+  const [schoolYear, setSchoolYear] = useState('');
+  const [semester, setSemester] = useState('');
+  const [academicYearsList, setAcademicYearsList] = useState([]);
+  const [lastAcademicYearRow, setLastAcademicYearRow] = useState(null);
+  const [semesterOptions, setSemesterOptions] = useState(DEFAULT_SEMESTERS);
+  const [hasSecondSemesterData, setHasSecondSemesterData] = useState(false);
+  const [termsLoaded, setTermsLoaded] = useState(false);
 
   const [isVisibleToStudents, setIsVisibleToStudents] = useState(false);
   const [items, setItems] = useState([]);
@@ -57,39 +149,397 @@ export default function StudentFines() {
     percentage: 0,
     totalFines: 0,
     sanctionType: 'None',
+    sanctionDetails: '',
+    inKindDescription: '',
+    serviceHoursRequired: 0,
+    writtenOutputPages: 0,
+    requiresPledge: false,
     settlementStatus: 'No Fines',
   });
   const [brackets, setBrackets] = useState([]);
   const [inKindOptions, setInKindOptions] = useState([]);
+
+  const departmentId = useMemo(
+    () =>
+      Number(
+        profile?.department_id ??
+          profile?.departments?.department_id ??
+          0
+      ),
+    [profile]
+  );
+
+  const studentAssignedSY = useMemo(
+    () => normalizeSchoolYear(profile?.school_year || ''),
+    [profile?.school_year]
+  );
 
   const studentName =
     profile?.fullname || profile?.full_name || 'Student';
   const dwccIdDisplay =
     profile?.dwcc_id_number || profile?.idNumber || '';
 
+  // Determine whether ANY academic year in academic_years is currently active
+  const activeAcademicYearRow = useMemo(
+    () =>
+      (Array.isArray(academicYearsList) ? academicYearsList : []).find(
+        (row) => row?.is_active === true
+      ) || null,
+    [academicYearsList]
+  );
+
+  const hasActiveAcademicYear = Boolean(activeAcademicYearRow);
+
+  const lastRowSY = useMemo(
+    () =>
+      normalizeSchoolYear(
+        lastAcademicYearRow?.school_year ?? lastAcademicYearRow?.schoolYear ?? ''
+      ),
+    [lastAcademicYearRow]
+  );
+
+  const lastRowSemester = useMemo(
+    () =>
+      normalizeSemesterLabel(
+        lastAcademicYearRow?.active_semester ??
+          lastAcademicYearRow?.semester ??
+          ''
+      ),
+    [lastAcademicYearRow]
+  );
+
+  const displayedSY = useMemo(() => {
+    const cleanSelected = normalizeSchoolYear(schoolYear);
+    if (cleanSelected) return cleanSelected;
+    if (studentAssignedSY) return studentAssignedSY;
+    if (lastRowSY) return lastRowSY;
+    return '';
+  }, [schoolYear, studentAssignedSY, lastRowSY]);
+
+  const displayedSYRows = useMemo(() => {
+    const targetSY = normalizeSchoolYear(displayedSY);
+    if (!targetSY) return [];
+    return (Array.isArray(academicYearsList) ? academicYearsList : []).filter(
+      (row) =>
+        normalizeSchoolYear(row?.school_year ?? row?.schoolYear) === targetSY
+    );
+  }, [academicYearsList, displayedSY]);
+
+  // Check whether 2nd Semester is already present for the displayed academic year
+  const isSecondSemesterPresent = useMemo(() => {
+    const has2ndInAYRows = displayedSYRows.some(
+      (row) =>
+        normalizeSemesterLabel(row?.active_semester ?? row?.semester) ===
+        '2nd Semester'
+    );
+    return (
+      has2ndInAYRows ||
+      lastRowSemester === '2nd Semester' ||
+      hasSecondSemesterData
+    );
+  }, [displayedSYRows, lastRowSemester, hasSecondSemesterData]);
+
+  // When there is no active academic year, restrict strictly to:
+  // - ['1st Semester'] if 2nd semester is not yet present
+  // - ['1st Semester', '2nd Semester'] if 2nd semester is already present
+  const availableViewSemesters = useMemo(() => {
+    if (!hasActiveAcademicYear) {
+      return isSecondSemesterPresent
+        ? ['1st Semester', '2nd Semester']
+        : ['1st Semester'];
+    }
+
+    return Array.from(
+      new Set(
+        [
+          ...DEFAULT_SEMESTERS,
+          ...(lastRowSemester ? [lastRowSemester] : []),
+          ...(Array.isArray(semesterOptions)
+            ? semesterOptions.map(normalizeSemesterLabel)
+            : []),
+        ].filter(Boolean)
+      )
+    );
+  }, [
+    hasActiveAcademicYear,
+    isSecondSemesterPresent,
+    lastRowSemester,
+    semesterOptions,
+  ]);
+
+  // Keep selected semester valid within the permitted semesters when no academic year is active
+  useEffect(() => {
+    if (!termsLoaded) return;
+    if (!hasActiveAcademicYear) {
+      const normalizedCurrent = normalizeSemesterLabel(semester);
+      if (
+        !normalizedCurrent ||
+        !availableViewSemesters.includes(normalizedCurrent)
+      ) {
+        setSemester(availableViewSemesters[0] || '1st Semester');
+      }
+    }
+  }, [termsLoaded, hasActiveAcademicYear, availableViewSemesters, semester]);
+
+  // Load academic_years to resolve active vs. inactive academic year & semester availability
+  useEffect(() => {
+    let active = true;
+    async function loadTerms() {
+      try {
+        let academicYearRows = [];
+
+        if (supabase) {
+          const { data: ayData, error: ayError } = await supabase
+            .from('academic_years')
+            .select(
+              'academic_year_id, school_year, active_semester, is_active, created_at'
+            )
+            .order('academic_year_id', { ascending: true });
+
+          if (!ayError && Array.isArray(ayData)) {
+            academicYearRows = ayData;
+          }
+        }
+
+        let proxyData = {};
+        if (academicYearRows.length === 0) {
+          const res = await callProxy('getAcademicTerms', {
+            departmentId,
+            department_id: departmentId,
+            includeAllAcademicYears: true,
+          });
+          proxyData =
+            res?.data && !Array.isArray(res.data) ? res.data : res || {};
+          academicYearRows = extractAcademicYearRows(proxyData);
+        }
+
+        const activeRow =
+          academicYearRows.find((row) => row?.is_active === true) || null;
+
+        const matchedStudentRow = studentAssignedSY
+          ? academicYearRows.find(
+              (row) =>
+                normalizeSchoolYear(row?.school_year ?? row?.schoolYear) ===
+                studentAssignedSY
+            ) || null
+          : null;
+
+        const targetRow =
+          activeRow ||
+          matchedStudentRow ||
+          pickLastAcademicYearRow(academicYearRows);
+
+        const resolvedSY = normalizeSchoolYear(
+          activeRow?.school_year ||
+            activeRow?.schoolYear ||
+            studentAssignedSY ||
+            targetRow?.school_year ||
+            targetRow?.schoolYear ||
+            proxyData.activeSchoolYear ||
+            ''
+        );
+
+        // Check if 2nd semester is already present for resolvedSY
+        const matchingSYRows = academicYearRows.filter(
+          (row) =>
+            normalizeSchoolYear(row?.school_year ?? row?.schoolYear) ===
+            resolvedSY
+        );
+        let detected2ndSem = matchingSYRows.some(
+          (row) =>
+            normalizeSemesterLabel(row?.active_semester ?? row?.semester) ===
+            '2nd Semester'
+        );
+
+        if (!detected2ndSem && supabase && resolvedSY && departmentId) {
+          const [{ data: semSettings }, { data: semEvents }] =
+            await Promise.all([
+              supabase
+                .from('department_fine_settings')
+                .select('semester')
+                .eq('department_id', departmentId)
+                .eq('school_year', resolvedSY)
+                .ilike('semester', '%2nd%')
+                .limit(1),
+              supabase
+                .from('events')
+                .select('event_id')
+                .eq('department_id', departmentId)
+                .eq('school_year', resolvedSY)
+                .ilike('semester', '%2nd%')
+                .limit(1),
+            ]);
+
+          if (
+            (Array.isArray(semSettings) && semSettings.length > 0) ||
+            (Array.isArray(semEvents) && semEvents.length > 0)
+          ) {
+            detected2ndSem = true;
+          }
+        }
+
+        const resolvedSem = normalizeSemesterLabel(
+          targetRow?.active_semester ||
+            targetRow?.semester ||
+            proxyData.activeSemester ||
+            '1st Semester'
+        );
+
+        const sems = Array.isArray(proxyData.semesters)
+          ? proxyData.semesters.map(normalizeSemesterLabel).filter(Boolean)
+          : [];
+
+        if (!active) return;
+
+        setAcademicYearsList(academicYearRows);
+        setLastAcademicYearRow(targetRow);
+        setSchoolYear(resolvedSY);
+        setHasSecondSemesterData(detected2ndSem);
+
+        if (sems.length > 0 || resolvedSem) {
+          setSemesterOptions((prev) =>
+            Array.from(
+              new Set(
+                [
+                  ...DEFAULT_SEMESTERS,
+                  ...(Array.isArray(prev)
+                    ? prev.map(normalizeSemesterLabel)
+                    : []),
+                  ...sems,
+                  ...(resolvedSem ? [resolvedSem] : []),
+                ].filter(Boolean)
+              )
+            )
+          );
+        }
+
+        if (!userSelectedSemRef.current) {
+          if (!activeRow && !detected2ndSem) {
+            setSemester('1st Semester');
+          } else {
+            setSemester(resolvedSem || '1st Semester');
+          }
+        }
+      } catch {
+        if (!active) return;
+        setAcademicYearsList([]);
+        setLastAcademicYearRow(null);
+        setSchoolYear(studentAssignedSY || '');
+        setHasSecondSemesterData(false);
+        if (!userSelectedSemRef.current) {
+          setSemester('1st Semester');
+        }
+      } finally {
+        if (active) setTermsLoaded(true);
+      }
+    }
+    loadTerms();
+    return () => {
+      active = false;
+    };
+  }, [departmentId, studentAssignedSY]);
+
   const loadStudentFines = useCallback(async () => {
-    if (!profile?.department_id) {
+    if (!departmentId) {
       setLoading(false);
       return;
     }
+
+    const targetSY = normalizeSchoolYear(displayedSY);
+    if (!hasActiveAcademicYear && !targetSY) {
+      setItems([]);
+      setBrackets([]);
+      setInKindOptions([]);
+      setLoading(false);
+      return;
+    }
+
+    const permittedSemesters = hasActiveAcademicYear
+      ? availableViewSemesters
+      : isSecondSemesterPresent
+        ? ['1st Semester', '2nd Semester']
+        : ['1st Semester'];
+
+    const normalizedSelectedSem = normalizeSemesterLabel(semester);
+    const effectiveSem = !hasActiveAcademicYear
+      ? permittedSemesters.includes(normalizedSelectedSem)
+        ? normalizedSelectedSem
+        : permittedSemesters[0]
+      : normalizedSelectedSem;
+
     setLoading(true);
     setErrorMsg('');
     try {
       const res = await callProxy('getStudentFinesLedger', {
-        departmentId: profile.department_id,
+        departmentId,
         dwccIdNumber: profile?.dwcc_id_number || undefined,
+        schoolYear: targetSY || undefined,
+        semester: effectiveSem || undefined,
       });
       const data = res?.data && !Array.isArray(res.data) ? res.data : res || {};
       const visible = Boolean(data.isVisibleToStudents);
 
+      const rawItems = Array.isArray(data.items) ? data.items : [];
+
+      if (effectiveSem === '2nd Semester' && rawItems.length > 0) {
+        setHasSecondSemesterData(true);
+      }
+
+      // Enforce client-side filtering to the academic year & semester when inactive
+      const scopedItems = rawItems.filter((row) => {
+        if (!hasActiveAcademicYear) {
+          const rowSY = normalizeSchoolYear(
+            row?.school_year ?? row?.schoolYear ?? ''
+          );
+          const rowSem = normalizeSemesterLabel(row?.semester ?? '');
+          if (targetSY && rowSY && rowSY !== targetSY) return false;
+          if (effectiveSem && rowSem && rowSem !== effectiveSem) return false;
+        }
+        return true;
+      });
+
+      const computedTotalFines = visible
+        ? scopedItems.reduce(
+            (sum, row) => sum + Number(row?.fineAmount ?? 0),
+            0
+          )
+        : 0;
+
+      const totalReqPts = Number(data.summary?.totalRequiredPoints ?? 0);
+      const missedPts = Number(data.summary?.missedPoints ?? 0);
+      const rawPct = data.summary?.percentage ?? data.summary?.percentageScore;
+      const computedPct =
+        rawPct !== undefined && rawPct !== null && Number.isFinite(Number(rawPct))
+          ? Math.min(100, Math.max(0, Math.round(Number(rawPct))))
+          : totalReqPts > 0
+            ? Math.min(100, Math.max(0, Math.round((missedPts / totalReqPts) * 100)))
+            : 0;
+
       setIsVisibleToStudents(visible);
-      setItems(Array.isArray(data.items) ? data.items : []);
+      setItems(scopedItems);
       setSummary({
-        totalRequiredPoints: Number(data.summary?.totalRequiredPoints ?? 0),
-        missedPoints: Number(data.summary?.missedPoints ?? 0),
-        percentage: visible ? Number(data.summary?.percentage ?? 0) : 0,
-        totalFines: visible ? Number(data.summary?.totalFines ?? 0) : 0,
+        totalRequiredPoints: totalReqPts,
+        missedPoints: missedPts,
+        percentage: visible ? computedPct : 0,
+        totalFines: visible
+          ? scopedItems.length !== rawItems.length
+            ? computedTotalFines
+            : Number(data.summary?.totalFines ?? computedTotalFines)
+          : 0,
         sanctionType: visible ? data.summary?.sanctionType || 'None' : 'None',
+        sanctionDetails: visible ? data.summary?.sanctionDetails || '' : '',
+        inKindDescription: visible
+          ? data.summary?.inKindDescription || ''
+          : '',
+        serviceHoursRequired: visible
+          ? Number(data.summary?.serviceHoursRequired ?? 0)
+          : 0,
+        writtenOutputPages: visible
+          ? Number(data.summary?.writtenOutputPages ?? 0)
+          : 0,
+        requiresPledge: visible
+          ? Boolean(data.summary?.requiresPledge)
+          : false,
         settlementStatus: data.summary?.settlementStatus || 'No Fines',
       });
       setBrackets(visible && Array.isArray(data.brackets) ? data.brackets : []);
@@ -105,14 +555,157 @@ export default function StudentFines() {
           ? err.message
           : 'Unable to load event attendance and fines.'
       );
+      setItems([]);
+      setBrackets([]);
+      setInKindOptions([]);
     } finally {
       setLoading(false);
     }
-  }, [profile?.department_id, profile?.dwcc_id_number]);
+  }, [
+    departmentId,
+    profile?.dwcc_id_number,
+    displayedSY,
+    semester,
+    hasActiveAcademicYear,
+    availableViewSemesters,
+    isSecondSemesterPresent,
+  ]);
 
   useEffect(() => {
+    if (!termsLoaded) return;
     loadStudentFines();
-  }, [loadStudentFines]);
+  }, [termsLoaded, loadStudentFines]);
+
+  const displayedPercentage = useMemo(() => {
+    if (!isVisibleToStudents) return 0;
+    const explicitPct = Number(summary?.percentage);
+    if (Number.isFinite(explicitPct) && explicitPct > 0) {
+      return Math.min(100, Math.max(0, Math.round(explicitPct)));
+    }
+    if (Number(summary?.totalRequiredPoints) > 0) {
+      return Math.min(
+        100,
+        Math.max(
+          0,
+          Math.round(
+            (Number(summary?.missedPoints || 0) /
+              Number(summary.totalRequiredPoints)) *
+              100
+          )
+        )
+      );
+    }
+    return 0;
+  }, [
+    isVisibleToStudents,
+    summary?.percentage,
+    summary?.missedPoints,
+    summary?.totalRequiredPoints,
+  ]);
+
+  const matchedBracket = useMemo(() => {
+    if (!isVisibleToStudents || !Array.isArray(brackets) || brackets.length === 0) {
+      return null;
+    }
+    if (displayedPercentage <= 0 && Number(summary?.missedPoints || 0) <= 0) {
+      return null;
+    }
+    const sorted = [...brackets].sort(
+      (a, b) =>
+        Number(a?.min_percentage ?? a?.minPct ?? 0) -
+        Number(b?.min_percentage ?? b?.minPct ?? 0)
+    );
+    return (
+      sorted.find(
+        (b) =>
+          displayedPercentage >= Number(b?.min_percentage ?? b?.minPct ?? 0) &&
+          displayedPercentage <= Number(b?.max_percentage ?? b?.maxPct ?? 100)
+      ) || null
+    );
+  }, [isVisibleToStudents, brackets, displayedPercentage, summary?.missedPoints]);
+
+  const consequenceInfo = useMemo(() => {
+    if (!isVisibleToStudents) {
+      return {
+        label: 'Hidden',
+        notes: [],
+      };
+    }
+
+    if (
+      displayedPercentage <= 0 &&
+      Number(summary?.missedPoints || 0) <= 0 &&
+      Number(summary?.totalFines || 0) <= 0
+    ) {
+      return {
+        label: 'None (No Fine)',
+        notes: [],
+      };
+    }
+
+    const rawSanction =
+      matchedBracket?.sanction_type ||
+      matchedBracket?.sanctionType ||
+      summary?.sanctionType ||
+      'None';
+
+    const serviceHours = Number(
+      matchedBracket?.service_hours ??
+        matchedBracket?.serviceHours ??
+        summary?.serviceHoursRequired ??
+        0
+    );
+    const writtenPages = Number(
+      matchedBracket?.written_pages ??
+        matchedBracket?.writtenPages ??
+        summary?.writtenOutputPages ??
+        0
+    );
+    const requiresPledge = Boolean(
+      matchedBracket?.requires_pledge ??
+        matchedBracket?.requiresPledge ??
+        summary?.requiresPledge
+    );
+    const inKindDesc =
+      matchedBracket?.in_kind_description ??
+      matchedBracket?.inKindDescription ??
+      summary?.inKindDescription ??
+      '';
+    const bracketDesc = matchedBracket?.description ?? summary?.sanctionDetails ?? '';
+
+    const notes = [];
+    if (serviceHours > 0) {
+      notes.push(`${serviceHours} hrs Community Service`);
+    }
+    if (writtenPages > 0) {
+      notes.push(`${writtenPages} pages written output`);
+    }
+    if (requiresPledge && !String(rawSanction).toLowerCase().includes('pledge')) {
+      notes.push('Pledge required');
+    }
+    if (inKindDesc) {
+      notes.push(inKindDesc);
+    } else if (
+      String(rawSanction).toLowerCase().includes('in-kind') &&
+      inKindOptions.length > 0
+    ) {
+      notes.push(`Approved items: ${inKindOptions.join(', ')}`);
+    }
+    if (bracketDesc && !notes.includes(bracketDesc)) {
+      notes.push(bracketDesc);
+    }
+
+    return {
+      label: rawSanction,
+      notes,
+    };
+  }, [
+    isVisibleToStudents,
+    displayedPercentage,
+    summary,
+    matchedBracket,
+    inKindOptions,
+  ]);
 
   const lookupRows = useMemo(() => {
     const sorted = [...brackets].sort(
@@ -171,7 +764,9 @@ export default function StudentFines() {
 
           <div>
             <p className="text-[11px] font-bold uppercase tracking-wider text-[#1D4B2C]">
-              FINES
+              FINES ·{' '}
+              {displayedSY ? formatDisplaySY(displayedSY) : 'No Academic Year'}{' '}
+              · {semester || '1st Semester'}
             </p>
             <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900 mt-0.5">
               Fines Equivalent
@@ -293,7 +888,11 @@ export default function StudentFines() {
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div>
               <p className="text-[11px] font-bold uppercase tracking-wider text-[#1D4B2C]">
-                FINES
+                FINES ·{' '}
+                {displayedSY
+                  ? formatDisplaySY(displayedSY)
+                  : 'No Academic Year'}{' '}
+                · {semester || '1st Semester'}
               </p>
               <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-gray-900 mt-0.5">
                 Event Attendance &amp; Fines
@@ -303,16 +902,63 @@ export default function StudentFines() {
               </p>
             </div>
 
-            {isVisibleToStudents && (
-              <button
-                type="button"
-                onClick={() => setViewMode('equivalent')}
-                className="inline-flex items-center justify-center px-4 py-2.5 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold shadow-2xs transition-colors shrink-0 cursor-pointer"
-              >
-                View Fines Equivalent
-              </button>
-            )}
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              {availableViewSemesters.length > 1 && (
+                <div className="inline-flex items-center p-1 rounded-xl bg-[#F2F7F4] border border-[#DCE8E0]">
+                  {availableViewSemesters.map((sem) => {
+                    const active = normalizeSemesterLabel(semester) === sem;
+                    return (
+                      <button
+                        key={sem}
+                        type="button"
+                        onClick={() => {
+                          userSelectedSemRef.current = true;
+                          setSemester(sem);
+                        }}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-[#1D4B2C] text-white shadow-2xs'
+                            : 'text-gray-700 hover:bg-white/70'
+                        }`}
+                      >
+                        {sem}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {isVisibleToStudents && (
+                <button
+                  type="button"
+                  onClick={() => setViewMode('equivalent')}
+                  className="inline-flex items-center justify-center px-4 py-2.5 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold shadow-2xs transition-colors shrink-0 cursor-pointer"
+                >
+                  View Fines Equivalent
+                </button>
+              )}
+            </div>
           </div>
+
+          {!hasActiveAcademicYear && termsLoaded && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800 font-medium flex items-center gap-2">
+              <Lock className="w-4 h-4 shrink-0 text-amber-700" />
+              <span>
+                No active academic year is currently set. Showing your fines
+                for{' '}
+                <strong>
+                  {displayedSY
+                    ? formatDisplaySY(displayedSY)
+                    : 'your academic year'}
+                </strong>{' '}
+                (
+                {isSecondSemesterPresent
+                  ? '1st Semester and 2nd Semester'
+                  : '1st Semester only'}
+                ).
+              </span>
+            </div>
+          )}
 
           {!loading && !isVisibleToStudents && (
             <div className="rounded-xl border border-gray-200 bg-[#FAFDFB] px-4 py-3 flex items-center gap-2.5 text-xs text-gray-600">
@@ -328,6 +974,60 @@ export default function StudentFines() {
           {errorMsg && (
             <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700 font-medium">
               {errorMsg}
+            </div>
+          )}
+
+          {!loading && items.length > 0 && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-gray-200/90 bg-[#FAFDFB] px-4 py-3 text-xs">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="inline-flex items-center gap-1.5 text-gray-600 font-medium">
+                  <Percent className="w-3.5 h-3.5 text-[#1D4B2C]" />
+                  <span>Missed Percentage:</span>
+                </span>
+                {isVisibleToStudents ? (
+                  <>
+                    <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-[#E8F5EC] text-[#1D4B2C] font-bold tabular-nums">
+                      {displayedPercentage}%
+                    </span>
+                    {summary.totalRequiredPoints > 0 && (
+                      <span className="text-[11px] text-gray-500 tabular-nums">
+                        ({summary.missedPoints} / {summary.totalRequiredPoints} pts)
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-gray-400 font-semibold tabular-nums">
+                    <Lock className="w-3 h-3" />
+                    <span>0%</span>
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 text-gray-600 font-medium">
+                  <ShieldAlert className="w-3.5 h-3.5 text-[#1D4B2C]" />
+                  <span>Consequence:</span>
+                </span>
+                {isVisibleToStudents ? (
+                  <span
+                    className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold ${getSanctionBadgeClass(
+                      consequenceInfo.label
+                    )}`}
+                  >
+                    {consequenceInfo.label}
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-gray-400 font-semibold">
+                    <Lock className="w-3 h-3" />
+                    <span>Hidden</span>
+                  </span>
+                )}
+                {isVisibleToStudents && consequenceInfo.notes.length > 0 && (
+                  <span className="text-[11px] text-gray-600">
+                    · {consequenceInfo.notes.join(' · ')}
+                  </span>
+                )}
+              </div>
             </div>
           )}
 
@@ -419,8 +1119,26 @@ export default function StudentFines() {
                 {!loading && items.length > 0 && (
                   <tfoot>
                     <tr className="border-t border-gray-200 bg-white text-xs font-bold">
-                      <td colSpan={3} className="py-4 px-5 text-gray-900">
+                      <td colSpan={2} className="py-4 px-5 text-gray-900">
                         Total Fines
+                      </td>
+                      <td className="py-4 px-4 text-right text-gray-600 tabular-nums">
+                        {isVisibleToStudents ? (
+                          <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-[#E8F5EC] text-[#1D4B2C] text-[11px] font-bold">
+                              {displayedPercentage}%
+                            </span>
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${getSanctionBadgeClass(
+                                consequenceInfo.label
+                              )}`}
+                            >
+                              {consequenceInfo.label}
+                            </span>
+                          </div>
+                        ) : (
+                          <span className="text-gray-400 text-[11px]">0%</span>
+                        )}
                       </td>
                       <td
                         className={`py-4 px-5 text-right tabular-nums ${

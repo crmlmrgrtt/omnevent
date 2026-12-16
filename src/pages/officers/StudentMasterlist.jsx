@@ -22,6 +22,8 @@ import { useAuth } from '../../context/AuthContext';
 import SidebarLayout from '../../shared/SidebarLayout';
 import { OFFICER_NAV_ITEMS } from './Overview';
 
+const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
+const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
 const DEFAULT_SEMESTERS = ['1st Semester', '2nd Semester'];
 
 function isSummerTerm(value = '') {
@@ -44,6 +46,62 @@ function formatDisplaySY(sy = '') {
   return clean.includes('-') ? clean.replace('-', ' – ') : clean;
 }
 
+function getNumericAcademicYearId(row) {
+  if (!row || typeof row !== 'object') return -Infinity;
+  const rawId = row.academic_year_id ?? row.id ?? row.academicYearId;
+  const num = Number(rawId);
+  return Number.isFinite(num) ? num : -Infinity;
+}
+
+function extractAcademicYearRows(termPayload = {}) {
+  const rawList = Array.isArray(termPayload?.academicYears)
+    ? termPayload.academicYears
+    : Array.isArray(termPayload?.academic_years)
+      ? termPayload.academic_years
+      : [];
+
+  return rawList.filter((row) => row && typeof row === 'object');
+}
+
+function pickLastAcademicYearRow(ayRows = []) {
+  if (!Array.isArray(ayRows) || ayRows.length === 0) return null;
+  const hasNumericIds = ayRows.some(
+    (row) => getNumericAcademicYearId(row) !== -Infinity
+  );
+  if (hasNumericIds) {
+    return ayRows.reduce((best, current) =>
+      getNumericAcademicYearId(current) >= getNumericAcademicYearId(best)
+        ? current
+        : best
+    );
+  }
+  return ayRows[ayRows.length - 1];
+}
+
+function readSharedSchoolYears() {
+  try {
+    const years = new Set();
+    const rawList = localStorage.getItem(SHARED_SY_STORAGE_KEY);
+    if (rawList) {
+      const parsed = JSON.parse(rawList);
+      if (Array.isArray(parsed)) {
+        parsed.forEach((y) => {
+          const norm = normalizeSchoolYear(y);
+          if (norm) years.add(norm);
+        });
+      }
+    }
+    const activeSY = normalizeSchoolYear(
+      localStorage.getItem(SHARED_ACTIVE_SY_KEY) || ''
+    );
+    if (activeSY) years.add(activeSY);
+
+    return Array.from(years);
+  } catch {
+    return [];
+  }
+}
+
 function getSchoolYearFromDate(dateStr) {
   if (!dateStr) return '';
   const match = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
@@ -57,27 +115,6 @@ function getSchoolYearFromDate(dateStr) {
   const year = dt.getFullYear();
   const month = dt.getMonth() + 1;
   return month >= 8 ? `${year}-${year + 1}` : `${year - 1}-${year}`;
-}
-
-/**
- * Resolves the assigned officer's school year from explicit profile fields,
- * falling back to August-July derived from profile.created_at.
- */
-function resolveAssignedOfficerSchoolYear(profile) {
-  if (!profile || typeof profile !== 'object') return '';
-
-  const explicitSY = normalizeSchoolYear(
-    profile.school_year ??
-      profile.schoolYear ??
-      profile.academic_year ??
-      profile.assigned_school_year ??
-      profile.officer_school_year ??
-      profile.term_school_year ??
-      ''
-  );
-  if (explicitSY) return explicitSY;
-
-  return getSchoolYearFromDate(profile.created_at || '');
 }
 
 function resolveSemesterFromRecord(rowSem, dateStr) {
@@ -175,6 +212,44 @@ function getUserDisplayName(user) {
 
 function normalizeEmail(email = '') {
   return String(email || '').trim().toLowerCase();
+}
+
+/**
+ * Resolves whether a matched user record represents an Active portal account.
+ * A student is considered Active ONLY if they have a user record AND their
+ * account_status is 'Active' (and is_active !== false).
+ */
+function resolveAccountState(matchedUser) {
+  if (!matchedUser) {
+    return {
+      hasAccount: false,
+      isAccountActive: false,
+      accountStatus: 'Inactive',
+    };
+  }
+
+  const rawStatus = String(matchedUser.account_status ?? '').trim();
+  const lowerStatus = rawStatus.toLowerCase();
+  const explicitBool =
+    typeof matchedUser.is_active === 'boolean' ? matchedUser.is_active : null;
+
+  const isExplicitlyInactive =
+    explicitBool === false ||
+    lowerStatus === 'inactive' ||
+    lowerStatus === 'deactivated' ||
+    lowerStatus === 'suspended' ||
+    lowerStatus === 'disabled' ||
+    lowerStatus === 'archived';
+
+  const isExplicitlyActive =
+    !isExplicitlyInactive &&
+    (lowerStatus === 'active' || (rawStatus === '' && explicitBool !== false));
+
+  return {
+    hasAccount: true,
+    isAccountActive: isExplicitlyActive,
+    accountStatus: rawStatus || (isExplicitlyActive ? 'Active' : 'Inactive'),
+  };
 }
 
 function isValidDwccGmail(email = '') {
@@ -387,20 +462,18 @@ export default function StudentMasterlist() {
   const uploadHistoryRef = useRef([]);
   const userSelectedSemRef = useRef(false);
 
-  const assignedOfficerSY = useMemo(
-    () => resolveAssignedOfficerSchoolYear(profile),
-    [profile]
+  const officerAssignedSY = useMemo(
+    () => normalizeSchoolYear(profile?.school_year || ''),
+    [profile?.school_year]
   );
 
-  // Academic term options and officer-assigned school year
-  const [schoolYear, setSchoolYear] = useState(() =>
-    resolveAssignedOfficerSchoolYear(profile)
-  );
+  // Academic term options pulled from public.academic_years (single academic year per officer)
+  const [schoolYear, setSchoolYear] = useState('');
   const [semester, setSemester] = useState('');
+  const [lastAcademicYearRow, setLastAcademicYearRow] = useState(null);
   const [activeAcademicYear, setActiveAcademicYear] = useState('');
   const [activeTermSemester, setActiveTermSemester] = useState('');
   const [hasActiveAcademicYear, setHasActiveAcademicYear] = useState(false);
-  const [schoolYearOptions, setSchoolYearOptions] = useState([]);
   const [semesterOptions, setSemesterOptions] = useState(DEFAULT_SEMESTERS);
   const [termsLoaded, setTermsLoaded] = useState(false);
 
@@ -440,7 +513,7 @@ export default function StudentMasterlist() {
 
   // Search, Filter & Verify State
   const [searchQuery, setSearchQuery] = useState('');
-  const [accountFilter, setAccountFilter] = useState('all'); // 'all' | 'has_account' | 'no_account'
+  const [accountFilter, setAccountFilter] = useState('all'); // 'all' | 'active' | 'inactive'
   const [verifications, setVerifications] = useState([]);
 
   const departmentName =
@@ -450,23 +523,35 @@ export default function StudentMasterlist() {
     uploadHistoryRef.current = uploadHistory;
   }, [uploadHistory]);
 
-  useEffect(() => {
-    if (assignedOfficerSY) {
-      setSchoolYear(assignedOfficerSY);
-    }
-  }, [assignedOfficerSY]);
-
-  const effectiveOfficerSY = useMemo(
-    () => normalizeSchoolYear(assignedOfficerSY || schoolYear),
-    [assignedOfficerSY, schoolYear]
+  const lastRowSY = useMemo(
+    () =>
+      normalizeSchoolYear(
+        lastAcademicYearRow?.school_year ?? lastAcademicYearRow?.schoolYear ?? ''
+      ),
+    [lastAcademicYearRow]
   );
 
-  const activeSchoolYear = useMemo(
+  const lastRowSemester = useMemo(
     () =>
-      String(schoolYear || '').trim().toLowerCase() === 'all'
-        ? ''
-        : normalizeSchoolYear(effectiveOfficerSY || schoolYear),
-    [schoolYear, effectiveOfficerSY]
+      normalizeSemester(
+        lastAcademicYearRow?.active_semester ??
+          lastAcademicYearRow?.semester ??
+          ''
+      ),
+    [lastAcademicYearRow]
+  );
+
+  const displayedSY = useMemo(() => {
+    const cleanSelected = normalizeSchoolYear(schoolYear);
+    if (cleanSelected) return cleanSelected;
+    if (officerAssignedSY) return officerAssignedSY;
+    if (lastRowSY) return lastRowSY;
+    return readSharedSchoolYears()[0] || '';
+  }, [schoolYear, officerAssignedSY, lastRowSY]);
+
+  const activeSchoolYear = useMemo(
+    () => normalizeSchoolYear(displayedSY),
+    [displayedSY]
   );
 
   const activeSemester = useMemo(
@@ -482,42 +567,44 @@ export default function StudentMasterlist() {
   // Write actions are allowed only when the academic year is active in the DB
   const isAcademicYearActive = useMemo(() => {
     const cleanActiveSY = normalizeSchoolYear(activeAcademicYear);
-    return Boolean(hasActiveAcademicYear && cleanActiveSY);
-  }, [hasActiveAcademicYear, activeAcademicYear]);
+    return Boolean(
+      (hasActiveAcademicYear && cleanActiveSY) ||
+        (lastAcademicYearRow && lastAcademicYearRow.is_active === true)
+    );
+  }, [hasActiveAcademicYear, activeAcademicYear, lastAcademicYearRow]);
 
-  // Import academic year strictly reflects the officer's assigned academic year when active
+  const isDisplayedSYActiveBadge = useMemo(() => {
+    if (!displayedSY || !isAcademicYearActive) return false;
+    const cleanActiveSY = normalizeSchoolYear(activeAcademicYear);
+    if (cleanActiveSY) return displayedSY === cleanActiveSY;
+    return Boolean(lastAcademicYearRow?.is_active && displayedSY === lastRowSY);
+  }, [
+    displayedSY,
+    isAcademicYearActive,
+    activeAcademicYear,
+    lastAcademicYearRow,
+    lastRowSY,
+  ]);
+
+  // Import academic year strictly reflects the active academic year from academic_years
   const activeOnlySchoolYearOptions = useMemo(() => {
     if (!isAcademicYearActive) return [];
-    const scopedSY = normalizeSchoolYear(
-      effectiveOfficerSY || activeAcademicYear
-    );
+    const scopedSY = normalizeSchoolYear(activeAcademicYear || displayedSY);
     return scopedSY ? [scopedSY] : [];
-  }, [isAcademicYearActive, effectiveOfficerSY, activeAcademicYear]);
+  }, [isAcademicYearActive, activeAcademicYear, displayedSY]);
 
   // Strictly the active semester from the database
   const activeOnlySemesterOptions = useMemo(() => {
     if (!isAcademicYearActive) return [];
-    const activeSem = normalizeSemester(activeTermSemester);
+    const activeSem = normalizeSemester(activeTermSemester || lastRowSemester);
     return activeSem ? [activeSem] : [];
-  }, [isAcademicYearActive, activeTermSemester]);
+  }, [isAcademicYearActive, activeTermSemester, lastRowSemester]);
 
   useEffect(() => {
     if (!isAcademicYearActive) {
       setIsDragging(false);
     }
   }, [isAcademicYearActive]);
-
-  const handleSchoolYearChange = useCallback(
-    (val) => {
-      const nextSY = normalizeSchoolYear(val);
-      setSelectedMasterlistId(null);
-      setViewedBatchMeta(null);
-      setSchoolYear(assignedOfficerSY || nextSY);
-      setAccountFilter('all');
-      setVerifications([]);
-    },
-    [assignedOfficerSY]
-  );
 
   const handleSemesterChange = useCallback((val) => {
     userSelectedSemRef.current = true;
@@ -528,6 +615,7 @@ export default function StudentMasterlist() {
     setVerifications([]);
   }, []);
 
+  // Load academic years from public.academic_years and resolve single academic year per officer
   useEffect(() => {
     let active = true;
 
@@ -535,27 +623,28 @@ export default function StudentMasterlist() {
       try {
         const res = await callProxy('getAcademicTerms', {
           departmentId: profile?.department_id ?? 0,
+          department_id: profile?.department_id ?? 0,
+          includeAllAcademicYears: true,
         });
         const termData = res?.data || res || {};
 
-        const ayRows = Array.isArray(termData.academicYears)
-          ? termData.academicYears
-          : [];
+        const ayRows = extractAcademicYearRows(termData);
+        const matchedOfficerRow = officerAssignedSY
+          ? ayRows.find(
+              (row) =>
+                normalizeSchoolYear(row?.school_year ?? row?.schoolYear) ===
+                officerAssignedSY
+            ) || null
+          : null;
+
+        const targetRow = matchedOfficerRow || pickLastAcademicYearRow(ayRows);
         const activeAyRow =
           ayRows.find((r) => Boolean(r?.is_active) && !r?.closed_at) || null;
 
-        const officerScopedSY = normalizeSchoolYear(
-          assignedOfficerSY ||
-            termData.officerSchoolYear ||
-            termData.officer_school_year ||
-            ''
-        );
+        const fallbackYears = Array.isArray(termData.schoolYears)
+          ? termData.schoolYears.map(normalizeSchoolYear).filter(Boolean)
+          : [];
 
-        const years = officerScopedSY
-          ? [officerScopedSY]
-          : Array.isArray(termData.schoolYears)
-            ? termData.schoolYears.map(normalizeSchoolYear).filter(Boolean)
-            : [];
         const sems = Array.isArray(termData.semesters)
           ? termData.semesters.map(normalizeSemester).filter(Boolean)
           : [];
@@ -589,59 +678,60 @@ export default function StudentMasterlist() {
             )
           : '';
 
+        const resolvedTargetSY = normalizeSchoolYear(
+          officerAssignedSY ||
+            targetRow?.school_year ||
+            targetRow?.schoolYear ||
+            (fallbackYears.length > 0
+              ? fallbackYears[fallbackYears.length - 1]
+              : '') ||
+            resolvedActiveSY
+        );
+
+        const resolvedTargetSem = normalizeSemester(
+          targetRow?.active_semester ||
+            targetRow?.semester ||
+            resolvedActiveSem
+        );
+
         if (!active) return;
 
         const confirmedActive = Boolean(isTermActive && resolvedActiveSY);
+        setLastAcademicYearRow(targetRow);
         setHasActiveAcademicYear(confirmedActive);
         setActiveAcademicYear(confirmedActive ? resolvedActiveSY : '');
         setActiveTermSemester(confirmedActive ? resolvedActiveSem : '');
+        setSchoolYear(resolvedTargetSY);
 
-        if (officerScopedSY) {
-          setSchoolYear(officerScopedSY);
-          setSchoolYearOptions([officerScopedSY]);
-        } else {
-          setSchoolYearOptions(
-            Array.from(
-              new Set([
-                ...(confirmedActive && resolvedActiveSY
-                  ? [resolvedActiveSY]
-                  : []),
-                ...years,
-              ])
-            ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
-          );
-        }
-
-        setSemesterOptions(
+        setSemesterOptions((prev) =>
           Array.from(
             new Set(
               [
                 ...DEFAULT_SEMESTERS,
+                ...(resolvedTargetSem ? [resolvedTargetSem] : []),
                 ...(confirmedActive && resolvedActiveSem
                   ? [resolvedActiveSem]
                   : []),
+                ...prev.map(normalizeSemester),
                 ...sems,
               ].filter(Boolean)
             )
           )
         );
 
-        if (
-          confirmedActive &&
-          !userSelectedSemRef.current &&
-          resolvedActiveSem
-        ) {
-          setSemester(resolvedActiveSem);
+        if (!userSelectedSemRef.current && resolvedTargetSem) {
+          setSemester(resolvedTargetSem);
         }
       } catch {
         if (!active) return;
+        setLastAcademicYearRow(null);
         setHasActiveAcademicYear(false);
         setActiveAcademicYear('');
         setActiveTermSemester('');
-        if (assignedOfficerSY) {
-          setSchoolYear(assignedOfficerSY);
-          setSchoolYearOptions([assignedOfficerSY]);
-        }
+        const shared = readSharedSchoolYears();
+        setSchoolYear(
+          officerAssignedSY || (shared.length > 0 ? shared[shared.length - 1] : '')
+        );
       } finally {
         if (active) setTermsLoaded(true);
       }
@@ -651,7 +741,7 @@ export default function StudentMasterlist() {
     return () => {
       active = false;
     };
-  }, [profile?.department_id, assignedOfficerSY]);
+  }, [profile?.department_id, officerAssignedSY]);
 
   // 1. Fetch Student Users + masterlist_entries
   const fetchTermRosterAndUsers = useCallback(async () => {
@@ -665,7 +755,7 @@ export default function StudentMasterlist() {
       const isViewingSpecificBatch =
         selectedMasterlistId !== null && selectedMasterlistId !== undefined;
       const includeAllBatchesForTerm = isViewingSpecificBatch || hasTermFilter;
-      const scopedSY = normalizeSchoolYear(effectiveOfficerSY || activeSchoolYear);
+      const scopedSY = normalizeSchoolYear(activeSchoolYear);
 
       const rawPayload = await callProxy('getOfficerMasterlistRoster', {
         departmentId: profile.department_id,
@@ -707,31 +797,6 @@ export default function StudentMasterlist() {
         if (serverActiveSem) {
           setActiveTermSemester(serverActiveSem);
         }
-      }
-
-      const lockedSY = normalizeSchoolYear(
-        assignedOfficerSY ||
-          data?.officerSchoolYear ||
-          data?.officer_school_year ||
-          ''
-      );
-      if (lockedSY) {
-        setSchoolYear(lockedSY);
-        setSchoolYearOptions([lockedSY]);
-      } else if (
-        Array.isArray(data?.availableSchoolYears) &&
-        data.availableSchoolYears.length > 0
-      ) {
-        setSchoolYearOptions((prev) =>
-          Array.from(
-            new Set([
-              ...prev,
-              ...data.availableSchoolYears
-                .map(normalizeSchoolYear)
-                .filter(Boolean),
-            ])
-          ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
-        );
       }
 
       if (
@@ -910,14 +975,12 @@ export default function StudentMasterlist() {
     profile?.department_id,
     profile?.departments?.department_code,
     selectedMasterlistId,
-    assignedOfficerSY,
-    effectiveOfficerSY,
     activeSchoolYear,
     activeSemester,
     hasTermFilter,
   ]);
 
-  // 2. Fetch Upload History scoped to Officer's Assigned SY and Selected Semester
+  // 2. Fetch Upload History scoped to Selected SY and Selected Semester
   const fetchUploadHistory = useCallback(async () => {
     if (!profile?.department_id) {
       setLoadingHistory(false);
@@ -926,7 +989,7 @@ export default function StudentMasterlist() {
     setLoadingHistory(true);
 
     try {
-      const scopedSY = normalizeSchoolYear(effectiveOfficerSY || activeSchoolYear);
+      const scopedSY = normalizeSchoolYear(activeSchoolYear);
       const rawPayload = await callProxy('getOfficerMasterlistHistory', {
         departmentId: profile.department_id,
         department_id: profile.department_id,
@@ -970,12 +1033,15 @@ export default function StudentMasterlist() {
       const usersData = Array.isArray(data?.users) ? data.users : [];
       const mlData = Array.isArray(data?.masterlists) ? data.masterlists : [];
 
-      const registeredStudentIds = new Set(
+      const activeStudentIds = new Set(
         usersData
           .filter((u) => {
             const roleObj = Array.isArray(u.roles) ? u.roles[0] : u.roles;
             const roleName = String(roleObj?.role_name || '').toLowerCase();
-            return !roleName.includes('adviser') && !roleName.includes('admin');
+            if (roleName.includes('adviser') || roleName.includes('admin')) {
+              return false;
+            }
+            return resolveAccountState(u).isAccountActive;
           })
           .map((u) => String(u.dwcc_id_number || '').trim().toLowerCase())
           .filter(Boolean)
@@ -1000,11 +1066,11 @@ export default function StudentMasterlist() {
           return id && !excludedNonStudentIds.has(id);
         });
 
-        const withoutAccountCount = studentEntries.filter((e) => {
+        const inactiveAccountCount = studentEntries.filter((e) => {
           const id = String(e.dwcc_id_number || e.student_number || '')
             .trim()
             .toLowerCase();
-          return !registeredStudentIds.has(id);
+          return !activeStudentIds.has(id);
         }).length;
 
         const dt = new Date(row.uploaded_at);
@@ -1014,14 +1080,16 @@ export default function StudentMasterlist() {
           fileName: row.file_name,
           isActive: Boolean(row.is_active),
           subtitle:
-            withoutAccountCount > 0
-              ? `${withoutAccountCount} ${
-                  withoutAccountCount === 1 ? 'student has' : 'students have'
-                } not created an account yet`
+            inactiveAccountCount > 0
+              ? `${inactiveAccountCount} ${
+                  inactiveAccountCount === 1
+                    ? 'student does'
+                    : 'students do'
+                } not have an active account yet`
               : row.is_active || index === 0
-                ? 'Active roster · All accounts registered'
+                ? 'Active roster · All accounts active'
                 : 'Inactive / Previous version',
-          isWarningSubtitle: withoutAccountCount > 0,
+          isWarningSubtitle: inactiveAccountCount > 0,
           schoolYear: normalizeSchoolYear(row.school_year),
           semester: normalizeSemester(row.semester),
           uploadDate: `${dt.toLocaleDateString('en-US', {
@@ -1033,7 +1101,7 @@ export default function StudentMasterlist() {
             minute: '2-digit',
           })}`,
           rowsParsed: studentEntries.length,
-          status: withoutAccountCount > 0 ? 'Unmatched' : 'Matched',
+          status: inactiveAccountCount > 0 ? 'Unmatched' : 'Matched',
           entries: studentEntries,
         };
       });
@@ -1045,7 +1113,7 @@ export default function StudentMasterlist() {
     } finally {
       setLoadingHistory(false);
     }
-  }, [profile?.department_id, effectiveOfficerSY, activeSchoolYear, activeSemester]);
+  }, [profile?.department_id, activeSchoolYear, activeSemester]);
 
   useEffect(() => {
     if (!termsLoaded) return;
@@ -1057,30 +1125,6 @@ export default function StudentMasterlist() {
     fetchUploadHistory();
   }, [termsLoaded, fetchUploadHistory]);
 
-  const combinedSchoolYearOptions = useMemo(() => {
-    if (effectiveOfficerSY) {
-      return [effectiveOfficerSY];
-    }
-    const derivedFromHistory = uploadHistory
-      .map((h) => normalizeSchoolYear(h.schoolYear))
-      .filter(Boolean);
-    return Array.from(
-      new Set([
-        ...(isAcademicYearActive && activeAcademicYear
-          ? [normalizeSchoolYear(activeAcademicYear)]
-          : []),
-        ...schoolYearOptions.map(normalizeSchoolYear).filter(Boolean),
-        ...derivedFromHistory,
-      ])
-    ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-  }, [
-    effectiveOfficerSY,
-    isAcademicYearActive,
-    activeAcademicYear,
-    schoolYearOptions,
-    uploadHistory,
-  ]);
-
   const headerSemesterOptions = useMemo(() => {
     const derivedFromHistory = uploadHistory
       .map((h) => normalizeSemester(h.semester))
@@ -1089,12 +1133,13 @@ export default function StudentMasterlist() {
       new Set(
         [
           ...DEFAULT_SEMESTERS,
+          ...(lastRowSemester ? [lastRowSemester] : []),
           ...semesterOptions.map(normalizeSemester).filter(Boolean),
           ...derivedFromHistory,
         ].filter(Boolean)
       )
     );
-  }, [semesterOptions, uploadHistory]);
+  }, [semesterOptions, uploadHistory, lastRowSemester]);
 
   const combinedEnrolledStudents = useMemo(() => {
     const userByStudentId = new Map();
@@ -1129,6 +1174,8 @@ export default function StudentMasterlist() {
         Boolean(matchedUser) &&
         (!entryEmail || !userEmail || entryEmail === userEmail);
 
+      const accountState = resolveAccountState(matchedUser);
+
       const resolvedGender =
         normalizeGender(entry.gender || matchedUser?.gender || '') ||
         String(entry.gender || matchedUser?.gender || '').trim() ||
@@ -1145,11 +1192,12 @@ export default function StudentMasterlist() {
           'Enrolled',
         gender: resolvedGender,
         email: entry.email || matchedUser?.email || null,
-        hasAccount: Boolean(matchedUser),
+        hasAccount: accountState.hasAccount,
+        isAccountActive: accountState.isAccountActive,
         gmailVerified:
           gmailMatches &&
           isValidDwccGmail(entry.email || matchedUser?.email || ''),
-        accountStatus: matchedUser?.account_status || 'Inactive',
+        accountStatus: accountState.accountStatus,
         inMasterlist: true,
       });
     });
@@ -1162,6 +1210,8 @@ export default function StudentMasterlist() {
             ? u.departments[0]
             : u.departments;
           const uEmail = normalizeEmail(u.email || '');
+          const accountState = resolveAccountState(u);
+
           merged.push({
             entryId: null,
             masterlistId: null,
@@ -1173,9 +1223,10 @@ export default function StudentMasterlist() {
               String(u.gender || '').trim() ||
               '—',
             email: u.email,
-            hasAccount: true,
+            hasAccount: accountState.hasAccount,
+            isAccountActive: accountState.isAccountActive,
             gmailVerified: isValidDwccGmail(uEmail),
-            accountStatus: u.account_status,
+            accountStatus: accountState.accountStatus,
             inMasterlist: false,
           });
         }
@@ -1192,12 +1243,14 @@ export default function StudentMasterlist() {
     selectedMasterlistId,
   ]);
 
-  const withAccountCount = combinedEnrolledStudents.filter(
-    (s) => s.hasAccount
-  ).length;
-  const withoutAccountCount = combinedEnrolledStudents.filter(
-    (s) => !s.hasAccount
-  ).length;
+  const activeAccountCount = useMemo(
+    () => combinedEnrolledStudents.filter((s) => s.isAccountActive).length,
+    [combinedEnrolledStudents]
+  );
+  const inactiveAccountCount = useMemo(
+    () => combinedEnrolledStudents.filter((s) => !s.isAccountActive).length,
+    [combinedEnrolledStudents]
+  );
 
   const validParsedRows = useMemo(
     () => parsedRows.filter((r) => !r.errors || r.errors.length === 0),
@@ -1212,8 +1265,8 @@ export default function StudentMasterlist() {
   const filteredRoster = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return combinedEnrolledStudents.filter((student) => {
-      if (accountFilter === 'has_account' && !student.hasAccount) return false;
-      if (accountFilter === 'no_account' && student.hasAccount) return false;
+      if (accountFilter === 'active' && !student.isAccountActive) return false;
+      if (accountFilter === 'inactive' && student.isAccountActive) return false;
 
       if (!q) return true;
       return (
@@ -1221,7 +1274,8 @@ export default function StudentMasterlist() {
         String(student.fullName || '').toLowerCase().includes(q) ||
         String(student.email || '').toLowerCase().includes(q) ||
         String(student.programYear || '').toLowerCase().includes(q) ||
-        String(student.gender || '').toLowerCase().includes(q)
+        String(student.gender || '').toLowerCase().includes(q) ||
+        String(student.accountStatus || '').toLowerCase().includes(q)
       );
     });
   }, [combinedEnrolledStudents, accountFilter, searchQuery]);
@@ -1252,7 +1306,7 @@ export default function StudentMasterlist() {
     }
     const syText = activeSchoolYear
       ? formatDisplaySY(activeSchoolYear)
-      : 'All Academic Years';
+      : 'No Academic Year';
     const semText = activeSemester ? activeSemester : 'All Semesters';
     return `${syText} · ${semText}`;
   }, [selectedMasterlistId, viewedBatchMeta, activeSchoolYear, activeSemester]);
@@ -1531,11 +1585,15 @@ export default function StudentMasterlist() {
           return;
         }
 
-        const knownIds = new Set(
-          studentUsers.map((s) =>
-            String(s.dwcc_id_number || '').trim().toLowerCase()
-          )
-        );
+        const userById = new Map();
+        const userByEmail = new Map();
+        studentUsers.forEach((s) => {
+          const sId = String(s.dwcc_id_number || '').trim().toLowerCase();
+          const sEmail = normalizeEmail(s.email || '');
+          if (sId) userById.set(sId, s);
+          if (sEmail) userByEmail.set(sEmail, s);
+        });
+
         const seenIdsMap = new Map();
         const seenEmailsMap = new Map();
 
@@ -1570,6 +1628,11 @@ export default function StudentMasterlist() {
               rowNumber,
             });
 
+            const matchedUser =
+              userById.get(cleanId.toLowerCase()) ||
+              (cleanEmail ? userByEmail.get(cleanEmail) : null);
+            const accountState = resolveAccountState(matchedUser);
+
             return {
               rowNumber,
               studentId: cleanId,
@@ -1579,7 +1642,9 @@ export default function StudentMasterlist() {
               yearLevel: cleanYear,
               gender: validation.normalizedGender,
               errors: validation.issues,
-              hasAccount: knownIds.has(cleanId.toLowerCase()),
+              hasAccount: accountState.hasAccount,
+              isAccountActive: accountState.isAccountActive,
+              accountStatus: accountState.accountStatus,
             };
           })
           .filter(Boolean);
@@ -1609,6 +1674,7 @@ export default function StudentMasterlist() {
           const rawName = getUserDisplayName(s);
           const nameCheck = validateAndFormatStandardFullName(rawName);
           const normGender = normalizeGender(s.gender || '');
+          const accountState = resolveAccountState(s);
           const rowErrors = [];
           if (!nameCheck.valid) rowErrors.push(nameCheck.error);
           if (!isValidDwccGmail(uEmail)) {
@@ -1631,7 +1697,9 @@ export default function StudentMasterlist() {
             yearLevel: '',
             gender: normGender || String(s.gender || '').trim(),
             errors: rowErrors,
-            hasAccount: true,
+            hasAccount: accountState.hasAccount,
+            isAccountActive: accountState.isAccountActive,
+            accountStatus: accountState.accountStatus,
           };
         })
       );
@@ -1701,7 +1769,10 @@ export default function StudentMasterlist() {
 
     try {
       const totalRows = validParsedRows.length;
-      const noAccountCount = validParsedRows.filter((r) => !r.hasAccount).length;
+      const activeCount = validParsedRows.filter(
+        (r) => r.isAccountActive
+      ).length;
+      const inactiveCount = totalRows - activeCount;
 
       await callProxy('saveOfficerMasterlist', {
         departmentId: profile.department_id,
@@ -1723,8 +1794,8 @@ export default function StudentMasterlist() {
           course: r.program,
           year_level: r.yearLevel,
           gender: r.gender,
-          verification_status: r.hasAccount ? 'Matched' : 'Pending',
-          verificationStatus: r.hasAccount ? 'Matched' : 'Pending',
+          verification_status: r.isAccountActive ? 'Matched' : 'Pending',
+          verificationStatus: r.isAccountActive ? 'Matched' : 'Pending',
         })),
       });
 
@@ -1734,9 +1805,7 @@ export default function StudentMasterlist() {
       setViewedBatchMeta(null);
       setUploadBanner({
         type: 'success',
-        text: `Saved ${selectedFile.name} (${totalRows} students with verified DWCC Gmail: ${
-          totalRows - noAccountCount
-        } with accounts, ${noAccountCount} ready for DWCC Gmail sign-up verification).`,
+        text: `Saved ${selectedFile.name} (${totalRows} students with verified DWCC Gmail: ${activeCount} active accounts, ${inactiveCount} inactive / awaiting sign-up).`,
       });
 
       await Promise.all([fetchTermRosterAndUsers(), fetchUploadHistory()]);
@@ -1771,15 +1840,17 @@ export default function StudentMasterlist() {
           meta: `${match.email || 'No DWCC Gmail'} · ${match.programYear}${
             match.gender && match.gender !== '—' ? ` · ${match.gender}` : ''
           } · ${
-            match.hasAccount
+            match.isAccountActive
               ? `Account Active (${match.accountStatus})`
-              : 'In Masterlist · Awaiting DWCC Gmail Sign-Up'
+              : match.hasAccount
+                ? `Account ${match.accountStatus}`
+                : 'In Masterlist · Inactive (No Portal Account)'
           }`,
           note: match.inMasterlist
             ? `Enrolled (${activeScopeLabel})`
             : 'Registered account (not in uploaded CSV)',
           status: 'eligible',
-          hasAccount: match.hasAccount,
+          isAccountActive: match.isAccountActive,
         },
         ...prev.slice(0, 3),
       ]);
@@ -1791,53 +1862,32 @@ export default function StudentMasterlist() {
           meta: 'Not found in current masterlist entries or DWCC Gmail records.',
           note: `No match in ${activeScopeLabel}`,
           status: 'not_found',
-          hasAccount: false,
+          isAccountActive: false,
         },
         ...prev.slice(0, 3),
       ]);
     }
   };
 
-  const displayedSY =
-    effectiveOfficerSY || combinedSchoolYearOptions[0] || '';
-
   const headerSelectors = (
     <div className="flex items-center gap-5 rounded-xl border border-[#DCE8E0] bg-[#F7FAF8] px-3.5 py-1.5">
       <div>
-        <label
-          htmlFor="masterlist-sy-select"
-          className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
+        <span className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none">
+          ACADEMIC YEAR
+        </span>
+        <div
+          id="masterlist-sy-display"
+          className="text-xs font-bold text-gray-900 mt-1 pr-2 flex items-center gap-1.5"
         >
-          Academic Year
-        </label>
-        {effectiveOfficerSY ? (
-          <div
-            id="masterlist-sy-select"
-            className="text-xs font-bold text-gray-900 mt-1 pr-2 flex items-center gap-1.5"
-          >
-            <span>{formatDisplaySY(effectiveOfficerSY)}</span>
-            {isAcademicYearActive &&
-              effectiveOfficerSY === activeAcademicYear && (
-                <span className="text-[10px] font-semibold text-[#1D4B2C]">
-                  (Active)
-                </span>
-              )}
-          </div>
-        ) : (
-          <select
-            id="masterlist-sy-select"
-            value={normalizeSchoolYear(schoolYear)}
-            onChange={(e) => handleSchoolYearChange(e.target.value)}
-            className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
-          >
-            <option value="">All Academic Years</option>
-            {combinedSchoolYearOptions.map((sy) => (
-              <option key={sy} value={sy}>
-                {formatDisplaySY(sy)}
-              </option>
-            ))}
-          </select>
-        )}
+          <span>
+            {displayedSY ? formatDisplaySY(displayedSY) : 'No Academic Year'}
+          </span>
+          {isDisplayedSYActiveBadge && (
+            <span className="text-[10px] font-semibold text-[#1D4B2C]">
+              (Active)
+            </span>
+          )}
+        </div>
       </div>
 
       <div className="h-6 w-px bg-[#C6DFCF]" />
@@ -1847,7 +1897,7 @@ export default function StudentMasterlist() {
           htmlFor="masterlist-sem-select"
           className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 leading-none"
         >
-          Semester
+          SEMESTER
         </label>
         <select
           id="masterlist-sem-select"
@@ -1913,7 +1963,7 @@ export default function StudentMasterlist() {
                     : `${combinedEnrolledStudents.length.toLocaleString()} enrolled students`}
                 </p>
                 <p className="text-[11px] text-[#1D4B2C]/80 mt-0.5 tabular-nums">
-                  {withAccountCount} with account · {withoutAccountCount} without account
+                  {activeAccountCount} active · {inactiveAccountCount} inactive
                 </p>
               </div>
             </div>
@@ -1978,7 +2028,7 @@ export default function StudentMasterlist() {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 w-full md:max-w-md">
               <div>
                 <label className="block text-[11px] font-semibold text-gray-700 mb-1.5">
-                  Assigned / Active Academic Year
+                  Active Academic Year
                 </label>
                 <input
                   type="text"
@@ -1986,12 +2036,7 @@ export default function StudentMasterlist() {
                   readOnly
                   value={
                     activeOnlySchoolYearOptions.length > 0
-                      ? `${formatDisplaySY(activeOnlySchoolYearOptions[0])}${
-                          isAcademicYearActive &&
-                          activeOnlySchoolYearOptions[0] === activeAcademicYear
-                            ? ' (Active)'
-                            : ''
-                        }`
+                      ? `${formatDisplaySY(activeOnlySchoolYearOptions[0])} (Active)`
                       : displayedSY
                         ? `${formatDisplaySY(displayedSY)} (Inactive)`
                         : 'No active academic year'
@@ -2292,12 +2337,12 @@ export default function StudentMasterlist() {
                     label: `All Enrolled (${combinedEnrolledStudents.length})`,
                   },
                   {
-                    id: 'has_account',
-                    label: `Has Account (${withAccountCount})`,
+                    id: 'active',
+                    label: `Active (${activeAccountCount})`,
                   },
                   {
-                    id: 'no_account',
-                    label: `No Account Yet (${withoutAccountCount})`,
+                    id: 'inactive',
+                    label: `Inactive (${inactiveAccountCount})`,
                   },
                 ].map((tab) => (
                   <button
@@ -2379,7 +2424,7 @@ export default function StudentMasterlist() {
                           {student.gender}
                         </td>
                         <td className="py-3 px-3 whitespace-nowrap text-center">
-                          {student.hasAccount ? (
+                          {student.isAccountActive ? (
                             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#E1EFE6] text-[#1D4B2C] border border-[#C6DFCF] text-[11px] font-semibold">
                               <UserCheck className="w-3 h-3" />
                               <span>{student.accountStatus}</span>
@@ -2387,7 +2432,7 @@ export default function StudentMasterlist() {
                           ) : (
                             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 border border-amber-200/80 text-[11px] font-semibold">
                               <UserX className="w-3 h-3" />
-                              <span>Inactive</span>
+                              <span>{student.accountStatus}</span>
                             </span>
                           )}
                         </td>
@@ -2828,13 +2873,13 @@ export default function StudentMasterlist() {
                             <span className="inline-block text-left px-2 py-1 rounded bg-red-100 text-red-800 text-[11px] font-medium">
                               {r.errors.join(' ')}
                             </span>
-                          ) : r.hasAccount ? (
+                          ) : r.isAccountActive ? (
                             <span className="px-2.5 py-0.5 rounded-full bg-[#E1EFE6] text-[#1D4B2C] text-[11px] font-semibold">
                               Valid · Active
                             </span>
                           ) : (
-                            <span className="px-2.5 py-0.5 rounded-full bg-[#F2F7F4] text-[#1D4B2C] text-[11px] font-semibold">
-                              Valid · Inactive
+                            <span className="px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200/80 text-[11px] font-semibold">
+                              Valid · {r.accountStatus || 'Inactive'}
                             </span>
                           )}
                         </td>

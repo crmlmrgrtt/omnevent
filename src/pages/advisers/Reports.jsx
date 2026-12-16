@@ -20,8 +20,6 @@ import { exportSystemReportPdf } from '../../utils/ExportReportsPdf';
 import { exportSystemReportCsv } from '../../utils/ExportReportsCsv';
 import { ADVISER_NAV_ITEMS } from './Overview';
 
-const SHARED_SY_STORAGE_KEY = 'omnevent_shared_academic_years_v1';
-const SHARED_ACTIVE_SY_KEY = 'omnevent_shared_active_sy_v1';
 const SEMESTER_OPTIONS = ['1st Semester', '2nd Semester'];
 const REQUIREMENT_TYPE_OPTIONS = [
   'Optional',
@@ -67,12 +65,20 @@ function isSummerSemester(sem) {
 function sanitizeSemester(sem) {
   const clean = String(sem || '').trim();
   if (!clean || isSummerSemester(clean)) return '';
+  const lower = clean.toLowerCase();
+  if (lower === '1st' || lower === '1st sem' || lower === '1st semester') {
+    return '1st Semester';
+  }
+  if (lower === '2nd' || lower === '2nd sem' || lower === '2nd semester') {
+    return '2nd Semester';
+  }
   return clean;
 }
 
 const normalizeSchoolYear = (sy) =>
   String(sy || '')
     .replace(/\s*[–—-]\s*/g, '-')
+    .replace(/\s+/g, '')
     .trim();
 
 const formatDisplaySchoolYear = (sy) => {
@@ -80,6 +86,71 @@ const formatDisplaySchoolYear = (sy) => {
   const match = clean.match(/^(\d{4})-(\d{4})$/);
   return match ? `${match[1]} – ${match[2]}` : clean || 'All Academic Years';
 };
+
+function compareAcademicYearsDesc(a, b) {
+  return String(b || '').localeCompare(String(a || ''), undefined, {
+    numeric: true,
+  });
+}
+
+function extractAcademicYearRowsFromDatabase(sourceObj = {}) {
+  if (!sourceObj || typeof sourceObj !== 'object') return [];
+  const rawRows = Array.isArray(sourceObj.academic_years)
+    ? sourceObj.academic_years
+    : Array.isArray(sourceObj.academicYears)
+      ? sourceObj.academicYears
+      : [];
+
+  return rawRows.filter(
+    (row) => row && typeof row === 'object' && Boolean(row.school_year)
+  );
+}
+
+function getNumericAcademicYearId(row) {
+  if (!row || typeof row !== 'object') return null;
+  const num = Number(row.academic_year_id);
+  return Number.isFinite(num) ? num : null;
+}
+
+function sortAcademicYearRowsByInsertionOrder(rows = []) {
+  return [...rows].sort((a, b) => {
+    const idA = getNumericAcademicYearId(a);
+    const idB = getNumericAcademicYearId(b);
+    if (idA !== null && idB !== null && idA !== idB) {
+      return idA - idB;
+    }
+    const createdA = a?.created_at ? new Date(a.created_at).getTime() : 0;
+    const createdB = b?.created_at ? new Date(b.created_at).getTime() : 0;
+    return createdA - createdB;
+  });
+}
+
+function getLastAcademicYearRow(rows = []) {
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  const ordered = sortAcademicYearRowsByInsertionOrder(rows);
+  return ordered[ordered.length - 1] || null;
+}
+
+function extractSchoolYearsFromRows(rows = []) {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  const years = rows
+    .map((row) => normalizeSchoolYear(row?.school_year || ''))
+    .filter(Boolean);
+
+  return Array.from(new Set(years)).sort(compareAcademicYearsDesc);
+}
+
+function pickLastAcademicYearAndSemester(rows = []) {
+  const lastRow = getLastAcademicYearRow(rows);
+  if (!lastRow) {
+    return { schoolYear: '', semester: '' };
+  }
+
+  return {
+    schoolYear: normalizeSchoolYear(lastRow.school_year || ''),
+    semester: sanitizeSemester(lastRow.active_semester || ''),
+  };
+}
 
 function getSchoolYearFromDate(dateStr) {
   if (!dateStr) return '';
@@ -236,32 +307,6 @@ function normalizeCertificateStatus(cert) {
   if (raw === 'delivered' || raw === 'sent') return 'Sent';
   if (raw === 'failed') return 'Failed';
   return 'Pending';
-}
-
-function readSharedSchoolYears() {
-  try {
-    const years = new Set();
-    const rawList = localStorage.getItem(SHARED_SY_STORAGE_KEY);
-    if (rawList) {
-      const parsed = JSON.parse(rawList);
-      if (Array.isArray(parsed)) {
-        parsed.forEach((y) => {
-          const norm = normalizeSchoolYear(y);
-          if (norm) years.add(norm);
-        });
-      }
-    }
-    const activeSY = normalizeSchoolYear(
-      localStorage.getItem(SHARED_ACTIVE_SY_KEY) || ''
-    );
-    if (activeSY) years.add(activeSY);
-
-    return Array.from(years).sort((a, b) =>
-      b.localeCompare(a, undefined, { numeric: true })
-    );
-  } catch {
-    return [];
-  }
 }
 
 function parseLikertScore(answerText = '') {
@@ -447,17 +492,17 @@ export default function AdviserReports() {
 
   const userSelectedSYRef = useRef(false);
   const userSelectedSemRef = useRef(false);
+  const lastAcademicYearAppliedRef = useRef(false);
 
   const [schoolYear, setSchoolYear] = useState('');
   const [semester, setSemester] = useState('');
-  const [availableSchoolYears, setAvailableSchoolYears] = useState(() =>
-    readSharedSchoolYears()
-  );
+  const [availableSchoolYears, setAvailableSchoolYears] = useState([]);
+  const [semesterBySchoolYear, setSemesterBySchoolYear] = useState({});
   const [availableSemesters, setAvailableSemesters] = useState(SEMESTER_OPTIONS);
   const [termsLoaded, setTermsLoaded] = useState(false);
 
   const [activeTab, setActiveTab] = useState('events');
-  const [evalSubView, setEvalSubView] = useState('questions'); // 'questions' | 'students'
+  const [evalSubView, setEvalSubView] = useState('questions');
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [lastUpdatedAt, setLastUpdatedAt] = useState(null);
@@ -509,10 +554,18 @@ export default function AdviserReports() {
       4
   );
 
-  const handleSchoolYearFilterChange = useCallback((nextVal) => {
-    userSelectedSYRef.current = true;
-    setSchoolYear(normalizeSchoolYear(nextVal));
-  }, []);
+  const handleSchoolYearFilterChange = useCallback(
+    (nextVal) => {
+      userSelectedSYRef.current = true;
+      const cleanSY = normalizeSchoolYear(nextVal);
+      setSchoolYear(cleanSY);
+
+      if (!userSelectedSemRef.current && cleanSY && semesterBySchoolYear[cleanSY]) {
+        setSemester(semesterBySchoolYear[cleanSY]);
+      }
+    },
+    [semesterBySchoolYear]
+  );
 
   const handleSemesterFilterChange = useCallback((nextVal) => {
     userSelectedSemRef.current = true;
@@ -521,66 +574,71 @@ export default function AdviserReports() {
 
   useEffect(() => {
     let active = true;
-    async function loadAcademicTerms() {
+
+    async function loadAcademicYearsFromTable() {
       try {
-        const res = await callProxy('getAcademicTerms', { departmentId });
+        const res = await callProxy('getAcademicTerms', {
+          departmentId,
+          table: 'academic_years',
+          sourceTable: 'academic_years',
+        });
         const termData = res?.data || res || {};
-        const fromRows = Array.isArray(termData.academicYears)
-          ? termData.academicYears.map((row) =>
-              normalizeSchoolYear(row?.school_year)
-            )
-          : [];
-        const years = Array.isArray(termData.schoolYears)
-          ? termData.schoolYears.map(normalizeSchoolYear).filter(Boolean)
-          : [];
-        const validYears = Array.from(
-          new Set([...fromRows, ...years].filter(Boolean))
-        ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+        const ayRows = extractAcademicYearRowsFromDatabase(termData);
+        const yearsFromTable = extractSchoolYearsFromRows(ayRows);
+        const lastTerm = pickLastAcademicYearAndSemester(ayRows);
 
-        const sems = Array.isArray(termData.semesters)
-          ? termData.semesters.map(sanitizeSemester).filter(Boolean)
-          : [];
-
-        const activeRow = Array.isArray(termData.academicYears)
-          ? termData.academicYears.find((r) => Boolean(r?.is_active))
-          : null;
-        const activeFromApi = normalizeSchoolYear(
-          termData.activeSchoolYear || activeRow?.school_year || ''
-        );
+        const semMap = {};
+        const semsFromTable = [];
+        sortAcademicYearRowsByInsertionOrder(ayRows).forEach((row) => {
+          const sy = normalizeSchoolYear(row?.school_year || '');
+          const sem = sanitizeSemester(row?.active_semester || '');
+          if (sy && sem) {
+            semMap[sy] = sem;
+          }
+          if (sem && !semsFromTable.includes(sem)) {
+            semsFromTable.push(sem);
+          }
+        });
 
         if (!active) return;
 
-        setAvailableSchoolYears((prev) =>
-          Array.from(
-            new Set([...validYears, ...prev, ...readSharedSchoolYears()])
-          ).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
-        );
-
-        if (sems.length > 0) {
+        setAvailableSchoolYears(yearsFromTable);
+        setSemesterBySchoolYear(semMap);
+        if (semsFromTable.length > 0 || lastTerm.semester) {
           setAvailableSemesters(
-            Array.from(new Set([...SEMESTER_OPTIONS, ...sems]))
+            Array.from(
+              new Set([
+                ...SEMESTER_OPTIONS,
+                ...(lastTerm.semester ? [lastTerm.semester] : []),
+                ...semsFromTable,
+              ])
+            )
           );
         }
 
-        if (!userSelectedSYRef.current) {
-          const nextSY = normalizeSchoolYear(
-            activeFromApi || validYears[0] || ''
-          );
-          if (nextSY) setSchoolYear((prev) => prev || nextSY);
-        }
-        if (!userSelectedSemRef.current) {
-          const nextSem = sanitizeSemester(
-            termData.activeSemester || activeRow?.active_semester || ''
-          );
-          if (nextSem) setSemester((prev) => prev || nextSem);
+        if (!lastAcademicYearAppliedRef.current) {
+          lastAcademicYearAppliedRef.current = true;
+          if (!userSelectedSYRef.current) {
+            setSchoolYear(lastTerm.schoolYear);
+          }
+          if (!userSelectedSemRef.current) {
+            setSemester(lastTerm.semester);
+          }
         }
       } catch {
-        // Retain fallback school years
+        if (!active) return;
+        setAvailableSchoolYears([]);
+        if (!lastAcademicYearAppliedRef.current) {
+          lastAcademicYearAppliedRef.current = true;
+          if (!userSelectedSYRef.current) setSchoolYear('');
+          if (!userSelectedSemRef.current) setSemester('');
+        }
       } finally {
         if (active) setTermsLoaded(true);
       }
     }
-    loadAcademicTerms();
+
+    loadAcademicYearsFromTable();
     return () => {
       active = false;
     };
@@ -589,10 +647,12 @@ export default function AdviserReports() {
   const semesterOptions = useMemo(() => {
     const base =
       availableSemesters.length > 0
-        ? availableSemesters.filter((s) => !isSummerSemester(s))
+        ? availableSemesters.map(sanitizeSemester).filter(Boolean)
         : SEMESTER_OPTIONS;
     const cleanSem = sanitizeSemester(semester);
-    return cleanSem && !base.includes(cleanSem) ? [cleanSem, ...base] : base;
+    const merged =
+      cleanSem && !base.includes(cleanSem) ? [cleanSem, ...base] : base;
+    return Array.from(new Set([...merged, ...SEMESTER_OPTIONS]));
   }, [availableSemesters, semester]);
 
   const loadAllDepartmentData = useCallback(
@@ -640,6 +700,32 @@ export default function AdviserReports() {
             certPayload?.department ||
             null
         );
+
+        // Keep academic_years source strictly from academic_years table rows if returned
+        const payloadAyRows = extractAcademicYearRowsFromDatabase(evPayload);
+        if (payloadAyRows.length > 0) {
+          const yearsFromPayload = extractSchoolYearsFromRows(payloadAyRows);
+          setAvailableSchoolYears(yearsFromPayload);
+
+          const semMap = {};
+          sortAcademicYearRowsByInsertionOrder(payloadAyRows).forEach((row) => {
+            const sy = normalizeSchoolYear(row?.school_year || '');
+            const sem = sanitizeSemester(row?.active_semester || '');
+            if (sy && sem) semMap[sy] = sem;
+          });
+          setSemesterBySchoolYear((prev) => ({ ...prev, ...semMap }));
+
+          if (!lastAcademicYearAppliedRef.current) {
+            const lastTerm = pickLastAcademicYearAndSemester(payloadAyRows);
+            lastAcademicYearAppliedRef.current = true;
+            if (!userSelectedSYRef.current) {
+              setSchoolYear(lastTerm.schoolYear);
+            }
+            if (!userSelectedSemRef.current) {
+              setSemester(lastTerm.semester);
+            }
+          }
+        }
 
         const rawEvents = Array.isArray(evPayload?.events)
           ? evPayload.events
@@ -1337,9 +1423,7 @@ export default function AdviserReports() {
         const hay = `${row.academicYear} ${row.dwccIdNumber} ${row.fullname} ${row.email} ${row.accountStatus} ${row.latestAuditAction}`.toLowerCase();
         return hay.includes(q);
       })
-      .sort((a, b) =>
-        b.rawSY.localeCompare(a.rawSY, undefined, { numeric: true })
-      );
+      .sort((a, b) => compareAcademicYearsDesc(a.rawSY, b.rawSY));
   }, [
     membersList,
     auditLogsList,
@@ -1421,7 +1505,7 @@ export default function AdviserReports() {
   );
 
   const displaySY = formatDisplaySchoolYear(normalizedSchoolYear);
-  const displaySem = sanitizeSemester(semester) || '1st & 2nd Semesters';
+  const displaySem = sanitizeSemester(semester) || 'All Semesters';
   const activeTermLabel = `${displaySY} · ${displaySem}`;
 
   const syncedTimestampText = useMemo(() => {
@@ -1437,7 +1521,7 @@ export default function AdviserReports() {
 
   const buildExportPayload = () => {
     const sySlug = normalizedSchoolYear || 'All_Years';
-    const semSlug = (sanitizeSemester(semester) || '1st_2nd_Sem').replace(
+    const semSlug = (sanitizeSemester(semester) || 'All_Semesters').replace(
       /\s+/g,
       '_'
     );
@@ -1673,7 +1757,7 @@ export default function AdviserReports() {
             onChange={(e) => handleSchoolYearFilterChange(e.target.value)}
             className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer mt-1 pr-2"
           >
-            <option value="">All School Years</option>
+            <option value="">All Academic Years</option>
             {availableSchoolYears.map((yr) => {
               const norm = normalizeSchoolYear(yr);
               return (
@@ -1957,7 +2041,6 @@ export default function AdviserReports() {
 
           {/* CONTEXTUAL FILTER TOOLBAR PER TAB */}
           <div className="flex flex-wrap items-center gap-2.5">
-            {/* Search Input */}
             <div className="relative flex-1 min-w-[210px]">
               <Search className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
@@ -2177,9 +2260,8 @@ export default function AdviserReports() {
             )}
           </div>
 
-          {/* DATA TABLES (Proportional column widths fitted cleanly to container) */}
+          {/* DATA TABLES */}
           <div className="overflow-x-auto border border-gray-200/90 rounded-xl shadow-2xs">
-            {/* 1. DEPARTMENT EVENTS & PARTICIPATION SUMMARY */}
             {activeTab === 'events' && (
               <table className="w-full table-fixed text-left border-collapse text-xs">
                 <colgroup>
@@ -2300,7 +2382,6 @@ export default function AdviserReports() {
               </table>
             )}
 
-            {/* 2. EVENT EVALUATION & CERTIFICATION SUMMARY */}
             {activeTab === 'evaluations' && (
               <table className="w-full table-fixed text-left border-collapse text-xs">
                 <colgroup>
@@ -2399,7 +2480,6 @@ export default function AdviserReports() {
               </table>
             )}
 
-            {/* 3A. EVALUATION QUESTION & MEAN SCORE BREAKDOWN */}
             {activeTab === 'question_breakdown' && evalSubView === 'questions' && (
               <table className="w-full table-fixed text-left border-collapse text-xs">
                 <colgroup>
@@ -2485,7 +2565,6 @@ export default function AdviserReports() {
               </table>
             )}
 
-            {/* 3B. INDIVIDUAL STUDENT EVALUATION RESPONSES */}
             {activeTab === 'question_breakdown' && evalSubView === 'students' && (
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
@@ -2587,7 +2666,6 @@ export default function AdviserReports() {
               </table>
             )}
 
-            {/* 4. COMBINED DEPARTMENTAL OFFICER TERM & HANDOVER AUDIT LEDGER */}
             {activeTab === 'officer_handover' && (
               <table className="w-full table-fixed text-left border-collapse text-xs">
                 <colgroup>
