@@ -22,6 +22,7 @@ import {
   AlertCircle,
   LayoutTemplate,
   FilePlus2,
+  EyeOff,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
 import { useAuth } from '../../context/AuthContext';
@@ -38,10 +39,10 @@ const DEFAULT_EVAL_QUESTIONS = [
   {
     localId: 'q-1',
     text: 'Are you satisfied with the event?',
-    type: 'Likert scale',
+    type: 'Multiple choice',
     choiceMode: 'radio',
     required: true,
-    options: ['Option 1', 'Option 2'],
+    options: ['Very Satisfied', 'Satisfied', 'Neutral', 'Dissatisfied'],
   },
   {
     localId: 'q-2',
@@ -52,14 +53,6 @@ const DEFAULT_EVAL_QUESTIONS = [
     options: ['Option 1', 'Option 2'],
   },
 ];
-
-// Eligible event statuses for this page:
-// - 'Approved': to be published (pending publishing)
-// - 'Published': ongoing / live event on the student portal
-const PUBLISHABLE_OR_ONGOING_EVENT_STATUSES = new Set([
-  'Approved',
-  'Published',
-]);
 
 function normalizeStatusLower(val = '') {
   return String(val || '').trim().toLowerCase();
@@ -85,11 +78,14 @@ function resolveEventLifecycleStatus(eventObj) {
   ) {
     return 'Cancelled';
   }
+  if (eventStatusLower === 'unpublished') {
+    return 'Unpublished';
+  }
   if (approvalLower === 'approved' || eventStatusLower === 'approved') {
     return 'Approved';
   }
 
-  return rawApprovalStatus || rawEventStatus || '';
+  return rawApprovalStatus || rawEventStatus || 'Unpublished';
 }
 
 function isSummerTerm(value = '') {
@@ -127,54 +123,25 @@ function getClearancesArray(eventObj) {
   return [];
 }
 
-function pickActiveClearance(eventObj) {
-  const clearances = getClearancesArray(eventObj).filter(
-    (c) => normalizeStatusLower(c.clearance_status) !== 'superseded'
+function getActiveClearances(eventObj) {
+  return getClearancesArray(eventObj).filter(
+    (c) => normalizeStatusLower(c?.clearance_status) !== 'superseded'
   );
+}
+
+function pickActiveClearance(eventObj) {
+  const clearances = getActiveClearances(eventObj);
   return (
     clearances.find(
-      (c) => normalizeStatusLower(c.clearance_status) === 'approved'
+      (c) => normalizeStatusLower(c?.clearance_status) === 'approved'
     ) ||
     clearances.find(
       (c) =>
-        normalizeStatusLower(c.clearance_status) === 'no approval required'
+        normalizeStatusLower(c?.clearance_status) === 'no approval required'
     ) ||
     clearances[0] ||
     null
   );
-}
-
-function isEventApprovedWithApprovedFacility(eventObj) {
-  if (!eventObj) return false;
-
-  const status = resolveEventLifecycleStatus(eventObj);
-  if (!PUBLISHABLE_OR_ONGOING_EVENT_STATUSES.has(status)) {
-    return false;
-  }
-
-  if (isOnlineEventModality(eventObj)) {
-    return true;
-  }
-
-  const clearances = getClearancesArray(eventObj).filter(
-    (c) => normalizeStatusLower(c.clearance_status) !== 'superseded'
-  );
-
-  if (clearances.length > 0) {
-    const sorted = [...clearances].sort((a, b) => {
-      const tA = a?.created_at ? new Date(a.created_at).getTime() : 0;
-      const tB = b?.created_at ? new Date(b.created_at).getTime() : 0;
-      return (
-        tB - tA || Number(b?.clearance_id || 0) - Number(a?.clearance_id || 0)
-      );
-    });
-    const latestStatus = normalizeStatusLower(sorted[0]?.clearance_status);
-    return (
-      latestStatus === 'approved' || latestStatus === 'no approval required'
-    );
-  }
-
-  return false;
 }
 
 function resolveEventReferenceDate(eventObj) {
@@ -316,15 +283,13 @@ function fileToBase64(file) {
 }
 
 function dbTypeToUi(dbType) {
-  if (dbType === 'Multiple Choice') return 'Multiple choice';
   if (dbType === 'Open Text') return 'Open ended';
-  return 'Likert scale';
+  return 'Multiple choice';
 }
 
 function uiTypeToDb(uiType) {
-  if (uiType === 'Multiple choice') return 'Multiple Choice';
   if (uiType === 'Open ended') return 'Open Text';
-  return 'Likert Scale';
+  return 'Multiple Choice';
 }
 
 function normalizeQuestionOptions(rawOptions) {
@@ -437,6 +402,8 @@ export default function Publish() {
   const evalScrollContainerRef = useRef(null);
   const userSelectedSYRef = useRef(false);
   const userSelectedSemRef = useRef(false);
+  const activeEventRef = useRef(null);
+  const lastLoadedSetupEventIdRef = useRef('');
 
   const redirectedRef = useRef(readRedirectedEventContext());
   const targetEventId = redirectedRef.current.eventId;
@@ -512,6 +479,8 @@ export default function Publish() {
   const [activeFieldIdx, setActiveFieldIdx] = useState(0);
 
   const [publishingEvent, setPublishingEvent] = useState(false);
+  const [unpublishingEvent, setUnpublishingEvent] = useState(false);
+  const [showUnpublishModal, setShowUnpublishModal] = useState(false);
   const [isPublishedLive, setIsPublishedLive] = useState(false);
   const [banner, setBanner] = useState(null);
 
@@ -557,6 +526,14 @@ export default function Publish() {
     return redirectedRef.current.initialEvent || null;
   }, [deptEvents, targetEventId]);
 
+  const activeEventId = activeEvent
+    ? String(activeEvent.event_id ?? activeEvent.id ?? '').trim()
+    : '';
+
+  useEffect(() => {
+    activeEventRef.current = activeEvent;
+  }, [activeEvent]);
+
   const combinedSchoolYearOptions = useMemo(() => {
     const derivedFromEvents = deptEvents
       .map((ev) =>
@@ -596,11 +573,6 @@ export default function Publish() {
 
   const isOnlineEvent = useMemo(
     () => isOnlineEventModality(activeEvent),
-    [activeEvent]
-  );
-
-  const isEligibleToPublish = useMemo(
-    () => isEventApprovedWithApprovedFacility(activeEvent),
     [activeEvent]
   );
 
@@ -841,7 +813,10 @@ export default function Publish() {
   };
 
   useEffect(() => {
-    if (!activeEvent) {
+    const currentEvent = activeEventRef.current;
+
+    if (!activeEventId || !currentEvent) {
+      lastLoadedSetupEventIdRef.current = '';
       setFinalDescription('');
       setSelectedVenueId('');
       setVenueEventDate('');
@@ -859,21 +834,27 @@ export default function Publish() {
       return;
     }
 
-    const activeClearance = pickActiveClearance(activeEvent);
-    const dbStatus = resolveEventLifecycleStatus(activeEvent);
+    // Prevent re-fetching the same event when deptEvents updates in place
+    if (lastLoadedSetupEventIdRef.current === activeEventId) {
+      return;
+    }
+    lastLoadedSetupEventIdRef.current = activeEventId;
+
+    const activeClearance = pickActiveClearance(currentEvent);
+    const dbStatus = resolveEventLifecycleStatus(currentEvent);
     const dbPublished = dbStatus === 'Published';
 
     const resolvedVenueDate = activeClearance?.event_date
       ? String(activeClearance.event_date).slice(0, 10)
-      : activeEvent.proposed_event_date
-      ? String(activeEvent.proposed_event_date).slice(0, 10)
-      : activeEvent.event_date
-      ? String(activeEvent.event_date).slice(0, 10)
+      : currentEvent.proposed_event_date
+      ? String(currentEvent.proposed_event_date).slice(0, 10)
+      : currentEvent.event_date
+      ? String(currentEvent.event_date).slice(0, 10)
       : '';
 
     const nextReqType =
-      String(activeEvent.requirement_type || '').trim() || 'Optional';
-    const parsedYear = Number(activeEvent.required_year_level);
+      String(currentEvent.requirement_type || '').trim() || 'Optional';
+    const parsedYear = Number(currentEvent.required_year_level);
     const nextReqYear =
       nextReqType === 'Year Level Required' &&
       Number.isInteger(parsedYear) &&
@@ -883,14 +864,14 @@ export default function Publish() {
 
     setFinalDescription(
       String(
-        activeEvent.description ?? activeEvent.event_description ?? ''
+        currentEvent.description ?? currentEvent.event_description ?? ''
       ).trim()
     );
     setSelectedVenueId(
       activeClearance?.venue_id != null
         ? String(activeClearance.venue_id)
-        : activeEvent.venue_id != null
-        ? String(activeEvent.venue_id)
+        : currentEvent.venue_id != null
+        ? String(currentEvent.venue_id)
         : ''
     );
     setVenueEventDate(resolvedVenueDate);
@@ -905,7 +886,7 @@ export default function Publish() {
         : ''
     );
 
-    setExistingBannerUrl(activeEvent.banner_url || '');
+    setExistingBannerUrl(currentEvent.banner_url || '');
     setPosterFiles((prev) => {
       prev.forEach((p) => p.previewUrl && URL.revokeObjectURL(p.previewUrl));
       return [];
@@ -916,23 +897,23 @@ export default function Publish() {
       return '';
     });
     setCertificateMessage(
-      activeEvent.certificate_message ||
-        activeEvent.certificate_delivery_message ||
+      currentEvent.certificate_message ||
+        currentEvent.certificate_delivery_message ||
         DEFAULT_CERTIFICATE_MESSAGE
     );
     setParticipantCap(
-      activeEvent.max_registration_limit
-        ? String(activeEvent.max_registration_limit)
+      currentEvent.max_registration_limit
+        ? String(currentEvent.max_registration_limit)
         : ''
     );
     setCutoffDate(
       extractCutoffDatePart(
-        activeEvent.registration_deadline,
+        currentEvent.registration_deadline,
         resolvedVenueDate
       )
     );
-    setCutoffTime(extractCutoffTimePart(activeEvent.registration_deadline));
-    setAudienceScope(activeEvent.audience_scope || 'Department Exclusive');
+    setCutoffTime(extractCutoffTimePart(currentEvent.registration_deadline));
+    setAudienceScope(currentEvent.audience_scope || 'Department Exclusive');
     setRequirementType(nextReqType);
     setRequiredYearLevel(nextReqYear);
     setIsPublishedLive(dbPublished);
@@ -943,11 +924,9 @@ export default function Publish() {
       try {
         const [setup, tplRes] = await Promise.all([
           callProxy('getEventPublishSetup', {
-            eventId: activeEvent.event_id,
+            eventId: activeEventId,
             departmentId: profile?.department_id ?? null,
-            templateId: activeEvent.template_id || null,
-            approvalStatus: dbStatus || activeEvent.approval_status,
-            eventStatus: dbStatus || activeEvent.event_status,
+            templateId: currentEvent.template_id || null,
           }),
           callProxy('getEvaluationTemplates', {
             departmentId: profile?.department_id ?? null,
@@ -980,8 +959,8 @@ export default function Publish() {
           );
         }
 
-        if (setup?.facilityClearance || setup?.clearance) {
-          const fc = setup.facilityClearance || setup.clearance;
+        const fc = setup?.facilityClearance || setup?.clearance;
+        if (fc) {
           if (fc.venue_id != null) setSelectedVenueId(String(fc.venue_id));
           if (fc.event_date) {
             const fcDate = String(fc.event_date).slice(0, 10);
@@ -992,13 +971,36 @@ export default function Publish() {
             setVenueStartTime(String(fc.start_time).slice(0, 5));
           }
           if (fc.end_time) setVenueEndTime(String(fc.end_time).slice(0, 5));
+
+          setDeptEvents((prev) =>
+            prev.map((ev) => {
+              if (String(ev.event_id) !== activeEventId) {
+                return ev;
+              }
+              const nextClearances = Array.isArray(
+                setupEvent?.facility_clearances
+              )
+                ? setupEvent.facility_clearances
+                : getActiveClearances(ev).length > 0
+                ? [...getActiveClearances(ev), fc]
+                : [fc];
+
+              return {
+                ...ev,
+                ...(setupEvent?.event_status
+                  ? { event_status: setupEvent.event_status }
+                  : {}),
+                facility_clearances: nextClearances,
+              };
+            })
+          );
         }
 
         const boundTemplateId =
           setup?.templateId ??
           setup?.template_id ??
           setupEvent?.template_id ??
-          activeEvent?.template_id ??
+          currentEvent?.template_id ??
           '';
 
         if (
@@ -1074,7 +1076,7 @@ export default function Publish() {
     return () => {
       cancelled = true;
     };
-  }, [activeEvent, profile?.department_id]);
+  }, [activeEventId, profile?.department_id]);
 
   const applyTextFormat = (formatType) => {
     const el = descTextareaRef.current;
@@ -1205,8 +1207,8 @@ export default function Publish() {
       {
         localId: `q-${Date.now()}`,
         text: '',
-        type: 'Likert scale',
-        choiceMode: 'radio',
+        type: 'Multiple choice',
+        choiceMode: 'checkbox',
         required: true,
         options: ['Option 1', 'Option 2'],
       },
@@ -1347,16 +1349,6 @@ export default function Publish() {
 
   const handlePublishEvent = async () => {
     if (!activeEvent || !profile?.user_id) return;
-
-    if (!isEventApprovedWithApprovedFacility(activeEvent)) {
-      setBanner({
-        type: 'error',
-        text: isOnlineEventModality(activeEvent)
-          ? 'The online event proposal must be approved before publishing.'
-          : 'Both the event proposal and facility request must be approved before publishing.',
-      });
-      return;
-    }
 
     setPublishingEvent(true);
     setBanner(null);
@@ -1524,6 +1516,46 @@ export default function Publish() {
     }
   };
 
+  const handleUnpublishEvent = async () => {
+    if (!activeEvent || !profile?.user_id || !isPublishedLive) return;
+
+    setUnpublishingEvent(true);
+    setBanner(null);
+
+    try {
+      const resolvedPublishSY = normalizeSchoolYear(
+        schoolYear || officerAssignedSY
+      );
+
+      await callProxy('saveEventPublishSetup', {
+        eventId: activeEvent.event_id,
+        eventTitle: activeEvent.title,
+        publishNow: false,
+        eventStatus: 'Unpublished',
+        event_status: 'Unpublished',
+        approvalStatus: activeEvent.approval_status || 'Approved',
+        schoolYear: resolvedPublishSY,
+        semester: normalizeSemester(semester),
+      });
+
+      setIsPublishedLive(false);
+      setShowUnpublishModal(false);
+      setBanner({
+        type: 'success',
+        text: `${activeEvent.title} (${activeEvent.event_id}) has been unpublished and removed from the student portal.`,
+      });
+
+      await fetchDepartmentEvents();
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: `Failed to unpublish event: ${err?.message || 'Unknown error'}`,
+      });
+    } finally {
+      setUnpublishingEvent(false);
+    }
+  };
+
   const resolvedEventDate = useMemo(() => {
     if (venueEventDate) return formatDateDisplay(venueEventDate);
     if (!activeEvent) return 'TBD';
@@ -1646,45 +1678,50 @@ export default function Publish() {
 
             {activeEvent && (
               <div className="pt-1.5">
-                {isEligibleToPublish ? (
-                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#F2F7F4] border border-[#DCE8E0] text-[#1D4B2C] text-[11px] font-semibold">
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>
-                      {isPublishedLive
-                        ? 'Ongoing Event — Live on Student Portal'
-                        : isOnlineEvent
-                        ? 'Ready to Publish — Online Event Approved'
-                        : 'Ready to Publish — Event & Facility Approved'}
-                    </span>
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#F2F7F4] border border-[#DCE8E0] text-[#1D4B2C] text-[11px] font-semibold">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>
+                    {isPublishedLive
+                      ? 'Ongoing Event — Live on Student Portal'
+                      : isOnlineEvent
+                      ? 'Ready to Publish — Online Event'
+                      : 'Ready to Publish'}
                   </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FBF4E4] text-[#8A5D10] border border-[#F1E1BE] text-[11px] font-semibold">
-                    <Lock className="w-3.5 h-3.5" />
-                    <span>
-                      Locked — Approved event and facility clearance required
-                    </span>
-                  </span>
-                )}
+                </span>
               </div>
             )}
           </div>
 
           <div className="flex flex-col items-start lg:items-end gap-1.5 shrink-0">
-            <button
-              type="button"
-              disabled={!activeEvent || !isEligibleToPublish || publishingEvent}
-              onClick={handlePublishEvent}
-              className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold transition-colors disabled:opacity-40 cursor-pointer"
-            >
-              <span>
-                {publishingEvent
-                  ? 'Publishing...'
-                  : isPublishedLive
-                  ? 'Update Published Event'
-                  : 'Publish Event'}
-              </span>
-              <ArrowUpRight className="w-3.5 h-3.5" />
-            </button>
+            <div className="flex items-center gap-2.5 flex-wrap">
+              {isPublishedLive && (
+                <button
+                  type="button"
+                  disabled={!activeEvent || publishingEvent || unpublishingEvent}
+                  onClick={() => setShowUnpublishModal(true)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-semibold transition-colors disabled:opacity-40 cursor-pointer"
+                >
+                  <EyeOff className="w-3.5 h-3.5" />
+                  <span>Unpublish Event</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={!activeEvent || publishingEvent || unpublishingEvent}
+                onClick={handlePublishEvent}
+                className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-[#1D4B2C] hover:bg-[#153921] text-white text-xs font-semibold transition-colors disabled:opacity-40 cursor-pointer"
+              >
+                <span>
+                  {publishingEvent
+                    ? 'Publishing...'
+                    : isPublishedLive
+                    ? 'Update Published Event'
+                    : 'Publish Event'}
+                </span>
+                <ArrowUpRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
 
             <span className="text-[11px] text-gray-400">
               {isPublishedLive
@@ -1737,7 +1774,7 @@ export default function Publish() {
                   {activeEvent.event_id} · {activeRequirementSummary} · Status:{' '}
                   {isPublishedLive
                     ? 'Ongoing (Published)'
-                    : 'To Be Published (Approved)'}{' '}
+                    : 'To Be Published (Unpublished)'}{' '}
                   · {resolvedVenueLabel} · {departmentName}
                 </p>
               </div>
@@ -2336,19 +2373,39 @@ export default function Publish() {
 
                           <div className="flex items-center gap-1.5">
                             <select
-                              value={q.type}
-                              onChange={(e) =>
-                                handleUpdateQuestion(idx, {
-                                  type: e.target.value,
-                                })
+                              value={
+                                q.type === 'Open ended'
+                                  ? 'open'
+                                  : q.choiceMode === 'checkbox'
+                                  ? 'checkbox'
+                                  : 'radio'
                               }
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (val === 'open') {
+                                  handleUpdateQuestion(idx, {
+                                    type: 'Open ended',
+                                    choiceMode: 'radio',
+                                  });
+                                } else if (val === 'checkbox') {
+                                  handleUpdateQuestion(idx, {
+                                    type: 'Multiple choice',
+                                    choiceMode: 'checkbox',
+                                  });
+                                } else {
+                                  handleUpdateQuestion(idx, {
+                                    type: 'Multiple choice',
+                                    choiceMode: 'radio',
+                                  });
+                                }
+                              }}
                               className="px-2.5 py-1 rounded-lg border border-gray-200 bg-white text-[11px] font-semibold text-gray-700 focus:outline-none focus:border-[#1D4B2C] cursor-pointer"
                             >
-                              <option value="Likert scale">Likert scale</option>
-                              <option value="Multiple choice">
-                                Multiple choice
+                              <option value="radio">Multiple choice (Radio Button)</option>
+                              <option value="checkbox">
+                                Multiple choice (Checkboxes)
                               </option>
-                              <option value="Open ended">Open ended</option>
+                              <option value="open">Open ended</option>
                             </select>
 
                             <button
@@ -2391,42 +2448,6 @@ export default function Publish() {
                           placeholder="Enter your evaluation question..."
                           className="w-full px-3.5 py-2 rounded-xl border border-gray-200 text-xs text-gray-900 bg-white focus:outline-none focus:border-[#1D4B2C] focus:ring-2 focus:ring-[#1D4B2C]/15"
                         />
-
-                        {q.type === 'Likert scale' && (
-                          <div className="space-y-1.5">
-                            <div className="grid grid-cols-5 gap-2">
-                              {[1, 2, 3, 4, 5].map((num) => (
-                                <div
-                                  key={num}
-                                  className="py-1.5 rounded-lg border border-gray-200 bg-white text-center text-xs font-semibold text-gray-700"
-                                >
-                                  {num}
-                                </div>
-                              ))}
-                            </div>
-                            <div className="flex items-center justify-between gap-2 text-[10px] text-gray-400">
-                              <span>Strongly disagree</span>
-                              <button
-                                type="button"
-                                aria-pressed={isRequired}
-                                onClick={() => handleToggleQuestionRequired(idx)}
-                                title={
-                                  isRequired
-                                    ? 'Click to make Optional'
-                                    : 'Click to make Required'
-                                }
-                                className={`px-2 py-0.5 rounded-md border font-semibold transition-colors cursor-pointer ${
-                                  isRequired
-                                    ? 'bg-[#E1EFE6] text-[#1D4B2C] border-[#C6DFCF] hover:bg-[#d2e7d9]'
-                                    : 'bg-gray-100 text-gray-600 border-gray-200 hover:bg-gray-200/70'
-                                }`}
-                              >
-                                {isRequired ? 'Required' : 'Optional'}
-                              </button>
-                              <span>Strongly agree</span>
-                            </div>
-                          </div>
-                        )}
 
                         {q.type === 'Multiple choice' && (
                           <div className="space-y-2">
@@ -2568,24 +2589,7 @@ export default function Publish() {
                       {idx + 1}. {q.text || 'Untitled question'}{' '}
                       {q.required && <span className="text-red-500">*</span>}
                     </p>
-                    {q.type === 'Likert scale' ? (
-                      <div className="space-y-1">
-                        <div className="grid grid-cols-5 gap-2">
-                          {[1, 2, 3, 4, 5].map((n) => (
-                            <div
-                              key={n}
-                              className="py-1.5 rounded-lg border border-gray-200 bg-white text-center text-xs text-gray-600"
-                            >
-                              {n}
-                            </div>
-                          ))}
-                        </div>
-                        <div className="flex items-center justify-between text-[10px] text-gray-400">
-                          <span>Strongly disagree</span>
-                          <span>Strongly agree</span>
-                        </div>
-                      </div>
-                    ) : q.type === 'Multiple choice' ? (
+                    {q.type === 'Multiple choice' ? (
                       <div className="space-y-1.5">
                         {normalizeQuestionOptions(q.options).map(
                           (opt, oIdx) => (
@@ -2988,6 +2992,74 @@ export default function Publish() {
           </span>
         </div>
       </div>
+
+      {/* UNPUBLISH CONFIRMATION MODAL */}
+      {showUnpublishModal && activeEvent && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-[1px] p-4"
+          onClick={() => {
+            if (!unpublishingEvent) setShowUnpublishModal(false);
+          }}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-gray-200 bg-white p-6 shadow-xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-red-50 border border-red-100 text-red-600 flex items-center justify-center shrink-0">
+                  <EyeOff className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-gray-900">
+                    Unpublish Event?
+                  </h3>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    {activeEvent.title}
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={unpublishingEvent}
+                onClick={() => setShowUnpublishModal(false)}
+                className="p-1 rounded-lg text-gray-400 hover:text-gray-600 hover:bg-gray-100 disabled:opacity-40 cursor-pointer"
+                aria-label="Close modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-gray-600 leading-relaxed">
+              Students will no longer see or be able to register for{' '}
+              <strong className="text-gray-900">{activeEvent.title}</strong> until you
+              publish it again.
+            </p>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                disabled={unpublishingEvent}
+                onClick={() => setShowUnpublishModal(false)}
+                className="px-4 py-2 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-xs font-semibold text-gray-700 transition-colors disabled:opacity-40 cursor-pointer"
+              >
+                Cancel
+              </button>
+
+              <button
+                type="button"
+                disabled={unpublishingEvent}
+                onClick={handleUnpublishEvent}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold transition-colors disabled:opacity-40 cursor-pointer"
+              >
+                <EyeOff className="w-3.5 h-3.5" />
+                <span>{unpublishingEvent ? 'Unpublishing...' : 'Yes, Unpublish'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </SidebarLayout>
   );
 }

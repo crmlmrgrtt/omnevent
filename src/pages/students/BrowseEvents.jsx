@@ -127,14 +127,66 @@ function fileToBase64(file) {
 }
 
 function parseStudentYearLevel(rawCourseOrYear = '') {
-  const match = String(rawCourseOrYear || '').match(
-    /\b([1-6])\b|[-–—\s]([1-6])[A-Za-z0-9]*$/
+  if (typeof rawCourseOrYear === 'number' && Number.isFinite(rawCourseOrYear)) {
+    return rawCourseOrYear >= 1 && rawCourseOrYear <= 6
+      ? Number(rawCourseOrYear)
+      : null;
+  }
+
+  const text = String(rawCourseOrYear ?? '').trim();
+  if (!text) return null;
+
+  if (/^[1-6]$/.test(text)) {
+    return Number(text);
+  }
+
+  const explicitYearMatch =
+    text.match(/\b(?:year|yr\.?)\s*([1-6])\b/i) ||
+    text.match(/\b([1-6])(?:st|nd|rd|th)\b/i);
+  if (explicitYearMatch) {
+    return Number(explicitYearMatch[1]);
+  }
+
+  // Handles formats like "BSIT-4", "BSIT - 4", "BSIT 4", "BSIT4", "BSIT-4A", "BSIT 4A"
+  // Does NOT accidentally capture "1" from "BSIT-14"
+  const trailingMatch = text.match(
+    /(?:[-–—/\s]|[A-Za-z])([1-6])(?!\d)(?:\s*[A-Za-z]+)?$/
   );
-  const raw = match?.[1] || match?.[2] || '';
-  return raw ? Number(raw) : null;
+  if (trailingMatch) {
+    return Number(trailingMatch[1]);
+  }
+
+  const standaloneMatch = text.match(/\b([1-6])\b/);
+  if (standaloneMatch) {
+    return Number(standaloneMatch[1]);
+  }
+
+  return null;
 }
 
-function getEventRequirementStatusForStudent(ev, profile) {
+function extractProfileYearLevel(profile, fallbackYear = null) {
+  const fromProfile = parseStudentYearLevel(
+    profile?.course_and_year ??
+      profile?.courseAndYear ??
+      profile?.course_year ??
+      profile?.program_year ??
+      profile?.year_level ??
+      profile?.yearLevel ??
+      profile?.year ??
+      profile?.student?.course_and_year ??
+      profile?.student?.year_level ??
+      profile?.students?.course_and_year ??
+      profile?.students?.year_level ??
+      ''
+  );
+  return fromProfile ?? fallbackYear;
+}
+
+function getEventRequirementStatusForStudent(
+  ev,
+  profile,
+  resolvedStudentYear = null
+) {
   const reqType = String(ev?.requirement_type || 'Optional').trim() || 'Optional';
   if (reqType === 'Optional') {
     return {
@@ -169,13 +221,7 @@ function getEventRequirementStatusForStudent(ev, profile) {
 
   if (reqType === 'Year Level Required') {
     const targetYear = Number(ev?.required_year_level || 0) || null;
-    const studentYear = parseStudentYearLevel(
-      profile?.course_and_year ??
-        profile?.program_year ??
-        profile?.year_level ??
-        profile?.yearLevel ??
-        ''
-    );
+    const studentYear = extractProfileYearLevel(profile, resolvedStudentYear);
     const matchesYear = Boolean(
       targetYear && studentYear && Number(targetYear) === Number(studentYear)
     );
@@ -454,6 +500,7 @@ export default function BrowseEvents() {
   const [activeTab, setActiveTab] = useState('available');
   const [availableEvents, setAvailableEvents] = useState([]);
   const [registrations, setRegistrations] = useState([]);
+  const [rosterYearLevel, setRosterYearLevel] = useState(null);
   const [isVacation, setIsVacation] = useState(false);
   const [vacationMessage, setVacationMessage] = useState('');
   const [activeAcademicYear, setActiveAcademicYear] = useState(null);
@@ -472,6 +519,16 @@ export default function BrowseEvents() {
   const [receiptFile, setReceiptFile] = useState(null);
   const [receiptFilePath, setReceiptFilePath] = useState('');
   const [modalError, setModalError] = useState('');
+
+  const resolvedStudentYear = useMemo(
+    () => extractProfileYearLevel(profile, rosterYearLevel),
+    [profile, rosterYearLevel]
+  );
+
+  const getReqStatus = useCallback(
+    (ev) => getEventRequirementStatusForStudent(ev, profile, resolvedStudentYear),
+    [profile, resolvedStudentYear]
+  );
 
   const fetchEventsAndRegistrations = useCallback(async () => {
     if (!profile?.user_id) return;
@@ -508,6 +565,63 @@ export default function BrowseEvents() {
         String(sourceObj?.vacation_message || '').trim() ||
           'There is currently no active academic year or term in session. Campus and departmental events are paused for the academic break / vacation and will appear once the new term opens.'
       );
+
+      const directYear =
+        parseStudentYearLevel(
+          sourceObj?.studentYearLevel ??
+            sourceObj?.student_year_level ??
+            sourceObj?.course_and_year ??
+            sourceObj?.student?.course_and_year ??
+            sourceObj?.student?.year_level ??
+            ''
+        ) ?? null;
+
+      if (directYear) {
+        setRosterYearLevel(directYear);
+      } else if (!extractProfileYearLevel(profile, null)) {
+        const dwccId = String(profile?.dwcc_id_number || '').trim();
+        const fullname = String(profile?.fullname || '').trim();
+        const deptId = Number(profile?.department_id || 0);
+
+        if (deptId > 0 && (dwccId || fullname)) {
+          try {
+            const rosterRes = await callProxy('getMasterlistEntries', {
+              departmentId: deptId,
+              dwccIdNumber: dwccId || undefined,
+              fullname: fullname || undefined,
+            });
+            const rosterData = rosterRes?.data ?? rosterRes ?? {};
+            const entries = Array.isArray(rosterData?.entries)
+              ? rosterData.entries
+              : Array.isArray(rosterData)
+                ? rosterData
+                : [];
+            const matchedEntry =
+              entries.find(
+                (row) =>
+                  (dwccId &&
+                    String(row?.dwcc_id_number || '').trim().toLowerCase() ===
+                      dwccId.toLowerCase()) ||
+                  (fullname &&
+                    String(row?.full_name ?? row?.fullname ?? '')
+                      .trim()
+                      .toLowerCase() === fullname.toLowerCase())
+              ) || entries[0];
+
+            const parsedFromRoster = parseStudentYearLevel(
+              matchedEntry?.course_and_year ??
+                matchedEntry?.year_level ??
+                matchedEntry?.course ??
+                ''
+            );
+            if (parsedFromRoster) {
+              setRosterYearLevel(parsedFromRoster);
+            }
+          } catch {
+            // Ignore optional roster lookup failure
+          }
+        }
+      }
 
       const rawEvents = Array.isArray(sourceObj?.events)
         ? sourceObj.events
@@ -546,7 +660,10 @@ export default function BrowseEvents() {
     } finally {
       setLoadingEvents(false);
     }
-  }, [profile?.user_id, profile?.department_id, isInactiveStudent]);
+  }, [
+    profile,
+    isInactiveStudent,
+  ]);
 
   useEffect(() => {
     fetchEventsAndRegistrations();
@@ -635,7 +752,7 @@ export default function BrowseEvents() {
       return;
     }
 
-    const reqInfo = getEventRequirementStatusForStudent(ev, profile);
+    const reqInfo = getReqStatus(ev);
     if (reqInfo.isYearRestricted) {
       setFeedback({
         type: 'error',
@@ -774,14 +891,13 @@ export default function BrowseEvents() {
     setSelectedEventDetail(ev);
   };
 
-  // Derived data for Event Details Modal
   const detailMeta = useMemo(() => {
     if (!selectedEventDetail || isInactiveStudent) return null;
     const ev = selectedEventDetail;
     const slotsLeft = getRemainingSlots(ev);
     const now = new Date();
     const regState = getRegistrationState(ev, now, slotsLeft);
-    const reqInfo = getEventRequirementStatusForStudent(ev, profile);
+    const reqInfo = getReqStatus(ev);
     const myReg = activeRegistrationByEventId.get(String(ev.event_id));
     const fee = Number(ev?.registration_fee ?? ev?.registrationFee ?? 0);
     const isPaid = Boolean(ev?.is_paid_event ?? ev?.isPaidEvent) || fee > 0;
@@ -811,7 +927,12 @@ export default function BrowseEvents() {
       maxCap,
       regCount,
     };
-  }, [selectedEventDetail, profile, activeRegistrationByEventId, isInactiveStudent]);
+  }, [
+    selectedEventDetail,
+    getReqStatus,
+    activeRegistrationByEventId,
+    isInactiveStudent,
+  ]);
 
   if (isInactiveStudent) {
     return (
@@ -1091,7 +1212,7 @@ export default function BrowseEvents() {
                 const regState = getRegistrationState(ev, now, slotsLeft);
                 const isClosed = !regState.isOpen;
 
-                const reqInfo = getEventRequirementStatusForStudent(ev, profile);
+                const reqInfo = getReqStatus(ev);
                 const myReg = activeRegistrationByEventId.get(
                   String(ev.event_id)
                 );
@@ -1121,7 +1242,6 @@ export default function BrowseEvents() {
                     className="rounded-2xl border border-gray-200 bg-white overflow-hidden flex flex-col justify-between shadow-2xs hover:shadow-md hover:border-[#1D4B2C]/35 transition-all cursor-pointer group"
                   >
                     <div>
-                      {/* Top Event Banner */}
                       <div className="h-36 bg-[#E6EFEA] relative overflow-hidden">
                         {ev.banner_url ? (
                           <img
@@ -1140,7 +1260,6 @@ export default function BrowseEvents() {
                           </div>
                         )}
 
-                        {/* Requirement & Fee Pills */}
                         <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5">
                           {reqInfo.isRequired && (
                             <span className="px-2.5 py-0.5 rounded-full bg-[#1D4B2C] text-white text-[10px] font-bold shadow-2xs">
@@ -1162,7 +1281,6 @@ export default function BrowseEvents() {
                         </div>
                       </div>
 
-                      {/* Card Body */}
                       <div className="p-4 space-y-2.5">
                         <div className="flex items-center justify-between gap-2">
                           <p className="text-[11px] font-semibold text-[#1D4B2C]">
@@ -1178,7 +1296,6 @@ export default function BrowseEvents() {
                           {ev.title}
                         </h3>
 
-                        {/* Date & Venue */}
                         <div className="space-y-1.5 pt-1 text-xs text-gray-500">
                           <p>{scheduleLabel}</p>
                           <p>{venueLabel}</p>
@@ -1186,7 +1303,6 @@ export default function BrowseEvents() {
                       </div>
                     </div>
 
-                    {/* Card Footer */}
                     <div className="px-4 pb-4 pt-2 flex items-end justify-between gap-2">
                       <div className="text-[11px] leading-snug">
                         {isClosed ? (
@@ -1302,7 +1418,7 @@ export default function BrowseEvents() {
                 const ev = reg.event || {};
                 const { scheduleLabel, venueLabel } =
                   getEventScheduleAndVenue(ev);
-                const reqInfo = getEventRequirementStatusForStudent(ev, profile);
+                const reqInfo = getReqStatus(ev);
                 const fee = Number(
                   reg.registrationFee ?? ev.registration_fee ?? 0
                 );
@@ -1449,7 +1565,6 @@ export default function BrowseEvents() {
           )
         )}
 
-        {/* Bottom Tagline */}
         <p className="text-[11px] text-gray-400 pt-4">
           Discover. Participate. Be part of campus life.
         </p>
@@ -1465,7 +1580,6 @@ export default function BrowseEvents() {
             onClick={(e) => e.stopPropagation()}
             className="w-full max-w-2xl rounded-2xl border border-gray-200 bg-white shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
           >
-            {/* Modal Banner */}
             <div className="relative h-44 sm:h-52 bg-[#1D4B2C] shrink-0">
               {detailMeta.ev.banner_url ? (
                 <img
@@ -1507,7 +1621,6 @@ export default function BrowseEvents() {
               </div>
             </div>
 
-            {/* Scrollable Body */}
             <div className="p-6 overflow-y-auto space-y-5 flex-1">
               <div>
                 <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -1543,7 +1656,6 @@ export default function BrowseEvents() {
                 </h2>
               </div>
 
-              {/* Description */}
               <div className="space-y-1.5">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-gray-400">
                   About This Event
@@ -1555,7 +1667,6 @@ export default function BrowseEvents() {
                 </p>
               </div>
 
-              {/* Metadata Grid */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-2xl bg-[#F7FAF8] border border-gray-200/80 p-4 text-xs">
                 <div className="flex items-start gap-2.5">
                   <Calendar className="w-4 h-4 text-[#1D4B2C] shrink-0 mt-0.5" />
@@ -1664,14 +1775,13 @@ export default function BrowseEvents() {
                   <AlertCircle className="w-4 h-4 text-amber-700 shrink-0" />
                   <span>
                     {detailMeta.reqInfo.targetYear
-                      ? `This event is configured for Year ${detailMeta.reqInfo.targetYear} students.`
+                      ? `This event is required for Year ${detailMeta.reqInfo.targetYear} students.`
                       : 'This event is restricted to a specific year level.'}
                   </span>
                 </div>
               )}
             </div>
 
-            {/* Modal Footer */}
             <div className="px-6 py-4 border-t border-gray-100 bg-gray-50/60 flex items-center justify-between gap-3 shrink-0">
               <button
                 type="button"

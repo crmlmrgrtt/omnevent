@@ -87,6 +87,46 @@ function getStatusColor(status) {
     return STATUS_COLOR_STYLES[status] || DEFAULT_STATUS_STYLE;
 }
 
+function unwrapProxyObj(res) {
+    if (res && typeof res === 'object' && res.data && !Array.isArray(res.data)) {
+        return res.data;
+    }
+    return res || {};
+}
+
+async function resolveLetterOfIntentUrl(ev) {
+    const raw = String(ev?.letter_of_intent_url || '').trim();
+    if (!raw) return '';
+    if (/^https?:\/\//i.test(raw)) return raw;
+
+    const normalizedPath = raw.replace(/^letters-of-intent\//i, '');
+
+    for (const actionName of [
+        'getLetterOfIntentUrl',
+        'getEventAssetUrl',
+        'getCertificateAssetUrl',
+    ]) {
+        try {
+            const res = await callProxy(actionName, {
+                eventId: ev?.event_id,
+                event_id: ev?.event_id,
+                bucket: 'letters-of-intent',
+                filePath: normalizedPath,
+                file_path: normalizedPath,
+                rawPath: raw,
+            });
+            const data = unwrapProxyObj(res);
+            const resolved =
+                data?.signedUrl || data?.url || data?.publicUrl || '';
+            if (resolved) return resolved;
+        } catch {
+            // Try next proxy action if this action isn't registered
+        }
+    }
+
+    return '';
+}
+
 function getTodayDateString() {
     const dt = new Date();
     const year = dt.getFullYear();
@@ -465,6 +505,12 @@ export default function Events() {
 
     // Read-only Event Details Modal State
     const [detailTarget, setDetailTarget] = useState(null);
+    const [openingLoiId, setOpeningLoiId] = useState(null);
+    const [loiPreview, setLoiPreview] = useState({
+        url: '',
+        isPdf: false,
+        error: '',
+    });
 
     // Inline Reschedule Modal State
     const [rescheduleTarget, setRescheduleTarget] = useState(null);
@@ -951,11 +997,53 @@ export default function Events() {
 
     const openDetailsModal = (ev) => {
         setActionError('');
+        setLoiPreview({ url: '', isPdf: false, error: '' });
+        setOpeningLoiId(null);
         setDetailTarget(ev);
     };
 
     const closeDetailsModal = () => {
         setDetailTarget(null);
+        setLoiPreview({ url: '', isPdf: false, error: '' });
+        setOpeningLoiId(null);
+    };
+
+    const handleViewLetterOfIntent = async (ev) => {
+        if (!ev?.letter_of_intent_url) return;
+        setOpeningLoiId(ev.event_id);
+        setLoiPreview({ url: '', isPdf: false, error: '' });
+
+        try {
+            const resolvedUrl = await resolveLetterOfIntentUrl(ev);
+            if (!resolvedUrl) {
+                setLoiPreview({
+                    url: '',
+                    isPdf: false,
+                    error:
+                        'Could not generate a signed link for this Letter of Intent. Please ensure your worker supports resolving private letters-of-intent paths.',
+                });
+                return;
+            }
+
+            const isPdf =
+                /\.pdf(\?|#|$)/i.test(ev.letter_of_intent_url) ||
+                /\.pdf(\?|#|$)/i.test(resolvedUrl) ||
+                resolvedUrl.includes('application/pdf');
+
+            window.open(resolvedUrl, '_blank', 'noopener,noreferrer');
+            setLoiPreview({ url: resolvedUrl, isPdf, error: '' });
+        } catch (err) {
+            setLoiPreview({
+                url: '',
+                isPdf: false,
+                error:
+                    err instanceof Error
+                        ? err.message
+                        : 'Failed to open Letter of Intent.',
+            });
+        } finally {
+            setOpeningLoiId(null);
+        }
     };
 
     const openPublishPageForEvent = (ev) => {
@@ -1870,17 +1958,56 @@ export default function Events() {
                                 <dt className="text-[11px] font-medium text-gray-400">
                                     Letter of Intent
                                 </dt>
-                                <dd className="font-semibold text-gray-900 mt-0.5 break-all">
+                                <dd className="font-semibold text-gray-900 mt-1 space-y-2">
                                     {detailTarget.letter_of_intent_url ? (
-                                        <a
-                                            href={detailTarget.letter_of_intent_url}
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                            className="inline-flex items-center gap-1 text-[#1D4B2C] underline"
-                                        >
-                                            <FileText className="w-3.5 h-3.5 shrink-0" />
-                                            <span>View Attached Letter of Intent</span>
-                                        </a>
+                                        <>
+                                            <button
+                                                type="button"
+                                                disabled={openingLoiId === detailTarget.event_id}
+                                                onClick={() => handleViewLetterOfIntent(detailTarget)}
+                                                className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#1D4B2C] hover:underline disabled:opacity-50 cursor-pointer"
+                                            >
+                                                <FileText className="w-3.5 h-3.5 shrink-0" />
+                                                <span>
+                                                    {openingLoiId === detailTarget.event_id
+                                                        ? 'Opening Letter of Intent...'
+                                                        : 'View Attached Letter of Intent'}
+                                                </span>
+                                                <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
+                                            </button>
+
+                                            {loiPreview.error && (
+                                                <p className="text-[11px] font-normal text-red-600">
+                                                    {loiPreview.error}
+                                                </p>
+                                            )}
+
+                                            {loiPreview.url && (
+                                                <div className="pt-1 space-y-1.5">
+                                                    <a
+                                                        href={loiPreview.url}
+                                                        target="_blank"
+                                                        rel="noopener noreferrer"
+                                                        className="inline-block text-[11px] font-medium text-[#1D4B2C] underline"
+                                                    >
+                                                        Open PDF / File in New Tab
+                                                    </a>
+                                                    {loiPreview.isPdf ? (
+                                                        <iframe
+                                                            src={loiPreview.url}
+                                                            title="Letter of Intent PDF Preview"
+                                                            className="w-full h-64 rounded-lg border border-gray-200 bg-white"
+                                                        />
+                                                    ) : (
+                                                        <img
+                                                            src={loiPreview.url}
+                                                            alt="Attached Letter of Intent"
+                                                            className="max-h-60 w-full object-contain rounded-lg border border-gray-200 bg-white p-1"
+                                                        />
+                                                    )}
+                                                </div>
+                                            )}
+                                        </>
                                     ) : (
                                         <span className="text-gray-400 font-normal">
                                             —

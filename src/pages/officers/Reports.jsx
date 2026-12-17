@@ -752,6 +752,7 @@ export default function OfficerReports() {
     () => initialOfficerSchoolYear
   );
   const [semester, setSemester] = useState('');
+  const [isTermActive, setIsTermActive] = useState(false);
 
   const [activeTab, setActiveTab] = useState('events');
   const [evalSubView, setEvalSubView] = useState('questions'); // 'questions' | 'students'
@@ -877,6 +878,13 @@ export default function OfficerReports() {
         }
 
         const resolvedSY = serverAssignedSY || initialOfficerSchoolYear;
+
+        const matchesActiveTerm =
+          Boolean(activeTermFromList?.is_active) &&
+          normalizeSchoolYear(activeTermFromList?.school_year) === resolvedSY;
+
+        setIsTermActive(matchesActiveTerm);
+
         const resolvedSem = userSelectedSemRef.current
           ? sanitizeSemester(semester)
           : sanitizeSemester(
@@ -1009,6 +1017,7 @@ export default function OfficerReports() {
             ? err.message
             : 'Failed to load departmental report data.'
         );
+        setIsTermActive(false);
         setEventsList([]);
         setEvaluationsList([]);
         setStudentSubmissionsList([]);
@@ -2242,14 +2251,21 @@ export default function OfficerReports() {
   };
 
   const headerSelectors = (
-    <div className="flex items-center gap-5 rounded-2xl border border-[#DCE8E0] bg-[#F7FAF8] px-4 py-2">
-      <div>
-        <span className="block text-[10px] font-bold uppercase tracking-wider text-gray-400 leading-none">
-          ACADEMIC YEAR
-        </span>
-        <p className="text-xs font-bold text-gray-900 mt-1.5 leading-none">
-          {displaySY}
-        </p>
+    <div className="flex items-center gap-4 rounded-2xl border border-[#DCE8E0] bg-[#F7FAF8] px-4 py-2">
+      <div className="flex items-center gap-2.5">
+        <div>
+          <span className="block text-[10px] font-bold uppercase tracking-wider text-gray-400 leading-none">
+            ACADEMIC YEAR
+          </span>
+          <p className="text-xs font-bold text-gray-900 mt-1.5 leading-none flex items-center gap-1.5">
+            <span>{displaySY}</span>
+            {isTermActive && (
+              <span className="text-[10px] font-semibold text-[#1D4B2C]">
+              (Active)
+            </span>
+            )}
+          </p>
+        </div>
       </div>
 
       <div className="h-7 w-px bg-[#C6DFCF]" />

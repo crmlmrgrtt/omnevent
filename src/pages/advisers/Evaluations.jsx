@@ -1,18 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Star,
   Lock,
   ChevronDown,
   Download,
   Search,
-  TrendingUp,
-  TrendingDown,
-  FileSpreadsheet,
+  CheckSquare,
+  CircleDot,
   RefreshCw,
   CheckCircle2,
   AlertCircle,
   MessageSquareText,
   BarChart3,
+  ListChecks,
   X,
 } from 'lucide-react';
 import { callProxy } from '../../lib/backendProxy';
@@ -23,14 +22,12 @@ import { ADVISER_NAV_ITEMS } from './Overview';
 const DEFAULT_SEMESTER_OPTIONS = ['1st Semester', '2nd Semester'];
 
 const EMPTY_SUMMARY = {
-  overallAverage: null,
   totalResponses: 0,
-  allRatingsCount: 0,
+  totalChoiceAnswers: 0,
   eligibleParticipants: 0,
   registeredParticipants: 0,
   certificatesIssued: 0,
   responseRate: 0,
-  ratingDistribution: { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 },
   latestSubmittedAt: null,
 };
 
@@ -67,6 +64,73 @@ function compareAcademicYearsDesc(a, b) {
   return String(b || '').localeCompare(String(a || ''), undefined, {
     numeric: true,
   });
+}
+
+function isChoiceType(type = '') {
+  const lower = String(type || '').toLowerCase();
+  return (
+    lower.includes('multiple') ||
+    lower.includes('radio') ||
+    lower.includes('check') ||
+    lower.includes('choice')
+  );
+}
+
+function isCheckboxType(type = '', choiceMode = '') {
+  const lowerType = String(type || '').toLowerCase();
+  const lowerMode = String(choiceMode || '').toLowerCase();
+  return lowerType.includes('check') || lowerMode === 'checkbox';
+}
+
+function parseQuestionOptions(rawOptions) {
+  if (Array.isArray(rawOptions)) {
+    return rawOptions
+      .map((item) =>
+        typeof item === 'string'
+          ? item
+          : String(item?.label ?? item?.text ?? item?.option_text ?? item?.value ?? '')
+      )
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  if (typeof rawOptions === 'string' && rawOptions.trim()) {
+    try {
+      const parsed = JSON.parse(rawOptions);
+      if (Array.isArray(parsed)) return parseQuestionOptions(parsed);
+    } catch {
+      // Fallback to delimited string
+    }
+    return rawOptions
+      .split(/\r?\n|\|/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function parseMultiSelectAnswer(rawVal, allowMulti = false) {
+  if (Array.isArray(rawVal)) {
+    return rawVal.map((v) => String(v || '').trim()).filter(Boolean);
+  }
+  const str = String(rawVal ?? '').trim();
+  if (!str) return [];
+
+  if (allowMulti) {
+    try {
+      const parsed = JSON.parse(str);
+      if (Array.isArray(parsed)) {
+        return parsed.map((v) => String(v || '').trim()).filter(Boolean);
+      }
+    } catch {
+      // Fallback to delimiter split
+    }
+    return str
+      .split(/\s*[|;,]\s*/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  return [str];
 }
 
 function extractAcademicYearRowsFromDatabase(sourceObj = {}) {
@@ -266,14 +330,6 @@ function formatGFormsTimestamp(ts) {
   )}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
 }
 
-function getSatisfactionLabel(avg) {
-  if (avg == null) return 'No ratings recorded yet';
-  if (avg >= 4.5) return 'Excellent overall satisfaction';
-  if (avg >= 4.0) return 'Very good overall satisfaction';
-  if (avg >= 3.0) return 'Satisfactory overall feedback';
-  return 'Needs improvement based on feedback';
-}
-
 function escapeCsvCell(val) {
   return `"${String(val ?? '').replace(/"/g, '""')}"`;
 }
@@ -300,11 +356,10 @@ export default function AdviserEvaluations() {
   const [completedEvents, setCompletedEvents] = useState([]);
   const [selectedEventId, setSelectedEventId] = useState('');
   const [selectedEvent, setSelectedEvent] = useState(null);
-  const [ratingFilter, setRatingFilter] = useState('all');
   const [commentSearch, setCommentSearch] = useState('');
 
   const [summary, setSummary] = useState(EMPTY_SUMMARY);
-  const [questionAverages, setQuestionAverages] = useState([]);
+  const [choiceBreakdowns, setChoiceBreakdowns] = useState([]);
   const [comments, setComments] = useState([]);
   const [formQuestions, setFormQuestions] = useState([]);
   const [formResponses, setFormResponses] = useState([]);
@@ -330,7 +385,7 @@ export default function AdviserEvaluations() {
       setSelectedEventId('');
     }
     setSummary(EMPTY_SUMMARY);
-    setQuestionAverages([]);
+    setChoiceBreakdowns([]);
     setComments([]);
     setFormQuestions([]);
     setFormResponses([]);
@@ -432,11 +487,7 @@ export default function AdviserEvaluations() {
   }, [departmentId]);
 
   const loadEvaluations = useCallback(
-    async (
-      overrideEventId = null,
-      overrideRatingFilter = null,
-      isManualRefresh = false
-    ) => {
+    async (overrideEventId = null, isManualRefresh = false) => {
       if (!departmentId) {
         setCompletedEvents([]);
         clearEvaluationDetails(false);
@@ -452,8 +503,6 @@ export default function AdviserEvaluations() {
       try {
         const targetEvId =
           overrideEventId !== null ? overrideEventId : selectedEventId;
-        const activeRatingFilter =
-          overrideRatingFilter !== null ? overrideRatingFilter : ratingFilter;
         const targetSY = normalizedSchoolYear;
         const cleanSem = sanitizeSemester(semester);
 
@@ -464,7 +513,6 @@ export default function AdviserEvaluations() {
           schoolYear: targetSY || undefined,
           semester: cleanSem || undefined,
           event_id: targetEvId || undefined,
-          rating_filter: activeRatingFilter,
           only_completed: true,
         });
 
@@ -472,7 +520,6 @@ export default function AdviserEvaluations() {
 
         setDepartmentInfo(payload?.department || null);
 
-        // Keep academic_years source strictly from academic_years table rows if returned
         const payloadAyRows = extractAcademicYearRowsFromDatabase(payload);
         if (payloadAyRows.length > 0) {
           const yearsFromPayload = extractSchoolYearsFromRows(payloadAyRows);
@@ -515,7 +562,6 @@ export default function AdviserEvaluations() {
         );
         setCompletedEvents(strictlyCompleted);
 
-        // Strictly scope events to selected Academic Year & Semester (no fallback to other terms)
         const termMatchingCompleted = strictlyCompleted.filter((ev) =>
           matchesEventTerm(ev, targetSY, cleanSem)
         );
@@ -550,17 +596,6 @@ export default function AdviserEvaluations() {
           }
 
           const rawSummary = payload?.summary || {};
-          const rawDist =
-            rawSummary.ratingDistribution ||
-            rawSummary.rating_distribution ||
-            { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 };
-
-          const totalRatingsCount = Number(
-            rawSummary.allRatingsCount ??
-              rawSummary.total_ratings_count ??
-              Object.values(rawDist).reduce((a, b) => a + Number(b || 0), 0)
-          );
-
           const eligibleCount = Number(
             rawSummary.eligibleParticipants ??
               rawSummary.attendance_count ??
@@ -589,37 +624,129 @@ export default function AdviserEvaluations() {
               respondentsCount
           );
 
-          const normalizedSummary = {
-            overallAverage:
-              rawSummary.overallAverage ??
-              (rawSummary.average_rating != null && totalRatingsCount > 0
-                ? Number(rawSummary.average_rating)
-                : null),
-            totalResponses: respondentsCount,
-            allRatingsCount: totalRatingsCount,
-            eligibleParticipants: eligibleCount,
-            registeredParticipants: registeredCount,
-            certificatesIssued: issuedCertsCount,
-            responseRate: Number(
-              rawSummary.responseRate ??
-                rawSummary.response_rate_pct ??
-                candidateEvent.response_rate_pct ??
-                (eligibleCount > 0
-                  ? Math.min(
-                      100,
-                      Math.round((respondentsCount / eligibleCount) * 100)
-                    )
-                  : 0)
+          const rawFormQuestions = Array.isArray(payload?.form_questions)
+            ? payload.form_questions
+            : Array.isArray(payload?.formQuestions)
+              ? payload.formQuestions
+              : Array.isArray(payload?.questionAverages)
+                ? payload.questionAverages
+                : Array.isArray(payload?.question_breakdown)
+                  ? payload.question_breakdown
+                  : [];
+
+          const normalizedFormQuestions = rawFormQuestions.map((q, idx) => ({
+            question_id: q.question_id ?? idx + 1,
+            code: q.code || `Q${idx + 1}`,
+            question_text: q.question_text ?? q.statement ?? '',
+            statement: q.statement ?? q.question_text ?? '',
+            question_type: q.question_type ?? q.type ?? 'Multiple Choice',
+            choice_mode:
+              q.choice_mode ??
+              q.choiceMode ??
+              (isCheckboxType(q.question_type ?? q.type) ? 'checkbox' : 'radio'),
+            options: parseQuestionOptions(
+              q.options ?? q.choices ?? q.question_options ?? q.options_json
             ),
-            ratingDistribution: {
-              5: Number(rawDist[5] || 0),
-              4: Number(rawDist[4] || 0),
-              3: Number(rawDist[3] || 0),
-              2: Number(rawDist[2] || 0),
-              1: Number(rawDist[1] || 0),
-            },
-            latestSubmittedAt: rawSummary.latestSubmittedAt ?? null,
-          };
+            option_counts: q.option_counts ?? q.distribution ?? null,
+            responsesCount: Number(
+              q.responsesCount ?? q.responses_count ?? respondentsCount
+            ),
+          }));
+
+          const rawFormResponses = Array.isArray(payload?.form_responses)
+            ? payload.form_responses
+            : Array.isArray(payload?.formResponses)
+              ? payload.formResponses
+              : [];
+          const eventFormResponses = rawFormResponses.filter(
+            (sub) =>
+              !sub.event_id ||
+              String(sub.event_id) === String(candidateEvent.event_id)
+          );
+
+          // Build per-question Multiple Choice (Radio & Checkbox) percentage breakdowns
+          let totalChoiceAnswers = 0;
+          const computedBreakdowns = normalizedFormQuestions
+            .filter((q) => isChoiceType(q.question_type))
+            .map((q) => {
+              const allowMulti = isCheckboxType(q.question_type, q.choice_mode);
+              const countsMap = new Map();
+
+              // Seed configured options with 0
+              q.options.forEach((opt) => {
+                countsMap.set(opt, 0);
+              });
+
+              let respondentsWhoAnswered = 0;
+
+              if (eventFormResponses.length > 0) {
+                eventFormResponses.forEach((sub) => {
+                  const rawAns = sub.answers?.[String(q.question_id)];
+                  const selections = parseMultiSelectAnswer(rawAns, allowMulti);
+                  if (selections.length > 0) {
+                    respondentsWhoAnswered += 1;
+                    selections.forEach((choice) => {
+                      const matchedKey =
+                        Array.from(countsMap.keys()).find(
+                          (k) => k.toLowerCase() === choice.toLowerCase()
+                        ) || choice;
+                      countsMap.set(
+                        matchedKey,
+                        (countsMap.get(matchedKey) || 0) + 1
+                      );
+                      totalChoiceAnswers += 1;
+                    });
+                  }
+                });
+              } else if (
+                q.option_counts &&
+                typeof q.option_counts === 'object'
+              ) {
+                Object.entries(q.option_counts).forEach(([opt, cnt]) => {
+                  const num = Number(cnt || 0);
+                  countsMap.set(opt, num);
+                  totalChoiceAnswers += num;
+                });
+                respondentsWhoAnswered = Number(q.responsesCount || 0);
+              }
+
+              const totalSelections = Array.from(countsMap.values()).reduce(
+                (a, b) => a + b,
+                0
+              );
+              const denominator =
+                respondentsWhoAnswered > 0
+                  ? respondentsWhoAnswered
+                  : totalSelections;
+
+              const optionStats = Array.from(countsMap.entries())
+                .map(([label, count]) => ({
+                  label,
+                  count,
+                  pct:
+                    denominator > 0
+                      ? Math.round((count / denominator) * 100)
+                      : 0,
+                }))
+                .sort((a, b) => b.count - a.count);
+
+              return {
+                question_id: q.question_id,
+                code: q.code,
+                statement: q.statement || q.question_text,
+                isCheckbox: allowMulti,
+                typeLabel: allowMulti
+                  ? 'Multiple Choice (Check Box)'
+                  : 'Multiple Choice (Radio)',
+                respondentsCount: respondentsWhoAnswered,
+                totalSelections,
+                options: optionStats,
+                topOption:
+                  optionStats.length > 0 && optionStats[0].count > 0
+                    ? optionStats[0]
+                    : null,
+              };
+            });
 
           const rawComments = Array.isArray(payload?.comments)
             ? payload.comments
@@ -635,81 +762,12 @@ export default function AdviserEvaluations() {
               authorLabel:
                 c.authorLabel || c.respondent_label || 'Anonymous student',
               questionText: c.questionText || c.question_text || '',
-              rating:
-                c.rating != null
-                  ? Number(c.rating)
-                  : c.overall_rating != null
-                    ? Number(c.overall_rating)
-                    : null,
               comment: c.comment ?? c.comment_text ?? '',
               submitted_at: c.submitted_at ?? null,
             }));
 
-          const rawQuestions = Array.isArray(payload?.questionAverages)
-            ? payload.questionAverages
-            : Array.isArray(payload?.question_breakdown)
-              ? payload.question_breakdown
-              : [];
-          const normalizedQuestions = rawQuestions.map((q, idx) => ({
-            question_id: q.question_id ?? idx + 1,
-            code: q.code || `Q${idx + 1}`,
-            statement: q.statement ?? q.question_text ?? '',
-            responsesCount: Number(
-              q.responsesCount ?? q.responses_count ?? respondentsCount
-            ),
-            average: Number(q.average ?? q.average_rating ?? 0),
-            distribution: q.distribution || null,
-          }));
-
-          const rawFormQuestions = Array.isArray(payload?.form_questions)
-            ? payload.form_questions
-            : Array.isArray(payload?.formQuestions)
-              ? payload.formQuestions
-              : [];
-          const normalizedFormQuestions =
-            rawFormQuestions.length > 0
-              ? rawFormQuestions.map((q, idx) => ({
-                  question_id: q.question_id ?? idx + 1,
-                  code: q.code || `Q${idx + 1}`,
-                  question_text: q.question_text ?? q.statement ?? '',
-                  statement: q.statement ?? q.question_text ?? '',
-                }))
-              : normalizedQuestions;
-
-          const rawFormResponses = Array.isArray(payload?.form_responses)
-            ? payload.form_responses
-            : Array.isArray(payload?.formResponses)
-              ? payload.formResponses
-              : [];
-          const eventFormResponses = rawFormResponses.filter(
-            (sub) =>
-              !sub.event_id ||
-              String(sub.event_id) === String(candidateEvent.event_id)
-          );
-
-          let computedAverage = normalizedSummary.overallAverage;
-          let computedResponses = normalizedSummary.totalResponses;
-
-          if (activeRatingFilter !== 'all') {
-            const numericTarget = Number(activeRatingFilter);
-            const matchingComments = normalizedComments.filter(
-              (c) =>
-                c.rating != null && Math.round(Number(c.rating)) === numericTarget
-            );
-            if (matchingComments.length > 0) {
-              const sum = matchingComments.reduce(
-                (acc, c) => acc + Number(c.rating),
-                0
-              );
-              computedAverage = Number(
-                (sum / matchingComments.length).toFixed(1)
-              );
-              computedResponses = matchingComments.length;
-            }
-          }
-
           const latestTs =
-            normalizedSummary.latestSubmittedAt ||
+            rawSummary.latestSubmittedAt ||
             normalizedComments[0]?.submitted_at ||
             null;
 
@@ -720,13 +778,25 @@ export default function AdviserEvaluations() {
           });
           setSelectedEventId(String(candidateEvent.event_id));
           setSummary({
-            ...EMPTY_SUMMARY,
-            ...normalizedSummary,
-            overallAverage: computedAverage,
-            totalResponses: computedResponses,
+            totalResponses: respondentsCount,
+            totalChoiceAnswers,
+            eligibleParticipants: eligibleCount,
+            registeredParticipants: registeredCount,
+            certificatesIssued: issuedCertsCount,
+            responseRate: Number(
+              rawSummary.responseRate ??
+                rawSummary.response_rate_pct ??
+                candidateEvent.response_rate_pct ??
+                (eligibleCount > 0
+                  ? Math.min(
+                      100,
+                      Math.round((respondentsCount / eligibleCount) * 100)
+                    )
+                  : 0)
+            ),
             latestSubmittedAt: latestTs,
           });
-          setQuestionAverages(normalizedQuestions);
+          setChoiceBreakdowns(computedBreakdowns);
           setComments(normalizedComments);
           setFormQuestions(normalizedFormQuestions);
           setFormResponses(eventFormResponses);
@@ -750,7 +820,6 @@ export default function AdviserEvaluations() {
       normalizedSchoolYear,
       semester,
       selectedEventId,
-      ratingFilter,
       clearEvaluationDetails,
     ]
   );
@@ -778,16 +847,6 @@ export default function AdviserEvaluations() {
       matchesEventTerm(ev, targetSY, targetSem)
     );
   }, [completedEvents, normalizedSchoolYear, semester]);
-
-  const criteriaInsights = useMemo(() => {
-    const rated = questionAverages.filter((q) => Number(q.average) > 0);
-    if (rated.length === 0) return { highest: null, lowest: null };
-    const sorted = [...rated].sort((a, b) => b.average - a.average);
-    return {
-      highest: sorted[0],
-      lowest: sorted.length > 1 ? sorted[sorted.length - 1] : null,
-    };
-  }, [questionAverages]);
 
   const filteredComments = useMemo(() => {
     const q = commentSearch.trim().toLowerCase();
@@ -820,14 +879,11 @@ export default function AdviserEvaluations() {
   const handleExportEvaluationReport = () => {
     if (!hasCompletedEvent || !selectedEvent) return;
 
-    const questionsToExport =
-      formQuestions.length > 0 ? formQuestions : questionAverages;
-
     const headers = [
       escapeCsvCell('Timestamp'),
       escapeCsvCell('Student Name'),
       escapeCsvCell('DWCC ID'),
-      ...questionsToExport.map((q) =>
+      ...formQuestions.map((q) =>
         escapeCsvCell(q.question_text || q.statement || '')
       ),
     ];
@@ -839,9 +895,9 @@ export default function AdviserEvaluations() {
 
     const rows = eventScopedSubmissions.map((sub) => [
       escapeCsvCell(formatGFormsTimestamp(sub.submitted_at)),
-      escapeCsvCell(sub.student_name || 'Unknown Student'),
+      escapeCsvCell(sub.student_name || 'Anonymous Student'),
       escapeCsvCell(sub.dwcc_id_number || '—'),
-      ...questionsToExport.map((q) =>
+      ...formQuestions.map((q) =>
         escapeCsvCell(sub.answers?.[String(q.question_id)] ?? '')
       ),
     ]);
@@ -921,7 +977,7 @@ export default function AdviserEvaluations() {
       sectionLabel="WORKSPACE"
       navItems={ADVISER_NAV_ITEMS}
       headerTitle="Department Evaluations"
-      headerSubtitle="Post-event student feedback analytics and Likert breakdown"
+      headerSubtitle="Post-event student feedback analytics and choice breakdowns"
       headerCenter={headerSelectors}
       footerTagline={`Department-scoped access · ${departmentName}`}
     >
@@ -937,7 +993,7 @@ export default function AdviserEvaluations() {
                 Department Evaluations
               </h1>
               <p className="text-xs text-gray-600 mt-1">
-                Review student satisfaction ratings, survey question averages, and feedback for{' '}
+                Review multiple-choice (radio &amp; checkbox) percentage distributions and open-text student feedback for{' '}
                 <span className="font-semibold text-gray-900">
                   {activeTermLabel}
                 </span>
@@ -948,9 +1004,7 @@ export default function AdviserEvaluations() {
             <div className="flex flex-wrap items-center gap-2.5 shrink-0">
               <button
                 type="button"
-                onClick={() =>
-                  loadEvaluations(selectedEventId, ratingFilter, true)
-                }
+                onClick={() => loadEvaluations(selectedEventId, true)}
                 disabled={loading || refreshing}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-gray-200 bg-white hover:bg-[#F2F7F4] hover:border-[#C6DFCF] hover:text-[#1D4B2C] text-xs font-semibold text-gray-700 transition-colors disabled:opacity-50 cursor-pointer"
               >
@@ -1016,120 +1070,84 @@ export default function AdviserEvaluations() {
           </div>
         )}
 
-        {/* COMPLETED EVENT SELECTOR + RATING FILTER BAR */}
-        <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
-          <div className="lg:col-span-8 space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <label
-                htmlFor="completedEventSelect"
-                className="text-xs font-semibold text-gray-700"
-              >
-                Completed Event
-              </label>
-              <span className="text-[11px] text-gray-400 tabular-nums">
-                {termScopedCompletedEvents.length} completed events available
-              </span>
-            </div>
-
-            <div className="relative">
-              <select
-                id="completedEventSelect"
-                value={selectedEventId}
-                onChange={(e) => {
-                  const nextId = e.target.value;
-                  if (!nextId) {
-                    clearEvaluationDetails(false);
-                    return;
-                  }
-                  setSelectedEventId(nextId);
-                  loadEvaluations(nextId, ratingFilter);
-                }}
-                disabled={termScopedCompletedEvents.length === 0}
-                className="w-full appearance-none rounded-xl border border-gray-200 bg-white pl-3.5 pr-28 py-2.5 text-xs font-medium text-gray-900 focus:outline-none focus:border-[#1D4B2C] disabled:bg-gray-50 disabled:text-gray-400 cursor-pointer"
-              >
-                {termScopedCompletedEvents.length === 0 ? (
-                  <option value="">
-                    No completed events available for {activeTermLabel}
-                  </option>
-                ) : (
-                  termScopedCompletedEvents.map((ev) => (
-                    <option key={ev.event_id} value={String(ev.event_id)}>
-                      {ev.title} — {ev.event_id} ·{' '}
-                      {formatCompactDate(ev.event_date)}
-                    </option>
-                  ))
-                )}
-              </select>
-
-              {hasCompletedEvent && (
-                <span className="pointer-events-none absolute right-9 top-1/2 -translate-y-1/2 inline-flex items-center px-2.5 py-0.5 rounded-full bg-[#E1EFE6] text-[#1D4B2C] border border-[#C5D9CE] text-[10.5px] font-semibold">
-                  Completed
-                </span>
-              )}
-              <ChevronDown className="pointer-events-none w-4 h-4 text-gray-400 absolute right-3 top-1/2 -translate-y-1/2" />
-            </div>
+        {/* COMPLETED EVENT SELECTOR */}
+        <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <label
+              htmlFor="completedEventSelect"
+              className="text-xs font-semibold text-gray-700"
+            >
+              Completed Event
+            </label>
+            <span className="text-[11px] text-gray-400 tabular-nums">
+              {termScopedCompletedEvents.length} completed events available
+            </span>
           </div>
 
-          <div className="lg:col-span-4 space-y-1.5">
-            <label
-              htmlFor="ratingFilterSelect"
-              className="block text-xs font-semibold text-gray-700"
+          <div className="relative">
+            <select
+              id="completedEventSelect"
+              value={selectedEventId}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                if (!nextId) {
+                  clearEvaluationDetails(false);
+                  return;
+                }
+                setSelectedEventId(nextId);
+                loadEvaluations(nextId);
+              }}
+              disabled={termScopedCompletedEvents.length === 0}
+              className="w-full appearance-none rounded-xl border border-gray-200 bg-white pl-3.5 pr-28 py-2.5 text-xs font-medium text-gray-900 focus:outline-none focus:border-[#1D4B2C] disabled:bg-gray-50 disabled:text-gray-400 cursor-pointer"
             >
-              Rating Filter
-            </label>
-            <div className="relative">
-              <Star className="pointer-events-none w-3.5 h-3.5 text-amber-500 fill-amber-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-              <select
-                id="ratingFilterSelect"
-                value={ratingFilter}
-                disabled={!hasCompletedEvent}
-                onChange={(e) => {
-                  const nextRating = e.target.value;
-                  setRatingFilter(nextRating);
-                  loadEvaluations(selectedEventId, nextRating);
-                }}
-                className="w-full appearance-none rounded-xl border border-gray-200 bg-white pl-9 pr-9 py-2.5 text-xs font-semibold text-gray-900 focus:outline-none focus:border-[#1D4B2C] disabled:bg-gray-50 disabled:text-gray-400 cursor-pointer"
-              >
-                <option value="all">All ratings</option>
-                <option value="5">5 stars (Strongly agree)</option>
-                <option value="4">4 stars (Agree)</option>
-                <option value="3">3 stars (Neutral)</option>
-                <option value="2">2 stars (Disagree)</option>
-                <option value="1">1 star (Strongly disagree)</option>
-              </select>
-              <ChevronDown className="pointer-events-none w-4 h-4 text-gray-400 absolute right-3 top-1/2 -translate-y-1/2" />
-            </div>
+              {termScopedCompletedEvents.length === 0 ? (
+                <option value="">
+                  No completed events available for {activeTermLabel}
+                </option>
+              ) : (
+                termScopedCompletedEvents.map((ev) => (
+                  <option key={ev.event_id} value={String(ev.event_id)}>
+                    {ev.title} — {ev.event_id} ·{' '}
+                    {formatCompactDate(ev.event_date)}
+                  </option>
+                ))
+              )}
+            </select>
+
+            {hasCompletedEvent && (
+              <span className="pointer-events-none absolute right-9 top-1/2 -translate-y-1/2 inline-flex items-center px-2.5 py-0.5 rounded-full bg-[#E1EFE6] text-[#1D4B2C] border border-[#C5D9CE] text-[10.5px] font-semibold">
+                Completed
+              </span>
+            )}
+            <ChevronDown className="pointer-events-none w-4 h-4 text-gray-400 absolute right-3 top-1/2 -translate-y-1/2" />
           </div>
         </section>
 
         {/* 3-CARD KPI SUMMARY STRIP */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          {/* Card 1: Overall Average Rating */}
+          {/* Card 1: Choice Questions */}
           <div className="rounded-2xl border border-gray-200/90 bg-white p-5 shadow-2xs flex items-start justify-between gap-3">
             <div>
               <p className="text-xs font-medium text-gray-500">
-                Overall average rating
+                Choice questions
               </p>
-              <div className="flex items-baseline gap-1.5 mt-1.5 tabular-nums">
-                <span className="text-2xl sm:text-[28px] font-bold text-gray-900">
-                  {loading
-                    ? '—'
-                    : hasCompletedEvent && summary.overallAverage != null
-                      ? Number(summary.overallAverage).toFixed(1)
-                      : '0.0'}
-                </span>
-                <span className="text-xs text-gray-400 font-medium">/ 5.0</span>
-              </div>
-              <p className="text-[11px] font-medium text-[#1D4B2C] mt-1">
+              <p className="text-2xl sm:text-[28px] font-bold text-gray-900 mt-1.5 tabular-nums">
                 {loading
-                  ? 'Loading satisfaction score...'
+                  ? '—'
                   : hasCompletedEvent
-                    ? getSatisfactionLabel(summary.overallAverage)
+                    ? choiceBreakdowns.length
+                    : 0}
+              </p>
+              <p className="text-[11px] font-medium text-[#1D4B2C] mt-1 tabular-nums">
+                {loading
+                  ? 'Loading choice breakdown...'
+                  : hasCompletedEvent
+                    ? `${summary.totalChoiceAnswers} total selections recorded`
                     : 'Available once event completes'}
               </p>
             </div>
-            <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
-              <Star className="w-4 h-4 fill-amber-400 text-amber-500" />
+            <div className="w-9 h-9 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center shrink-0">
+              <ListChecks className="w-4 h-4" />
             </div>
           </div>
 
@@ -1143,9 +1161,9 @@ export default function AdviserEvaluations() {
                 {loading ? '—' : hasCompletedEvent ? summary.totalResponses : 0}
               </p>
               <p className="text-[11px] text-gray-400 mt-1 tabular-nums">
-                {ratingFilter === 'all'
-                  ? `${summary.allRatingsCount} Likert item ratings`
-                  : `Filtered by ${ratingFilter}★ responses`}
+                {hasCompletedEvent
+                  ? `${comments.length} open-text comments submitted`
+                  : 'No submissions yet'}
               </p>
             </div>
             <div className="w-9 h-9 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center shrink-0">
@@ -1190,230 +1208,165 @@ export default function AdviserEvaluations() {
           </div>
         </div>
 
-        {/* PER-EVENT ANALYTICAL REPORTS: RATING DISTRIBUTION + PARTICIPATION FUNNEL */}
+        {/* PARTICIPATION FUNNEL */}
         {hasCompletedEvent && !loading && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-            <section className="lg:col-span-6 rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-4">
-              <div className="flex items-start justify-between gap-2 border-b border-gray-100 pb-4">
-                <div>
-                  <h2 className="text-base font-bold text-gray-900">
-                    Rating Mean Breakdown
-                  </h2>
-                  <p className="text-xs text-gray-500 mt-1">
-                    Weighted mean contribution per rating tier toward{' '}
-                    <span className="font-semibold text-gray-800 tabular-nums">
-                      {summary.overallAverage != null
-                        ? Number(summary.overallAverage).toFixed(1)
-                        : '0.0'}{' '}
-                      / 5.0
-                    </span>
-                  </p>
-                </div>
-                <div className="w-8 h-8 rounded-xl bg-[#E1EFE6] text-[#1D4B2C] flex items-center justify-center shrink-0">
-                  <FileSpreadsheet className="w-4 h-4" />
-                </div>
-              </div>
-
-              <div className="space-y-3 pt-1">
-                {[5, 4, 3, 2, 1].map((star) => {
-                  const count = summary.ratingDistribution?.[star] || 0;
-                  const weightedPoints =
-                    summary.allRatingsCount > 0
-                      ? (star * count) / summary.allRatingsCount
-                      : 0;
-                  const barPct = Math.max(
-                    0,
-                    Math.min(100, (weightedPoints / 5) * 100)
-                  );
-
-                  return (
-                    <div key={star} className="flex items-center gap-3 text-xs">
-                      <span className="w-12 font-semibold text-gray-700 inline-flex items-center gap-1 tabular-nums">
-                        {star}{' '}
-                        <Star className="w-3 h-3 fill-amber-400 text-amber-400" />
-                      </span>
-                      <div className="flex-1 h-2 rounded-full bg-[#EEF5F0] overflow-hidden">
-                        <div
-                          className="h-full rounded-full bg-[#1D4B2C] transition-all"
-                          style={{ width: `${barPct}%` }}
-                        />
-                      </div>
-                      <span className="w-28 text-right text-gray-600 tabular-nums font-medium">
-                        {weightedPoints.toFixed(1)} μ{' '}
-                        <span className="text-gray-400">({count})</span>
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-
-            <section className="lg:col-span-6 rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs flex flex-col justify-between space-y-4">
-              <div className="border-b border-gray-100 pb-4">
-                <h2 className="text-base font-bold text-gray-900">
-                  Participation &amp; Criteria Highlights
-                </h2>
-                <p className="text-xs text-gray-500 mt-1">
-                  Attendee conversion funnel and top/lowest rated event criteria
-                </p>
-              </div>
-
-              <div className="grid grid-cols-3 gap-3 text-center">
-                <div className="rounded-xl border border-gray-200/80 bg-[#FAFDFB] p-3.5">
-                  <p className="text-[11px] font-medium text-gray-500">
-                    Checked-In
-                  </p>
-                  <p className="text-lg font-bold text-gray-900 mt-1 tabular-nums">
-                    {summary.eligibleParticipants}
-                  </p>
-                  <p className="text-[10px] text-gray-400 mt-0.5">
-                    Verified attendance
-                  </p>
-                </div>
-
-                <div className="rounded-xl border border-[#C5D9CE] bg-[#F7FAF8] p-3.5">
-                  <p className="text-[11px] font-medium text-gray-500">
-                    Evaluated
-                  </p>
-                  <p className="text-lg font-bold text-[#1D4B2C] mt-1 tabular-nums">
-                    {summary.totalResponses}
-                  </p>
-                  <p className="text-[10px] text-[#1D4B2C]/80 mt-0.5 tabular-nums">
-                    {summary.responseRate}% completion
-                  </p>
-                </div>
-
-                <div className="rounded-xl border border-gray-200/80 bg-[#FAFDFB] p-3.5">
-                  <p className="text-[11px] font-medium text-gray-500">
-                    Pending Eval
-                  </p>
-                  <p className="text-lg font-bold text-amber-700 mt-1 tabular-nums">
-                    {Math.max(
-                      0,
-                      summary.eligibleParticipants - summary.totalResponses
-                    )}
-                  </p>
-                  <p className="text-[10px] text-gray-400 mt-0.5">
-                    Awaiting submission
-                  </p>
-                </div>
-              </div>
-
-              <div className="space-y-2.5 pt-3 border-t border-gray-100 text-xs">
-                {criteriaInsights.highest ? (
-                  <div className="flex items-start justify-between gap-3">
-                    <span className="inline-flex items-center gap-1.5 text-[#1D4B2C] font-semibold shrink-0">
-                      <TrendingUp className="w-3.5 h-3.5" />
-                      Top strength:
-                    </span>
-                    <span className="text-gray-700 text-right line-clamp-1 tabular-nums">
-                      {criteriaInsights.highest.statement} (
-                      <strong>
-                        {Number(criteriaInsights.highest.average).toFixed(1)}/5.0
-                      </strong>
-                      )
-                    </span>
-                  </div>
-                ) : null}
-
-                {criteriaInsights.lowest ? (
-                  <div className="flex items-start justify-between gap-3">
-                    <span className="inline-flex items-center gap-1.5 text-amber-700 font-semibold shrink-0">
-                      <TrendingDown className="w-3.5 h-3.5" />
-                      Area to improve:
-                    </span>
-                    <span className="text-gray-700 text-right line-clamp-1 tabular-nums">
-                      {criteriaInsights.lowest.statement} (
-                      <strong>
-                        {Number(criteriaInsights.lowest.average).toFixed(1)}/5.0
-                      </strong>
-                      )
-                    </span>
-                  </div>
-                ) : null}
-              </div>
-            </section>
-          </div>
-        )}
-
-        {/* MAIN SPLIT SECTION: SURVEY QUESTION AVERAGES + OPEN-ENDED COMMENTS */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          <section className="lg:col-span-7 rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-5">
-            <div className="border-b border-gray-100 pb-4">
+          <section className="rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-4">
+            <div className="border-b border-gray-100 pb-3">
               <h2 className="text-base font-bold text-gray-900">
-                Survey Question Averages
+                Participation Funnel
               </h2>
-              <p className="text-xs text-gray-500 mt-1 tabular-nums">
-                Mean score per Likert statement ·{' '}
-                {hasCompletedEvent ? summary.totalResponses : 0} responses
+              <p className="text-xs text-gray-500 mt-0.5">
+                Checked-in attendee evaluation completion status
               </p>
             </div>
 
-            <div className="rounded-xl bg-[#EEF5F0] border border-[#D5E4DA] px-4 py-2.5 flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-[#1D4B2C]">
-              <span>Survey Statement</span>
-              <div className="flex items-center gap-6">
-                <span className="hidden sm:inline">Average Score (0–5)</span>
-                <span>/ 5.0</span>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-center">
+              <div className="rounded-xl border border-gray-200/80 bg-[#FAFDFB] p-3.5">
+                <p className="text-[11px] font-medium text-gray-500">
+                  Checked-In
+                </p>
+                <p className="text-lg font-bold text-gray-900 mt-1 tabular-nums">
+                  {summary.eligibleParticipants}
+                </p>
+                <p className="text-[10px] text-gray-400 mt-0.5">
+                  Verified attendance
+                </p>
               </div>
+
+              <div className="rounded-xl border border-[#C5D9CE] bg-[#F7FAF8] p-3.5">
+                <p className="text-[11px] font-medium text-gray-500">
+                  Evaluated
+                </p>
+                <p className="text-lg font-bold text-[#1D4B2C] mt-1 tabular-nums">
+                  {summary.totalResponses}
+                </p>
+                <p className="text-[10px] text-[#1D4B2C]/80 mt-0.5 tabular-nums">
+                  {summary.responseRate}% completion
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-gray-200/80 bg-[#FAFDFB] p-3.5">
+                <p className="text-[11px] font-medium text-gray-500">
+                  Pending Eval
+                </p>
+                <p className="text-lg font-bold text-amber-700 mt-1 tabular-nums">
+                  {Math.max(
+                    0,
+                    summary.eligibleParticipants - summary.totalResponses
+                  )}
+                </p>
+                <p className="text-[10px] text-gray-400 mt-0.5">
+                  Awaiting submission
+                </p>
+              </div>
+            </div>
+          </section>
+        )}
+
+        {/* MAIN SPLIT SECTION: MULTIPLE CHOICE BREAKDOWN + OPEN-ENDED COMMENTS */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          {/* Multiple Choice (Radio & Checkbox) Percentages */}
+          <section className="lg:col-span-7 rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-5">
+            <div className="border-b border-gray-100 pb-4">
+              <h2 className="text-base font-bold text-gray-900">
+                Multiple Choice Breakdown (Radio &amp; Check Box)
+              </h2>
+              <p className="text-xs text-gray-500 mt-1 tabular-nums">
+                Selection percentages across {hasCompletedEvent ? summary.totalResponses : 0} responses
+              </p>
             </div>
 
             {loading ? (
               <p className="py-8 text-center text-xs text-gray-400">
-                Loading survey question averages...
+                Loading choice distributions...
               </p>
             ) : !hasCompletedEvent ? (
               <div className="rounded-xl border border-dashed border-gray-200 bg-[#FAFDFB] p-6 text-center text-xs text-gray-400">
                 Evaluations are not loaded until an event is marked as{' '}
                 <strong>Completed</strong> for <strong>{activeTermLabel}</strong>.
               </div>
-            ) : questionAverages.length === 0 ? (
+            ) : choiceBreakdowns.length === 0 ? (
               <p className="py-8 text-center text-xs text-gray-400">
-                No Likert survey questions or ratings recorded for this event yet.
+                No multiple choice (radio or checkbox) questions found for this event.
               </p>
             ) : (
-              <div className="divide-y divide-gray-100">
-                {questionAverages.map((q) => {
-                  const pct = Math.max(
-                    0,
-                    Math.min(100, (Number(q.average || 0) / 5) * 100)
-                  );
-                  return (
-                    <div
-                      key={q.question_id}
-                      className="py-3.5 px-1 grid grid-cols-1 sm:grid-cols-12 gap-3 items-center text-xs hover:bg-[#FAFDFB] transition-colors"
-                    >
-                      <div className="sm:col-span-6 flex items-start gap-2.5 pr-2">
-                        <span className="inline-block px-1.5 py-0.5 rounded bg-[#E1EFE6]/70 text-[#1D4B2C] font-mono text-[10.5px] font-semibold shrink-0 mt-0.5">
+              <div className="space-y-4">
+                {choiceBreakdowns.map((q) => (
+                  <div
+                    key={q.question_id}
+                    className="rounded-xl border border-gray-200/80 bg-[#FAFDFB] p-4 space-y-3"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-start gap-2">
+                        <span className="inline-block px-1.5 py-0.5 rounded bg-[#E1EFE6] text-[#1D4B2C] font-mono text-[10.5px] font-semibold shrink-0 mt-0.5">
                           {q.code}
                         </span>
-                        <p className="font-medium text-gray-800 leading-snug">
+                        <p className="text-xs font-semibold text-gray-900 leading-snug">
                           {q.statement}
                         </p>
                       </div>
-
-                      <div className="sm:col-span-4 flex items-center">
-                        <div className="h-2.5 w-full rounded-full bg-[#EEF5F0] overflow-hidden">
-                          <div
-                            className="h-full rounded-full bg-[#1D4B2C] transition-all"
-                            style={{ width: `${pct}%` }}
-                          />
-                        </div>
-                      </div>
-
-                      <div className="sm:col-span-2 text-right font-bold text-gray-900 tabular-nums">
-                        {Number(q.average || 0).toFixed(1)}
-                      </div>
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white border border-gray-200 text-[10px] font-semibold text-gray-600 shrink-0">
+                        {q.isCheckbox ? (
+                          <CheckSquare className="w-3 h-3 text-[#1D4B2C]" />
+                        ) : (
+                          <CircleDot className="w-3 h-3 text-[#1D4B2C]" />
+                        )}
+                        {q.isCheckbox ? 'Check Box' : 'Radio'}
+                      </span>
                     </div>
-                  );
-                })}
+
+                    {q.options.length === 0 ? (
+                      <p className="text-[11px] text-gray-400 italic pl-7">
+                        No responses recorded for this question yet.
+                      </p>
+                    ) : (
+                      <div className="space-y-2.5 pl-1">
+                        {q.options.map((opt) => (
+                          <div key={opt.label} className="space-y-1">
+                            <div className="flex items-center justify-between gap-2 text-xs">
+                              <span className="text-gray-700 font-medium flex items-center gap-1.5">
+                                <span
+                                  aria-hidden="true"
+                                  className={`w-2.5 h-2.5 border border-[#1D4B2C]/60 shrink-0 ${
+                                    q.isCheckbox
+                                      ? 'rounded-[2px]'
+                                      : 'rounded-full'
+                                  }`}
+                                />
+                                {opt.label}
+                              </span>
+                              <span className="text-gray-900 font-semibold tabular-nums shrink-0">
+                                {opt.count}{' '}
+                                <span className="text-gray-500 font-normal">
+                                  ({opt.pct}%)
+                                </span>
+                              </span>
+                            </div>
+                            <div className="h-2 w-full rounded-full bg-[#E8F1EC] overflow-hidden">
+                              <div
+                                className="h-full rounded-full bg-[#1D4B2C] transition-all"
+                                style={{ width: `${opt.pct}%` }}
+                              />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <p className="text-[10.5px] text-gray-400 pt-1 tabular-nums">
+                      {q.respondentsCount} respondent
+                      {q.respondentsCount === 1 ? '' : 's'} ·{' '}
+                      {q.totalSelections} selection
+                      {q.totalSelections === 1 ? '' : 's'}
+                      {q.isCheckbox ? ' (multiple answers allowed)' : ''}
+                    </p>
+                  </div>
+                ))}
               </div>
             )}
-
-            <p className="text-[11px] text-gray-400 pt-3 border-t border-gray-100">
-              Likert scale: 1 = Strongly disagree · 5 = Strongly agree
-            </p>
           </section>
 
+          {/* Open-Ended Text Comments */}
           <section className="lg:col-span-5 rounded-2xl border border-gray-200/90 bg-white p-5 sm:p-6 shadow-2xs space-y-4">
             <div className="flex items-start justify-between gap-2 border-b border-gray-100 pb-4">
               <div>
@@ -1470,7 +1423,7 @@ export default function AdviserEvaluations() {
                 No written comments match this selection.
               </div>
             ) : (
-              <div className="space-y-3 max-h-[420px] overflow-y-auto pr-1">
+              <div className="space-y-3 max-h-[520px] overflow-y-auto pr-1">
                 {filteredComments.map((item) => (
                   <article
                     key={item.id}
@@ -1480,19 +1433,19 @@ export default function AdviserEvaluations() {
                       <span className="text-xs font-bold text-gray-900">
                         {item.authorLabel || 'Anonymous student'}
                       </span>
-                      {item.rating != null && (
-                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-[#E1EFE6] text-[#1D4B2C] border border-[#C5D9CE] text-[10.5px] font-bold tabular-nums">
-                          {item.rating} / 5
-                        </span>
-                      )}
+                      <span className="text-[10.5px] text-gray-400 tabular-nums">
+                        {formatCommentTimestamp(item.submitted_at)}
+                      </span>
                     </div>
+
+                    {item.questionText && (
+                      <p className="text-[10.5px] font-medium text-[#1D4B2C]">
+                        {item.questionText}
+                      </p>
+                    )}
 
                     <p className="text-xs text-gray-700 leading-relaxed">
                       {item.comment}
-                    </p>
-
-                    <p className="text-[11px] text-gray-400 tabular-nums">
-                      {formatCommentTimestamp(item.submitted_at)}
                     </p>
                   </article>
                 ))}

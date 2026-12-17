@@ -2749,7 +2749,7 @@ async function reconcileEventAbsencesAndFines(
   const { data: ev, error: evErr } = await dbClient
     .from('events')
     .select(
-      'event_id, organizing_department_id, school_year, semester, audience_scope, approval_status, requirement_type, required_year_level, fine_points'
+      'event_id, organizing_department_id, school_year, semester, audience_scope, event_status, requirement_type, required_year_level, fine_points'
     )
     .eq('event_id', eventId)
     .maybeSingle();
@@ -2817,10 +2817,10 @@ async function reconcileEventAbsencesAndFines(
     dbClient
       .from('events')
       .select(
-        'event_id, school_year, semester, audience_scope, approval_status, requirement_type, required_year_level, fine_points'
+        'event_id, school_year, semester, audience_scope, event_status, requirement_type, required_year_level, fine_points'
       )
       .eq('organizing_department_id', departmentId)
-      .eq('approval_status', 'Completed'),
+      .eq('event_status', 'Completed'),
     dbClient
       .from('masterlists')
       .select(
@@ -5251,9 +5251,9 @@ async function evaluateScheduledNotifications(dbClient, profile) {
     const { data: pendingEvents } = await dbClient
       .from('events')
       .select(
-        'event_id, title, approval_status, updated_at, created_at, departments:organizing_department_id(department_code)'
+        'event_id, title, event_status, updated_at, created_at, departments:organizing_department_id(department_code)'
       )
-      .eq('approval_status', 'Pending');
+      .eq('event_status', 'Pending');
 
     for (const ev of pendingEvents || []) {
       const lastChange = ev.updated_at || ev.created_at;
@@ -5307,10 +5307,10 @@ async function evaluateScheduledNotifications(dbClient, profile) {
     const { data: deptEvents } = await dbClient
       .from('events')
       .select(
-        'event_id, title, approval_status, updated_at, created_at, facility_clearances(event_date)'
+        'event_id, title, event_status, updated_at, created_at, facility_clearances(event_date)'
       )
       .eq('organizing_department_id', deptId)
-      .in('approval_status', ['Approved', 'Published']);
+      .in('event_status', ['Approved', 'Published']);
 
     const twoDaysAgo = new Date(
       now.getTime() - 2 * 24 * 60 * 60 * 1000
@@ -12092,7 +12092,7 @@ if (action === 'getAdminEventProposals') {
     const { data: eventRow, error: fetchErr } = await dbClient
       .from('events')
       .select(
-        'event_id, title, modality, organizing_department_id, created_by_officer_id, approved_by_admin_id, approval_status, remarks'
+        'event_id, title, modality, organizing_department_id, created_by_officer_id, approved_by_admin_id, event_status, remarks'
       )
       .eq('event_id', eventId)
       .maybeSingle();
@@ -12120,7 +12120,7 @@ if (action === 'getAdminEventProposals') {
       .update(updateFields)
       .eq('event_id', eventId)
       .select(
-        'event_id, title, modality, approval_status, remarks, approved_by_admin_id'
+        'event_id, title, modality, event_status, remarks, approved_by_admin_id'
       )
       .single();
 
@@ -12274,7 +12274,7 @@ if (action === 'getAdminEventProposals') {
           school_year,
           semester,
           organizing_department_id,
-          approval_status,
+          event_status,
           audience_scope,
           departments:organizing_department_id (
             department_id,
@@ -12309,14 +12309,12 @@ if (action === 'getAdminEventProposals') {
       dbClient
         .from('events')
         .select(
-          'event_id, title, school_year, semester, organizing_department_id, approval_status, created_at'
+          'event_id, title, school_year, semester, organizing_department_id, event_status, created_at'
         )
-        .in('approval_status', [
-          'Pending',
-          'Approved',
+        .in('event_status', [
+          'Unplublished',
           'Published',
           'Completed',
-          'Rejected',
           'Cancelled',
         ])
         .order('created_at', { ascending: false }),
@@ -18601,7 +18599,7 @@ if (action === 'getEventAttendanceLogs') {
   const { data: eventRow, error: evErr } = await dbClient
     .from('events')
     .select(
-      'event_id, title, organizing_department_id, school_year, semester, audience_scope, approval_status, evaluation_unlocked'
+      'event_id, title, organizing_department_id, school_year, semester, audience_scope, event_status, evaluation_unlocked'
     )
     .eq('event_id', eventId)
     .maybeSingle();
@@ -19289,7 +19287,6 @@ if (action === 'saveOfficerMasterlist') {
       dedupedById.set(key, {
         dwcc_id_number: dwccId,
         full_name: fullName,
-        // masterlist_entries.course_and_year is NOT NULL in PostgreSQL
         course_and_year: courseAndYear || 'Not Specified',
         gender: normalizedGender,
         email: validDwccEmail,
@@ -19322,9 +19319,10 @@ if (action === 'saveOfficerMasterlist') {
     );
   }
 
+  // Find ONLY currently active masterlists for THIS department (other departments are untouched)
   const { data: existingLists, error: existingErr } = await dbClient
     .from('masterlists')
-    .select('masterlist_id, school_year, semester, is_active')
+    .select('masterlist_id')
     .eq('department_id', departmentId)
     .eq('is_active', true);
 
@@ -19337,15 +19335,16 @@ if (action === 'saveOfficerMasterlist') {
     );
   }
 
-  const idsToDeactivate = (existingLists || [])
-    .filter((m) => matchesTerm(m, schoolYear, semester))
-    .map((m) => m.masterlist_id);
+  const previousActiveIds = (existingLists || [])
+    .map((m) => m.masterlist_id)
+    .filter((id) => id !== null && id !== undefined);
 
-  if (idsToDeactivate.length > 0) {
+  if (previousActiveIds.length > 0) {
     const { error: deactivateErr } = await dbClient
       .from('masterlists')
       .update({ is_active: false })
-      .in('masterlist_id', idsToDeactivate);
+      .eq('department_id', departmentId)
+      .in('masterlist_id', previousActiveIds);
 
     if (deactivateErr) {
       return jsonResponse(
@@ -19377,6 +19376,14 @@ if (action === 'saveOfficerMasterlist') {
     .single();
 
   if (insertMlErr || !createdMasterlist) {
+    if (previousActiveIds.length > 0) {
+      await dbClient
+        .from('masterlists')
+        .update({ is_active: true })
+        .eq('department_id', departmentId)
+        .in('masterlist_id', previousActiveIds);
+    }
+
     return jsonResponse(
       {
         error: `Failed to create masterlist record: ${
@@ -19440,6 +19447,14 @@ if (action === 'saveOfficerMasterlist') {
       .from('masterlists')
       .delete()
       .eq('masterlist_id', createdMasterlist.masterlist_id);
+
+    if (previousActiveIds.length > 0) {
+      await dbClient
+        .from('masterlists')
+        .update({ is_active: true })
+        .eq('department_id', departmentId)
+        .in('masterlist_id', previousActiveIds);
+    }
 
     return jsonResponse(
       {
@@ -19723,7 +19738,7 @@ if (action === 'getFacilityScheduleAndRequests') {
 
     const { data: eventRow, error: eventErr } = await dbClient
       .from('events')
-      .select('event_id, organizing_department_id, approval_status')
+      .select('event_id, organizing_department_id, event_status')
       .eq('event_id', eventId)
       .maybeSingle();
 
@@ -19871,7 +19886,9 @@ if (action === 'requestFacilityReschedule') {
   const rawPrevClearanceId =
     payload?.previousClearanceId ?? payload?.clearance_id ?? null;
   let previousClearanceId =
-    rawPrevClearanceId !== null && rawPrevClearanceId !== ''
+    rawPrevClearanceId !== null &&
+    rawPrevClearanceId !== undefined &&
+    String(rawPrevClearanceId).trim() !== ''
       ? Number(rawPrevClearanceId)
       : null;
 
@@ -19880,10 +19897,12 @@ if (action === 'requestFacilityReschedule') {
   const eventDate = String(
     payload?.eventDate ?? payload?.event_date ?? ''
   ).trim();
-  const startTime = String(
+  const rawStartTime = String(
     payload?.startTime ?? payload?.start_time ?? ''
   ).trim();
-  const endTime = String(payload?.endTime ?? payload?.end_time ?? '').trim();
+  const rawEndTime = String(
+    payload?.endTime ?? payload?.end_time ?? ''
+  ).trim();
   const reason = String(payload?.reason ?? '').trim();
 
   if (
@@ -19891,8 +19910,8 @@ if (action === 'requestFacilityReschedule') {
     !Number.isInteger(venueId) ||
     venueId <= 0 ||
     !eventDate ||
-    !startTime ||
-    !endTime ||
+    !rawStartTime ||
+    !rawEndTime ||
     !reason
   ) {
     return jsonResponse(
@@ -19904,9 +19923,37 @@ if (action === 'requestFacilityReschedule') {
     );
   }
 
+  if (
+    typeof getTodayDateStr === 'function' &&
+    (!/^\d{4}-\d{2}-\d{2}$/.test(eventDate) || eventDate < getTodayDateStr())
+  ) {
+    return jsonResponse(
+      {
+        error:
+          'New event date must be a valid today or future date (YYYY-MM-DD).',
+      },
+      400
+    );
+  }
+
+  const startTime =
+    typeof normalizeTimeString === 'function'
+      ? normalizeTimeString(rawStartTime)
+      : rawStartTime;
+  const endTime =
+    typeof normalizeTimeString === 'function'
+      ? normalizeTimeString(rawEndTime)
+      : rawEndTime;
+
   const startMins = parseTimeMinutes(startTime);
   const endMins = parseTimeMinutes(endTime);
-  if (startMins === null || endMins === null || endMins <= startMins) {
+  if (
+    !startTime ||
+    !endTime ||
+    startMins === null ||
+    endMins === null ||
+    endMins <= startMins
+  ) {
     return jsonResponse(
       { error: 'End time must be later than start time.' },
       400
@@ -19925,7 +19972,7 @@ if (action === 'requestFacilityReschedule') {
 
   const { data: eventRow, error: evLookupErr } = await dbClient
     .from('events')
-    .select('event_id, event_status')
+    .select('event_id, organizing_department_id, event_status')
     .eq('event_id', eventId)
     .maybeSingle();
 
@@ -19937,6 +19984,16 @@ if (action === 'requestFacilityReschedule') {
   }
   if (!eventRow) {
     return jsonResponse({ error: 'Event not found.' }, 404);
+  }
+
+  if (
+    profile.department_id &&
+    Number(eventRow.organizing_department_id) !== Number(profile.department_id)
+  ) {
+    return jsonResponse(
+      { error: 'Forbidden: Event does not belong to your department.' },
+      403
+    );
   }
 
   const { data: venueRow, error: venueErr } = await dbClient
@@ -20019,11 +20076,11 @@ if (action === 'requestFacilityReschedule') {
 
   const nowIso = new Date().toISOString();
 
+  // Only update columns that exist on facility_clearances (no updated_at)
   const { error: supersedeErr } = await dbClient
     .from('facility_clearances')
     .update({
       clearance_status: 'Superseded',
-      updated_at: nowIso,
     })
     .eq('event_id', eventId)
     .neq('clearance_status', 'Superseded');
@@ -20272,6 +20329,41 @@ if (action === 'getEventPublishSetup') {
       : [],
   });
 
+  const pickActiveClearance = (rawClearances) => {
+    const list = Array.isArray(rawClearances)
+      ? rawClearances
+      : rawClearances
+        ? [rawClearances]
+        : [];
+    const active = list
+      .filter(
+        (c) =>
+          String(c?.clearance_status || '').trim().toLowerCase() !==
+          'superseded'
+      )
+      .sort((a, b) => {
+        const tA = a?.created_at ? new Date(a.created_at).getTime() : 0;
+        const tB = b?.created_at ? new Date(b.created_at).getTime() : 0;
+        return (
+          tB - tA || Number(b?.clearance_id || 0) - Number(a?.clearance_id || 0)
+        );
+      });
+
+    return (
+      active.find(
+        (c) =>
+          String(c?.clearance_status || '').trim().toLowerCase() === 'approved'
+      ) ||
+      active.find(
+        (c) =>
+          String(c?.clearance_status || '').trim().toLowerCase() ===
+          'no approval required'
+      ) ||
+      active[0] ||
+      null
+    );
+  };
+
   const [
     { data: pubLogs, error: pubErr },
     { data: evMeta, error: evMetaErr },
@@ -20287,7 +20379,39 @@ if (action === 'getEventPublishSetup') {
     dbClient
       .from('events')
       .select(
-        'event_id, title, description, school_year, semester, modality, organizing_department_id, audience_scope, requirement_type, required_year_level, fine_points, letter_of_intent_url, is_paid_event, registration_fee, max_registration_limit, registration_deadline, registration_status, banner_url, template_id, event_status, evaluation_unlocked'
+        `
+        event_id,
+        title,
+        description,
+        school_year,
+        semester,
+        modality,
+        organizing_department_id,
+        audience_scope,
+        requirement_type,
+        required_year_level,
+        fine_points,
+        letter_of_intent_url,
+        is_paid_event,
+        registration_fee,
+        max_registration_limit,
+        registration_deadline,
+        registration_status,
+        banner_url,
+        template_id,
+        event_status,
+        evaluation_unlocked,
+        facility_clearances (
+          clearance_id,
+          venue_id,
+          event_date,
+          start_time,
+          end_time,
+          clearance_status,
+          remarks,
+          created_at
+        )
+        `
       )
       .eq('event_id', eventId)
       .maybeSingle(),
@@ -20311,6 +20435,24 @@ if (action === 'getEventPublishSetup') {
           'Failed to load event publish setup.',
       },
       500
+    );
+  }
+
+  if (!evMeta) {
+    return jsonResponse({ error: 'Event not found.' }, 404);
+  }
+
+  // Enforce department ownership for officers
+  const isOfficer = hasAllowedRole(profile, ['officer']);
+  if (
+    isOfficer &&
+    profile?.department_id &&
+    evMeta?.organizing_department_id &&
+    Number(evMeta.organizing_department_id) !== Number(profile.department_id)
+  ) {
+    return jsonResponse(
+      { error: 'Forbidden: You can only access events for your department.' },
+      403
     );
   }
 
@@ -20420,14 +20562,12 @@ if (action === 'getEventPublishSetup') {
     String(certTemplateRow?.delivery_message ?? '').trim() ||
     DEFAULT_CERTIFICATE_MESSAGE;
 
-  const effectiveEventStatus = String(
-    evMeta?.event_status ?? payload?.eventStatus ?? ''
-  )
+  const effectiveEventStatus = String(evMeta?.event_status ?? '')
     .trim()
     .toLowerCase();
 
   const isPublished =
-    (pubLogs || []).length > 0 || effectiveEventStatus === 'published';
+    effectiveEventStatus === 'published' || (pubLogs || []).length > 0;
 
   const resolvedTemplateId =
     activeEvalTemplate?.template_id ??
@@ -20435,9 +20575,12 @@ if (action === 'getEventPublishSetup') {
     requestedTemplateId ??
     null;
 
+  const facilityClearance = pickActiveClearance(evMeta?.facility_clearances);
+
   return jsonResponse({
     data: {
-      event: evMeta || null,
+      event: evMeta,
+      facilityClearance,
       templateId: resolvedTemplateId,
       evaluationTemplate: activeEvalTemplate,
       templates: availableTemplates,
@@ -20720,7 +20863,7 @@ if (action === 'saveEventPublishSetup') {
   const { data: evRow, error: evFetchErr } = await dbClient
     .from('events')
     .select(
-      'event_id, title, description, organizing_department_id, event_status, registration_status, registration_deadline, audience_scope, requirement_type, required_year_level, fine_points, is_paid_event, registration_fee, max_registration_limit, banner_url, template_id'
+      'event_id, title, description, modality, organizing_department_id, event_status, registration_status, registration_deadline, audience_scope, requirement_type, required_year_level, fine_points, is_paid_event, registration_fee, max_registration_limit, banner_url, template_id'
     )
     .eq('event_id', eventId)
     .maybeSingle();
@@ -20745,19 +20888,63 @@ if (action === 'saveEventPublishSetup') {
   }
 
   const publishNow = Boolean(payload?.publishNow);
+  const requestedEventStatus = String(
+    payload?.eventStatus ?? payload?.event_status ?? ''
+  ).trim();
+  const isUnpublishRequest =
+    !publishNow && requestedEventStatus.toLowerCase() === 'unpublished';
+
   const currentEventStatus = String(evRow.event_status || '').trim();
   const wasAlreadyPublished = currentEventStatus === 'Published';
 
-  if (
-    publishNow &&
-    !['Unpublished', 'Published'].includes(currentEventStatus)
-  ) {
-    return jsonResponse(
-      {
-        error: `Cannot publish event while event status is "${currentEventStatus}".`,
-      },
-      400
+  // Fast path: Unpublish event without touching templates/questions/deadline
+  if (isUnpublishRequest) {
+    const { error: unpubErr } = await dbClient
+      .from('events')
+      .update({
+        event_status: 'Unpublished',
+        registration_status: 'Not Yet Open',
+        updated_at: new Date().toISOString(),
+      })
+      .eq('event_id', eventId);
+
+    if (unpubErr) {
+      return jsonResponse(
+        { error: `Failed to unpublish event: ${unpubErr.message}` },
+        500
+      );
+    }
+
+    const auditAction = `EVENT_UNPUBLISHED|${eventId}|${evRow.title}`.slice(
+      0,
+      255
     );
+    const actorUserId = Number.isInteger(Number(profile?.user_id))
+      ? Number(profile.user_id)
+      : null;
+
+    const { error: auditErr } = await dbClient.from('audit_logs').insert({
+      user_id: actorUserId,
+      action_performed: auditAction,
+      logged_at: new Date().toISOString(),
+    });
+
+    if (auditErr) {
+      console.warn('Audit log insert skipped/failed:', auditErr.message);
+    }
+
+    return jsonResponse({
+      data: {
+        ok: true,
+        eventId,
+        isPublished: false,
+        eventStatus: 'Unpublished',
+        registrationStatus: 'Not Yet Open',
+        certTemplateId: null,
+        templateId: evRow.template_id ?? null,
+        evalTemplateId: evRow.template_id ?? null,
+      },
+    });
   }
 
   const DEFAULT_CERTIFICATE_MESSAGE =
@@ -20921,9 +21108,11 @@ if (action === 'saveEventPublishSetup') {
     );
   }
 
+  // public.events.registration_deadline is a DATE column (YYYY-MM-DD)
+  const deadlineDateOnly = String(resolvedDeadline).trim().slice(0, 10);
+
   const isDeadlineExpired = (() => {
-    const raw = String(resolvedDeadline).trim();
-    const dateOnlyMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    const dateOnlyMatch = deadlineDateOnly.match(/^(\d{4})-(\d{2})-(\d{2})$/);
     const cutoffDate = dateOnlyMatch
       ? new Date(
           Number(dateOnlyMatch[1]),
@@ -20934,7 +21123,7 @@ if (action === 'saveEventPublishSetup') {
           59,
           999
         )
-      : new Date(raw);
+      : new Date(resolvedDeadline);
     return !Number.isNaN(cutoffDate.getTime()) && cutoffDate < new Date();
   })();
 
@@ -20961,7 +21150,7 @@ if (action === 'saveEventPublishSetup') {
       cleanMaxLimit !== null && Number.isFinite(cleanMaxLimit)
         ? cleanMaxLimit
         : null,
-    registration_deadline: resolvedDeadline,
+    registration_deadline: deadlineDateOnly,
     updated_at: new Date().toISOString(),
     ...(publishNow
       ? {
@@ -20986,6 +21175,7 @@ if (action === 'saveEventPublishSetup') {
   const questionsList = Array.isArray(payload?.questions)
     ? payload.questions
     : [];
+  // Matches public.evaluation_questions CHECK constraint: 'Multiple Choice' | 'Open Text'
   const allowedTypes = new Set(['Multiple Choice', 'Open Text']);
   const allowedChoiceModes = new Set(['radio', 'checkbox']);
 
@@ -21046,6 +21236,7 @@ if (action === 'saveEventPublishSetup') {
   const evalTemplateName = String(
     payload?.templateName ??
       payload?.template_name ??
+      payload?.newTemplateName ??
       `${String(payload?.eventTitle || evRow.title || eventId).trim()} Evaluation`
   ).trim();
   const evalInstructions =
@@ -23127,7 +23318,7 @@ if (action === 'getOfficerCompletedEventsReport') {
       audience_scope,
       max_registration_limit,
       registration_status,
-      approval_status,
+      event_status,
       evaluation_unlocked,
       created_at,
       is_paid_event,
@@ -23148,7 +23339,7 @@ if (action === 'getOfficerCompletedEventsReport') {
     `
     )
     .eq('organizing_department_id', deptId)
-    .eq('approval_status', 'Completed')
+    .eq('event_status', 'Completed')
     .order('created_at', { ascending: false });
 
   if (evErr) {
@@ -26773,7 +26964,19 @@ if (action === 'getStudentEventsAndRegistrations') {
 
   const isVacation = !activeAcademicYear;
 
-  // 2. Fetch events only if an academic year & term is active;
+  // 2. Fetch student's course_and_year from masterlist_entries
+  const dwccId = String(profile?.dwcc_id_number || '').trim();
+  const masterlistPromise = dwccId
+    ? dbClient
+        .from('masterlist_entries')
+        .select('course_and_year')
+        .eq('dwcc_id_number', dwccId)
+        .order('entry_id', { ascending: false })
+        .limit(1)
+        .maybeSingle()
+    : Promise.resolve({ data: null, error: null });
+
+  // 3. Fetch events only if an academic year & term is active;
   //    always fetch student's own historical registrations, attendance, evals & certificates
   const eventsPromise = isVacation
     ? Promise.resolve({ data: [], error: null })
@@ -26835,6 +27038,7 @@ if (action === 'getStudentEventsAndRegistrations') {
     { data: myAttendanceData, error: attErr },
     { data: myEvalsData, error: evalErr },
     { data: myCertsData, error: certErr },
+    { data: mlEntry },
   ] = await Promise.all([
     eventsPromise,
     dbClient
@@ -26907,6 +27111,7 @@ if (action === 'getStudentEventsAndRegistrations') {
         'certificate_id, event_id, certificate_code, pdf_file_path, issued_at'
       )
       .eq('student_id', studentId),
+    masterlistPromise,
   ]);
 
   if (pubErr || deptErr || regsErr || attErr || evalErr || certErr) {
@@ -26924,6 +27129,8 @@ if (action === 'getStudentEventsAndRegistrations') {
       500
     );
   }
+
+  const studentCourseAndYear = mlEntry?.course_and_year ?? null;
 
   // Fallback query for active registration counts across published events
   // in case nested event_registrations is empty or filtered by RLS
@@ -27140,6 +27347,7 @@ if (action === 'getStudentEventsAndRegistrations') {
       vacation_message: isVacation
         ? 'Academic Break / Vacation — There is currently no active academic year or term. Event listings and registrations will resume once the next term opens.'
         : null,
+      course_and_year: studentCourseAndYear,
       events: eligiblePublishedEvents,
       registrations: myRegistrations,
       departments: departmentsData ?? [],
